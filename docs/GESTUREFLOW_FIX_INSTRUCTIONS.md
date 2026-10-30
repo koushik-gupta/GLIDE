@@ -185,3 +185,18 @@ Short recordings with the new `--trace` (hand landmarks included), each 20-30 s:
 2. *Positive gestures:* 30 left pinches, 30 right pinches, 10 drags, 10 double-clicks, two-finger scroll up and down.
 3. *Gaze:* stare at one point 20 s; look around the screen edges; run `--validate-gaze` with and without head movement.
 4. Setup facts: screen size and resolution, viewing distance, webcam model, lighting, glasses (yes/no), left- or right-handed, whether the C++ engine is still used.
+
+---
+
+## Product-direction override — 2026-10-30
+
+This historical fix guide was written around a hand + gaze prototype that included optional wink actions. The current product plan is now **hand-gesture-first, gaze-pointer-only, voice-command-enabled**. Preserve useful gaze measurement/calibration work, but apply these overrides before using this guide for implementation:
+
+- Hand gestures remain the primary control. Keep the pose/pinch/scroll safety work and existing direct hand interactions.
+- Gaze may estimate and smoothly position the pointer only. Do not use EAR/wink/blink/squint detection to click, scroll, activate, deactivate or trigger shortcuts. The S4 wink-click example is legacy research material, not an implementation instruction.
+- Voice is a separate local speech-to-command adapter. Initially recognise only “click” / “click it” through a deterministic allow-list and execute at most one click at a fresh, stable pointer target positioned by gaze or hand.
+- The pointer arbiter must enforce physical mouse override > active hand control > gaze tracking. Voice does not move the pointer. A pointer-source change invalidates a pending target.
+- Use push-to-talk or an explicitly enabled listening session, visible listening status, no raw-audio retention/upload and fail-closed handling for unknown/ambiguous phrases.
+- Update the old hygiene checklist wording “optional swipe/winks” to “optional swipe; no eye-action gestures in current scope”.
+
+This amendment supersedes conflicting wink-related advice in this historical guide without deleting its probes, measurements or code archaeology. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
