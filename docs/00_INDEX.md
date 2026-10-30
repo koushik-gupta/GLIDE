@@ -41,11 +41,13 @@
 **~6–8% of a production-ready product.**  
 The remaining 92–94% is documented in [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md).
 
-### 🟢 Critical Path to MVP (Phases 0–6)
+### 🟢 Hand-Control MVP Foundation (Phases 0–6)
 ```
 Phase 1 (Stabilise) → Phase 2 (Camera) → Phase 3 (Normalise) →
 Phase 4 (Gesture Engine) → Phase 5 (Air Mouse + Clutch) → Phase 6 (Safety + Calibration)
 ```
+
+The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine) and Phase 7A (gaze-only pointer tracking + local voice click commands). See [09_ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md).
 
 ---
 
