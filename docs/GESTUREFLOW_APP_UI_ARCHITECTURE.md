@@ -505,9 +505,9 @@ Reference canvas 1120×720; build with CSS grid so it also works at 960×620 and
 
 ### 8.1 Home (core page, not a module)
 * **Top row:** live pill ("Control is live" / "Paused" / "Engine offline") + profile segmented switcher (Work · Gaming · Present · +). Right: **Pause** button (brand gradient) with the hotkey shown as mono chip.
-* **Left column:** title "Eyes aim. Hand finishes." (58 px gradient text) + subtitle; compact glass card with the 2–3 most-used toggles (Snap to targets, Debug overlay).
+* **Left column:** title "Hands lead. Eyes position. Voice confirms." (58 px gradient text) + subtitle; compact glass card with the 2–3 most-used toggles (Snap to targets, Debug overlay).
 * **Right:** Orb (380 px) bound to `state.mode`; three orbiting chips: snap state, `fps · resolution`, calibration age.
-* **Bottom row:** 5 module tiles (174×128): Gestures, Eyes, Voice(soon), Macros(soon), Add module. Tiles are generated from the registry (active first, then soon, then Add). Master switch = `modules.<id>.enabled`.
+* **Bottom row:** 5 module tiles (174×128): Gestures, Gaze, Voice (planned core modality), Macros (soon), Add module. Tiles are generated from the registry (active first, then soon, then Add). Master switch = `modules.<id>.enabled`.
 * **States:** engine offline (orb desaturated, "Start engine" button); camera lost (orb warns, amber chip "Camera lost"); paused (orb dims, pill turns pink).
 
 ### 8.2 Gestures (module)
@@ -672,13 +672,13 @@ Add scenarios: camera lost, engine offline, rejected patch, `needs: 'restart-eng
 | # | Deliverable | Acceptance |
 |---|---|---|
 | **M0** | Vite+React app, tokens, fonts bundled, Backdrop, Dock, router, mock engine, design-system components in a small gallery route | gallery shows every component in all states; axe clean; reduced-motion honoured |
-| **M1** | Home, Gestures, Eyes **read-only** from mock telemetry; module registry + generic SettingsPanel | Home tiles generated from registry; adding `voice/manifest.ts` as `soon` needs no other edit; live pose chips follow the mock |
+| **M1** | Home, Gestures, Eyes **read-only** from mock telemetry; module registry + generic SettingsPanel | Home tiles generated from registry; adding `voice/manifest.ts` as a first-class planned input surface needs no other edit; live pose chips follow the mock |
 | **M2** | Settings write path (optimistic + ack), profiles, offline banner | rejected patch rolls back with toast; profile switch = one batched patch; reconnect works |
 | **M3** | Command palette, Safety page, Profile page, Add-module library | every setting reachable by search and highlighted on open; estop works against the mock |
 | **M4a** | Real `ui_bridge.py` + `settings.py` + `APPLY`; Eyes screen mirrors the engine's existing calibration progress | contract tests pass against the real bridge; UI open/closed does not change engine FPS; settings survive engine restart |
 | **M4b** | Accuracy check UI (`validate.start`), gauge with real numbers, calibration result handling | no placeholder numbers shown anywhere |
 | **M5** | Tauri shell: sidecar, tray, global hotkey, overlay window, real calibration overlay window, installer | hotkey pauses with app closed to tray; buttons released on any exit path; calibration targets land on correct pixels on a second monitor / 125–150 % scaling |
-| **M6** | New modules (Voice, Macros...) using the checklist in section 4 | each new module needs only its folder + engine keys |
+| **M6** | Future optional modules (Macros...) using the checklist in section 4; Voice is part of the core multimodal interaction plan | each new module needs only its folder + engine keys |
 
 ---
 
@@ -700,3 +700,18 @@ Add scenarios: camera lost, engine offline, rejected patch, `needs: 'restart-eng
 5. Should profiles auto-switch by foreground app (e.g. Gaming when a game is focused)? Not designed yet; would add a rules editor to the Profile page.
 6. Single monitor or multi-monitor users? Decides how much calibration-overlay work M5 needs.
 7. Windows version floor (Windows 10 needs the WebView2 runtime installed; Windows 11 ships it).
+
+---
+
+## Product-direction override — 2026-10-30
+
+This UI architecture reference predates the accepted hand-first multimodal plan. Preserve the component/system design, but apply the following product rules:
+
+- Hand gestures are the primary input experience and should receive the strongest navigation and interaction emphasis.
+- The Gaze surface is **pointer tracking only**: calibration, tracking readiness, smoothing/hold settings, monitor selection, confidence and pointer ownership. It must not expose wink/blink-click or gaze-dwell actions.
+- Voice is an important planned input surface, not a throwaway “soon” novelty tile. Until implemented, show it as planned/unavailable rather than pretending it is operational. The surface should provide microphone selection/permission, push-to-talk or explicit listening, visible listening indicator, supported commands (“click” / “click it”), command outcome and privacy explanation.
+- Home/system must show the current pointer owner (Physical Mouse / Hand / Gaze), whether voice listening is enabled, and whether each subsystem is genuinely connected. Do not use mock values for live status.
+- A gaze or hand pointer target is acted on only when a valid voice command is received and target freshness/stability/source ownership checks pass. Hand PINCH remains independently available.
+- No raw audio or transcript is persisted/uploaded by default. No speaker recognition, open-ended voice assistant or arbitrary voice-triggered action.
+
+See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for command semantics, safety arbitration, privacy and acceptance requirements.
