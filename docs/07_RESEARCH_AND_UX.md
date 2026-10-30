@@ -4,7 +4,7 @@
 > **Document class: research and study design baseline.** Findings, hypotheses and study protocols are not claims that formal experiments or user studies have been completed. Consult the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) for evidence. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS (studies planned, some findings already validated)  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Researchers, Designers, Product  
 **Related docs:** [04_ML_AND_DATASET](./04_ML_AND_DATASET.md) · [03_GESTURE_ENGINE](./03_GESTURE_ENGINE.md)
 
