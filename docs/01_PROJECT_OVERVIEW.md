@@ -20,12 +20,14 @@ GestureFlow is a local-first, hand-gesture-first desktop interaction system: han
 
 ### 2.1 What We Are Building
 
-A **local-first, privacy-preserving, vision-based spatial interaction platform** for Windows that:
+A **local-first, privacy-preserving, hand-gesture-first multimodal interaction platform** for Windows that:
 
-1. Transforms a standard webcam into a gesture-controlled input device (cursor, click, scroll, drag).
-2. Allows users to transfer files to nearby devices by physically "grabbing" and "carrying" content with their hand, then "releasing" it at a target device — the **grab-carry-release** metaphor.
-3. Processes everything on-device. No cloud APIs. No camera data leaves the machine.
-4. Ships as a single installer. No Python knowledge required.
+1. Uses deliberate hand gestures as the primary control method for relative cursor movement, clutching, direct click/drag and scrolling.
+2. Uses calibrated gaze only for smooth pointer tracking and target positioning when hand control is not engaged. Gaze never clicks or triggers actions.
+3. Uses explicit voice commands as an important action layer: the user can gaze at or point to a control and say "click" / "click it" to perform one validated action at the current target.
+4. Preserves the planned grab-carry-release workflow for transferring files to nearby devices.
+5. Processes camera and speech inputs locally. Speech recognition is intended to be offline; no raw audio is retained or uploaded.
+6. Targets a single installer that non-technical Windows users can run.
 
 ### 2.2 The Core Interaction Model
 
@@ -72,13 +74,15 @@ This project is NOT differentiating by having more gestures, using MediaPipe (ev
 
 | Priority | Goal |
 |---|---|
-| G1 | Reliable, comfortable single-hand cursor control on Windows with a standard webcam |
-| G2 | A small, precise set of well-executed gestures reliable under household lighting |
-| G3 | A single installable binary that non-technical users can run |
-| G4 | Local-first, privacy-preserving: no camera data leaves the device |
-| G5 | Formal usability evaluation comparing gesture control to conventional mouse |
-| G6 (Research) | Cross-device file transfer via grab-carry-release gesture |
-| G7 (Research) | Formal ML experiment comparing rule-based vs. trained classifier |
+| G1 | Reliable, comfortable **hand-gesture-first** cursor control on Windows with a standard webcam |
+| G2 | A small, precise gesture vocabulary with reliable clutch, click/drag and scroll behaviour |
+| G3 | Calibrated, smooth **gaze-only pointer tracking** that complements hand control and never auto-clicks |
+| G4 | Safe local **voice commands** at a stable gaze- or hand-positioned target, initially "click" / "click it" |
+| G5 | Local-first privacy for camera, gaze and speech processing |
+| G6 | A single installable Windows application for non-technical users |
+| G7 | Formal usability evaluation of hand, gaze and multimodal interaction |
+| G8 (Research) | Cross-device file transfer via grab-carry-release gesture |
+| G9 (Research) | Formal ML experiment comparing rule-based vs. trained hand-gesture classifier |
 
 ### Non-Goals
 
