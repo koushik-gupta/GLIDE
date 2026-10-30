@@ -12,7 +12,7 @@
 
 ## 1. The One-Line Description
 
-GestureFlow lets you control your computer and transfer files to nearby devices using only your hand and an ordinary webcam — no special hardware, no cloud, fully private.
+GestureFlow is a local-first, hand-gesture-first desktop interaction system: hands provide primary control, gaze smoothly positions the pointer, and voice confirms explicit actions at the current target. It also plans nearby-device file transfer — without specialised hardware or cloud processing.
 
 ---
 
@@ -88,7 +88,7 @@ This project is NOT differentiating by having more gestures, using MediaPipe (ev
 | NG2 | macOS or Linux support | Win32 is too tightly coupled in V1 |
 | NG3 | Cross-network (internet) file transfer | Local LAN only — complexity and security scope |
 | NG4 | Real-time camera video stream to the UI | Hard privacy boundary |
-| NG5 | Voice recognition integration | Separate project domain |
+| NG5 | Free-form conversational assistant, dictation, speaker identification or arbitrary voice-triggered code execution | Outside scope; narrow local allow-listed voice commands are in scope |
 | NG6 | Air keyboard as primary input | Accessibility edge case only |
 | NG7 | Physical monocular phone targeting in V1 | Not reliable without depth sensor — Research only |
 
