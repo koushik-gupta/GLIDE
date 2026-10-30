@@ -4,7 +4,7 @@
 > **Document class: target architecture.** The Python-to-C++ IPC diagrams and ADRs below describe the intended architecture. The active prototype currently uses `main_hybrid.py` with direct Python Win32 input; see the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) before treating any diagram as as-built. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** All developers  
 **Related docs:** [03_GESTURE_ENGINE](./03_GESTURE_ENGINE.md) · [05_CROSS_DEVICE_TRANSFER](./05_CROSS_DEVICE_TRANSFER.md)
 
