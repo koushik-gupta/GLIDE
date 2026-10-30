@@ -540,7 +540,7 @@ Maintain `TECHNICAL_DEBT.md` in the repository root. Every shortcut taken must b
 
 ---
 
-*Document 08 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 08 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
 
 ---
 
