@@ -6,7 +6,7 @@
 
 ---
 
-> **Phase 0 baseline: 100% complete (reviewed 2026-10-28).** Read [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) for closure evidence and document-control rules. Design documents describe intended architecture; [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) is the authority for verified as-built status.
+> **Product direction amendment (2026-10-30):** GestureFlow is hand-gesture-first, with gaze used only for smooth pointer tracking and voice used for explicit, allow-listed commands such as “click” at a gaze- or hand-positioned target. Eye-blink/wink actions are out of scope. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md). Phase 0 remains a documentation/research baseline, not implementation certification. Design documents describe intended architecture; [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) remains the authority for the audited as-built snapshot.
 
 ## Document Library
 
@@ -22,6 +22,7 @@
 | 08 | [ENGINEERING_QUALITY.md](./08_ENGINEERING_QUALITY.md) | Testing strategy, observability, CI/CD, performance targets, packaging | QA / DevOps |
 | 09 | [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) | 31-phase roadmap, dependency graph, phase table, MVP/V1/V2 boundaries | All |
 | 10 | [RISK_AND_DECISIONS.md](./10_RISK_AND_DECISIONS.md) | Risk register, technical debt rules, feature prioritisation, license inventory | All |
+| 11 | [MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) | Accepted hand-first interaction direction: hand gestures, gaze-only pointer tracking, voice commands, arbitration, safety and privacy | All |
 | Audit | [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) | Evidence-based implementation, test/build results, deficits, and priorities | All |
 | Phase 0 | [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) | Closure decision, review evidence, scope and maintenance rules | All |
 
