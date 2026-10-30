@@ -458,7 +458,7 @@ zoom_delta = (current_dist - previous_dist) * ZOOM_SENSITIVITY
 
 ---
 
-*Document 03 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 03 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
 
 ---
 
