@@ -35,7 +35,7 @@ GestureFlow is a touchless mouse (eyes aim, hand refines/acts). The app is a **c
 | Eye-friendly targets | Interactive targets ≥ 48 px high, whole rows clickable, generous gaps. The app may be operated with the product itself. |
 | Extensible by default | New capability (voice, macros...) = one new module folder. No core edits except adding it to a list of icons if needed. |
 | Calm motion | Micro-animations are feedback (hover, toggle, state change) or ambient (aurora, orb). Nothing blocks input. Everything respects reduced-motion. |
-| Safe by default | Risky features (winks, palm swipe) ship **off**. Pause/emergency stop is always one click or one hotkey away. |
+| Safe by default | Optional palm swipe ships **off**. Wink/blink action features are excluded from the current product scope and must not be exposed as controls. Pause/emergency stop is always one click or one hotkey away. |
 
 Visual material: **frosted glass over a slow aurora**, soft-embossed switches (neumorphic knob), glowing gradient accents, pill and asymmetric-radius shapes. No flat grey cards, no hard borders.
 
@@ -170,7 +170,7 @@ export default {
   status: 'active', order: 20, route: '/gestures',
   Page: lazy(() => import('./GesturesPage')),
   summary: s => `${[s['gestures.left_click'], s['gestures.right_click'], s['gestures.fist_clutch'],
-                    s['gestures.scroll'], s['gestures.winks'], s['gestures.swipe']].filter(Boolean).length} gestures on`,
+                    s['gestures.scroll'], s['gestures.swipe']].filter(Boolean).length} gestures on`,
   settings: [
     { key: 'gestures.pinch_ratio', type: 'slider', label: 'Click sensitivity', display: 'dial',
       min: 0.20, max: 0.45, step: 0.01, default: 0.30, apply: 'hot', cli: '--pinch-ratio',
@@ -513,7 +513,7 @@ Reference canvas 1120×720; build with CSS grid so it also works at 960×620 and
 ### 8.2 Gestures (module)
 * **Left top: Live recognition** (replaces the removed pinch preview). Big label of `state.pose` (+ `pinch.button` → "Pinch · left click"), 5 pose chips, and an **Armed / Blocked** pill with the reason from the last `event: blocked` ("Fist", "Waiting 250 ms", "Hand near edge"). `ENGINE+` for `pose`/`armed`.
 * **Left bottom: Fine-tuning dials** (3): Click sensitivity, Hold to confirm, Scroll speed. Generated from settings with `display:'dial'`.
-* **Right: tile stack** (alternate tiles are nudged 14 px for rhythm): Left click, Right click, Fist clutch, Two-finger scroll, Wink clicks (off), Palm swipe (off), Custom gesture (dashed, "coming soon"). Each tile's toggle = enable, chevron reveals that gesture's slider(s). Enabling Winks/Swipe the first time shows a one-time confirm toast explaining the false-trigger risk.
+* **Right: tile stack** (alternate tiles are nudged 14 px for rhythm): Left click, Right click, Fist clutch, Two-finger scroll, Palm swipe (off), Custom gesture (dashed, "coming soon"). Do not show a wink-click tile. Each active hand-gesture tile's toggle = enable, chevron reveals that gesture's slider(s).
 * **Empty/disabled:** controls whose engine hook is missing render dimmed with a "needs engine update" tag.
 
 ### 8.3 Eyes (module)
