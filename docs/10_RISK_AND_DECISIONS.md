@@ -425,6 +425,6 @@ All items in Section 6 (Production Release Checklist) must be checked. There are
 | ADR-012 | Local, replaceable speech-recognition adapter and deterministic allow-listed commands; start with click | ✅ Accepted 2026-10-30 |
 | ADR-013 | Gaze has no blink/wink/dwell action mapping; use calibrated/smoothed pointer tracking only | ✅ Accepted 2026-10-30 |
 
-The pre-existing ADR-008/009/010 decisions (update mechanism, logging framework, model registry) retain their original identifiers. This amendment does not mark the new modalities as implemented.
+The pre-existing ADR-008/009/010 decisions (update mechanism, logging framework, model registry) retain their original identifiers. This amendment does not mark the new modalities as implemented. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for the accepted scope and implementation gates.
 
 
