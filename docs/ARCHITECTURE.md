@@ -41,7 +41,7 @@ See [09_ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) for the full 31-phase
 
 ---
 
-*This file is retained only as an entry point. It will not be updated. All updates go to the library above.*
+*This file remains a historical architecture entry point. Its 2026-10-30 product-direction note is a pointer to the current multimodal plan; detailed updates belong in the numbered library and [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).*
 
 
 ```
