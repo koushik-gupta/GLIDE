@@ -354,3 +354,12 @@ Also remove or explicitly archive generated/duplicate artifacts (`ai.zip`, `ai/s
 6. Only then begin the post-MVP roadmap (two-hand, datasets/ML, transfer, PWA, packaging, CI/CD, formal user studies).
 
 **Bottom line:** about half of the MVP's code-level building blocks exist, but roughly three quarters of the work needed for a credible, tested, user-runnable MVP remains. The full 31-phase product is still in its early prototype stage.
+
+---
+
+## Product direction note added after this audit (2026-10-30)
+
+This report remains an **as-built evidence snapshot dated 2026-10-28**. Its test counts, implementation findings, runtime wiring observations and limitations have not been retroactively changed by the product-plan update.
+
+On 2026-10-30, the product direction was amended: hand gestures remain primary; gaze is restricted to calibrated/smoothed pointer tracking only; voice becomes an explicit local command layer, initially “click” / “click it” at a stable target positioned by gaze or hand. Eye-blink/wink/dwell action triggers are out of scope. The new design is documented in [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) and is **planned work**, not verified implementation. Consequently, the audit's earlier gaze/eye-control findings should be read as observations about the historical prototype, not as permission to retain wink-click features in the future product.
+
