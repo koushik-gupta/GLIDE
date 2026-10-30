@@ -14,15 +14,16 @@
 
 | Milestone | Phases | What it includes |
 |---|---|---|
-| **MVP** | 0–6 | Working gesture cursor control. Safety engine. Calibration. No packaging, no transfer, no ML. |
-| **V1** | 0–25 | Packaged .msi installer. Cross-device file transfer. Mobile PWA. Security hardened. Formally evaluated. |
-| **V2** | Future | C++ monolith (no Python). ML classifier. Physical phone targeting (if validated). |
-| **Research** | Concurrent | Experiments A–E. Usability studies 1–3. Published findings. |
-| **Future / Don't build** | — | Voice, virtual keyboard, air drawing, macOS, cloud, AR overlay |
+| **Hand-control MVP (foundation)** | 0–6 | Working hand-gesture cursor control. Safety engine. Calibration. No packaging, transfer or ML. |
+| **Multimodal interaction MVP** | 0–7A | Hand gestures remain primary; gaze provides smooth pointer tracking only; local voice confirms an explicit action such as “click” at a stable hand/gaze target. No blink/wink actions. |
+| **V1** | 0–25 (including 7A) | Packaged .msi installer. Multimodal interaction. Cross-device file transfer. Mobile PWA. Security hardened. Formally evaluated. |
+| **V2** | Future | C++ monolith (no Python). ML hand-gesture classifier. Physical phone targeting (if validated). |
+| **Research** | Concurrent | Hand-gesture ML experiments, gaze/voice interaction validation, transfer experiments and usability studies. |
+| **Future / Don't build** | — | Free-form voice assistant, dictation, speaker recognition, arbitrary voice-triggered code execution, virtual keyboard, air drawing, macOS, cloud, AR overlay |
 
 ---
 
-## 2. Critical Path to MVP (Phases 0–6)
+## 2. Critical Path to Hand-Control MVP (Phases 0–6)
 
 ```
 Phase 0 (Architecture)
@@ -43,6 +44,9 @@ MVP ✓
 ```
 
 The clutch model (Phase 5) is the most critical single implementation item. Everything else is secondary.
+
+**Next product milestone:** after the hand-control foundation is stable, Phase 7 formalises interaction state and Phase 7A adds the gaze pointer + voice command path. Completion of Phase 7A is the exit gate for the **Multimodal Interaction MVP**; do not describe Phase 0–6 alone as the complete multimodal product.
+
 
 ---
 
