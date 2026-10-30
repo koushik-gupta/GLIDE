@@ -4,7 +4,7 @@
 > **Document class: UI design baseline.** The maintained implementation is React/Vite served by the Rust daemon, not the historical Next.js structure described in parts of this document. The UI polls daemon REST endpoints but does not yet expose verified AI/core telemetry. See the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS (UI currently broken — see BUG-004)  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** UI/Frontend Engineers, Designers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md)
 
