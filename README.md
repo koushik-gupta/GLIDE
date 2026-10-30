@@ -1,4 +1,4 @@
-# GestureFlow 🖐️
+# GLIDE 🖐️
 
 > A high-performance, hands-free OS control system using real-time hand gesture recognition.
 
@@ -10,7 +10,7 @@
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│                        GestureFlow                         │
+│                           GLIDE                            │
 │                                                            │
 │  ┌──────────┐    IPC     ┌──────────┐    Win32   ┌──────┐ │
 │  │ Python   │ ─────────► │  C++     │ ─────────► │  OS  │ │
@@ -42,7 +42,7 @@
 ## Directory Structure
 
 ```
-GestureFlow/
+GLIDE/
 ├── core/               ← C++ Engine (performance-critical OS integration)
 │   ├── include/        ← Public header files (.hpp)
 │   └── src/            ← Source files (.cpp)
