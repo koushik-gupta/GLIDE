@@ -4,7 +4,7 @@
 > **Document class: future-phase design baseline.** Discovery, pairing, transfer and PWA content below are specifications, not current product capabilities. Consult the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) for current evidence. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 📋 PLANNED (Phase 15–18)  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Backend / Networking Engineers, Security Reviewers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [10_RISK_AND_DECISIONS](./10_RISK_AND_DECISIONS.md)
 
