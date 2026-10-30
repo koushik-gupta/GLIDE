@@ -154,7 +154,7 @@ Do these **in order, re-running `--validate-gaze` after each**; keep a change on
 * **Performance:** log per-stage time (capture, hands, face, logic) every 5 s and end-to-end FPS; consider running FaceMesh every 2nd frame while in HAND mode (gaze is locked out then).
 * **Multi-monitor / DPI:** test with a secondary monitor to the left/above the primary and at 125-150 % scaling; confirm calibration targets and `press_at` land on the right pixel.
 * **Config:** one `config.toml`/JSON with all thresholds and a documented `--help`; profile file per user.
-* **Docs:** a short README: install, first-run calibration, gestures table (pinch left/right, fist clutch, two-finger scroll up/down, optional swipe/winks), troubleshooting using the new trace/validation tools.
+* **Docs:** a short README: install, first-run calibration, gestures table (pinch left/right, fist clutch, two-finger scroll up/down, optional swipe; no eye-action gestures), troubleshooting using the new trace/validation tools.
 
 ---
 
