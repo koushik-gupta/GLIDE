@@ -45,7 +45,7 @@ MVP ✓
 
 The clutch model (Phase 5) is the most critical single implementation item. Everything else is secondary.
 
-**Next product milestone:** after the hand-control foundation is stable, Phase 7 formalises interaction state and Phase 7A adds the gaze pointer + voice command path. Completion of Phase 7A is the exit gate for the **Multimodal Interaction MVP**; do not describe Phase 0–6 alone as the complete multimodal product.
+**Next product milestone:** after the hand-control foundation is stable, Phase 7 formalises interaction state and Phase 7A adds the gaze pointer + voice command path. Completion of Phase 7A is the exit gate for the **Multimodal Interaction MVP**; do not describe Phase 0–6 alone as the complete multimodal product. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for command, privacy and safety details.
 
 
 ---
