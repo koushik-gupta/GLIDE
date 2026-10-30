@@ -388,3 +388,22 @@ The architecture must now represent three distinct input responsibilities:
 **Gaze pipeline:** eye/iris estimation → calibration and quality/confidence checks → gaze-specific temporal smoothing → pointer arbiter. Natural blinking is ignored, not interpreted. Low-confidence gaze holds the last safe position or yields pointer ownership. Do not reuse hand smoothing thresholds without measurement.
 
 The Python→C++ diagrams remain target architecture only where the current audit says those paths are not connected to the active hybrid runtime. These new modality requirements do not resolve the runtime split by themselves. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
+
+### ADR-011 — Hand-First Multimodal Interaction
+
+**Decision (2026-10-30):** Hand gestures remain the primary control. Gaze is restricted to calibrated/smoothed pointer tracking. Voice is an explicit action-request channel at a stable target positioned by hand or gaze. Physical mouse override takes precedence; active hand control takes precedence over gaze.
+
+**Constraints:** No blink/wink/dwell actions, no competing pointer injection, and no voice-triggered action against a stale or ownerless target.
+
+### ADR-012 — Local Voice Commands
+
+**Decision (2026-10-30):** Speech recognition runs behind a replaceable adapter, with local/offline recognition as a product requirement. Begin with a deterministic allow-list for “click” / “click it”.
+
+**Constraints:** Explicit listening state, visible microphone indicator, one action per utterance, duplicate/freshness/target checks, no raw-audio retention/upload and no arbitrary natural-language execution.
+
+### ADR-013 — Gaze Is Pointer-Only
+
+**Decision (2026-10-30):** Gaze output may position the pointer after calibration, confidence checks and smoothing. It never activates controls by itself.
+
+**Constraints:** Natural blinking/winking is not an action; no gaze dwell-click. Low-confidence tracking holds the last safe pointer or yields ownership.
+
