@@ -60,4 +60,4 @@ The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine
 
 ---
 
-*Index version: 1.0 — Last updated: 2026-10-04*
+*Index version: 1.1 — Last updated: 2026-10-30*
