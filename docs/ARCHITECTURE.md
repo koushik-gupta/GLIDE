@@ -255,3 +255,19 @@ The 1€ Filter (Casiez et al., 2012) is the gold standard in HCI research for p
 - **Camera indicator** — Windows always shows the camera LED when OpenCV has it open
 - **Kill switch** — Ctrl+Shift+Q immediately stops all processes including the camera
 - **Localhost only** — the settings API is bound to `127.0.0.1` (not `0.0.0.0`)
+
+---
+
+## Product direction update — 2026-10-30
+
+This retained architecture entry point predates the current multimodal product plan. For new architecture work, follow [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) and the amended [02_SYSTEM_ARCHITECTURE.md](./02_SYSTEM_ARCHITECTURE.md).
+
+- **Hand gestures remain primary** for deliberate cursor control and gesture actions.
+- **Gaze is pointer-only:** calibrated and smoothed pointer tracking; no blink/wink/dwell actions.
+- **Voice is an explicit command layer:** initially “click” / “click it” at a fresh, stable target positioned by gaze or hand.
+- **Pointer arbitration:** physical mouse override > active hand > gaze; voice does not move the pointer.
+- Speech recognition is intended to be local/offline, visibly enabled, and deterministic/allow-listed. No raw audio retention or arbitrary voice execution.
+
+The historical process diagrams and technology references in this file are preserved for traceability; they are not proof of the currently wired runtime. Consult the audit report for as-built status.
+
+
