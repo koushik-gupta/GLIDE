@@ -541,3 +541,35 @@ Maintain `TECHNICAL_DEBT.md` in the repository root. Every shortcut taken must b
 ---
 
 *Document 08 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Multimodal quality gates (2026-10-30)
+
+Add the following independent test areas to the existing Python/C++/Rust/UI quality plan. These are **new requirements**, not claims that test coverage exists today.
+
+### Gaze pointer tests
+- Calibration persistence and reload; invalid/stale profile handling.
+- Synthetic and recorded gaze traces for smoothing, jitter, target stability, head movement, monitor origin and DPI scaling.
+- Natural blink, wink, squint and temporary eye-tracking loss must not trigger actions.
+- Low-confidence/lost gaze holds the last safe pointer location or yields ownership; no pointer teleportation.
+- Hand-to-gaze and gaze-to-hand ownership changes must not cause cursor jumps or competing SendInput events.
+
+### Voice command tests
+- Listening disabled, microphone denied/disconnected and recogniser crash all fail closed; hand and gaze remain operational.
+- Positive utterances for “click” / “click it”; negative tests for ordinary conversation, background media, similar-sounding phrases, ambiguous commands and low-confidence recognition.
+- One utterance causes at most one click; repeated/late recognition events are deduplicated.
+- No click when pointer target is absent, stale, unstable, moving, or owned by a source that changed during the command.
+- Physical mouse override, emergency stop, application shutdown and target loss cancel pending commands.
+- Test that no raw audio or transcript is persisted or uploaded; logs contain only minimal non-sensitive outcomes/diagnostics.
+
+### Multimodal end-to-end scenarios
+1. Hand POINT positions cursor → voice “click” → exactly one click at the current hand target.
+2. Hand inactive → gaze positions cursor → voice “click” → exactly one click at the current gaze target.
+3. Hand control re-engages while a voice command is pending → target invalidated/revalidated; no stale click.
+4. Physical mouse moves during voice recognition → pending automated action cancelled.
+5. Microphone unavailable → hand-only and gaze-only behaviours remain functional.
+6. Natural blinking during gaze tracking → tracking may briefly vary according to estimator confidence, but no action is triggered.
+
+Report measured gaze error/jitter/recovery, false and missed voice commands, one-shot action correctness, command latency and resource cost. Choose numerical thresholds from pilot baselines; do not fabricate pass status.
+
