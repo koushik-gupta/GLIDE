@@ -418,3 +418,17 @@ useEffect(() => {
 ---
 
 *Document 06 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+The UI plan now has three clearly separated input surfaces while preserving the existing visual system:
+
+- **Gestures (primary):** live hand pose, gesture controls, calibration and hand-specific safety feedback.
+- **Gaze (pointer tracking only):** gaze tracking readiness, calibration quality, smoothing/hold settings, monitor selection, pointer ownership and clear unavailable/lost states. Do not expose wink/blink click settings in the product UI.
+- **Voice (important planned modality):** microphone selection/permission, push-to-talk or explicit listening toggle, visible microphone/listening status, supported command examples (initially “click” / “click it”), command accepted/rejected feedback and privacy explanation. Voice is not a generic assistant.
+
+Home/system status must show which source currently owns the pointer (Physical Mouse, Hand or Gaze) and whether voice listening is enabled. Do not show mock command confidence, FPS, gaze accuracy or engine status as real telemetry. If the voice engine is not implemented or microphone access fails, label it unavailable and leave hand/gaze control usable.
+
+A gaze target by itself never clicks. Voice can issue one click only at a fresh, stable target positioned by gaze or hand, after source arbitration and command safety checks. No eye-blink/wink action controls. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
