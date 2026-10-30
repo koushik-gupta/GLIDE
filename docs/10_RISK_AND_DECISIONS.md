@@ -337,7 +337,7 @@ In this exact order:
 
 ### Q6: What will NOT be built?
 
-macOS/Linux support, voice integration, virtual keyboard, air drawing, cloud gesture recognition, physical phone targeting (unless Phase 19 validates it), real-time camera video stream to UI.
+macOS/Linux support, free-form voice assistant/dictation, speaker recognition, arbitrary voice-triggered code execution, virtual keyboard, air drawing, cloud gesture recognition, physical phone targeting (unless Phase 19 validates it), real-time camera video stream to UI. Narrow local allow-listed voice commands are in scope under the 2026-10-30 plan amendment.
 
 ### Q7: What could cause the project to FAIL?
 
