@@ -142,13 +142,14 @@ Motivated by novelty. Abandons the system quickly if false activations are frequ
 
 ### 5.3 What Is Completely Missing
 
-The following have zero implementation — not even a stub:
+The following were missing, incomplete or unverified in the 2026-10-28 audit. This is an as-built gap list, not a claim that no experimental code exists:
 
 - Relative cursor movement / clutch model
 - Temporal gesture classification (state machine with history)
 - Confidence thresholding + hysteresis
 - Multi-hand tracking
-- Calibration system
+- Persisted, validated gaze calibration and reliable gaze pointer-source arbitration
+- Local voice recognition, deterministic command parsing and safe target-aware action dispatch
 - Safety engine (dwell, cooldown, confidence guard)
 - Cross-device discovery and transfer
 - Mobile companion
