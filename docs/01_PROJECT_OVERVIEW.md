@@ -240,3 +240,18 @@ cd ui && npm install && npm run build
 ---
 
 *Document 01 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+This amendment supersedes older wording that treated voice as a non-goal or described GestureFlow as hand-only. Preserve the original sections as the historical vision baseline, but use this updated product contract for new work:
+
+- **Hand gestures remain the primary interaction.** POINT/clutch movement, PINCH click/drag, FIST clutch release and two-finger scrolling remain the central user experience.
+- **Gaze is retained only as smooth pointer tracking and target positioning.** It may own the pointer when deliberate hand control is not engaged. It does not perform clicks or any other action.
+- **Voice becomes an important, explicit action layer.** The initial target flow is: gaze at or point to a button, say “click” / “click it”, validate the target and execute one click.
+- No wink, blink, squint, eyelid, gaze-dwell or automatic gaze-click feature is in the current scope. Existing eye-gesture experiments are historical/reference material only.
+- Physical mouse input overrides automated pointer movement. Voice never moves the pointer; it acts only at a fresh, stable target belonging to the active hand/gaze pointer source.
+- Speech recognition is intended to be local/offline. Start with push-to-talk or an explicitly enabled listening session, visible listening state, no raw-audio retention, no transcript logging by default, and a deterministic allow-list rather than open-ended voice execution.
+
+The audited implementation snapshot is not changed by this plan amendment. Gaze calibration, gaze source arbitration, local speech recognition, safe command dispatch and their UI are **planned work**, not claims about existing implementation. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for full acceptance gates and failure semantics.
