@@ -2,7 +2,7 @@
 ## 31-Phase Roadmap, Dependency Graph, MVP/V1/V2 Boundaries, Phase Table
 
 **Status:** 📋 PLANNING  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Everyone  
 **Related docs:** [01_PROJECT_OVERVIEW](./01_PROJECT_OVERVIEW.md) · [10_RISK_AND_DECISIONS](./10_RISK_AND_DECISIONS.md)
 
