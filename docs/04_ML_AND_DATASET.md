@@ -328,3 +328,17 @@ def softmax(x: np.ndarray) -> np.ndarray:
 ---
 
 *Document 04 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+The dataset and classifier plan in this file is specifically for **hand gesture recognition**. It must not be broadened into a multimodal biometric dataset.
+
+- Keep the existing hand-landmark labels, gesture classes, participant-grouped splits and consent requirements for hand-gesture ML.
+- Gaze is a separate calibrated pointer-estimation problem. It needs its own non-identifying calibration/validation measurements (e.g. gaze samples and screen targets), not new wink/blink action classes in the hand classifier.
+- Voice is a separate local speech-to-command subsystem. Evaluate recognition engines and command parsing independently; do not collect voiceprints or add raw audio/transcripts to the hand dataset.
+- Eye-blink/wink command detection is not part of the current product scope. The older EAR/wink experiments can remain in the repository as historical research material, but must not be wired into the active product path.
+- Voice intent must be a narrow deterministic allow-list, not an ML model that translates arbitrary speech into actions.
+
+This separation protects model validity, privacy and the project's hand-first identity. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
