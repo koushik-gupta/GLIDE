@@ -327,7 +327,7 @@ def softmax(x: np.ndarray) -> np.ndarray:
 
 ---
 
-*Document 04 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 04 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
 
 ---
 
