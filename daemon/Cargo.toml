@@ -1,0 +1,62 @@
+[package]
+name        = "gestureflow-daemon"
+version     = "0.1.0"
+edition     = "2021"
+description = "GestureFlow system daemon — system tray, IPC config server, and settings API"
+authors     = ["GestureFlow Team"]
+
+[[bin]]
+name = "gestureflow_daemon"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime
+tokio       = { version = "1",  features = ["full"] }
+
+# Serialization (config files + API responses)
+serde       = { version = "1",  features = ["derive"] }
+serde_json  = "1"
+
+# System tray icon (Windows native)
+tray-icon   = "0.26"
+
+# Native window + WebView2 for the settings UI.
+#
+# A window hosted by this process rather than a browser tab: a tab is a
+# document, with a close button that kills the app, and GestureFlow has to
+# survive having its window closed. tao pumps the Windows message loop (which
+# must run on the main thread) and wry hosts WebView2 inside it — both are what
+# Tauri is built from, without a second binary or a second toolchain.
+tao         = "0.37"
+wry         = "0.57"
+
+# HTTP server for settings UI API
+axum        = "0.7"
+tower       = "0.4"
+tower-http  = { version = "0.5", features = ["fs", "cors"] }
+
+# Config file (TOML)
+toml        = "0.8"
+
+# Logging
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "1"
+
+# Used only to hide the console window when the daemon is started at login.
+# The executable keeps the console subsystem so that running it from a terminal
+# still prints logs; the boot entry hides the window it would otherwise open.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level   = 3
+lto         = true
+codegen-units = 1
+strip       = true    # Strip debug symbols for smaller binary

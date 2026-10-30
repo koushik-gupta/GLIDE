@@ -1,0 +1,19 @@
+{
+  "version": "0.1.0",
+  "camera_index": 0,
+  "daemon_port": 8787,
+  "engine_port": 7878,
+  "gesture": {
+    "sensitivity": 1.0,
+    "wake_gesture": "PEACE_SIGN",
+    "enable_scroll": true,
+    "enable_media_keys": true,
+    "dead_zone": 0.005
+  },
+  "smoother": {
+    "min_cutoff": 1.0,
+    "beta": 0.007
+  },
+  "autostart": false,
+  "show_debug": false
+}

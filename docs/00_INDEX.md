@@ -1,0 +1,60 @@
+# GestureFlow — Documentation Index
+
+> **Single source of navigation for the entire project.**  
+> Every significant decision, experiment, risk, and checklist lives in one of the documents below.  
+> Update this index whenever a new document is added.
+
+---
+
+> **Phase 0 baseline: 100% complete (reviewed 2026-10-28).** Read [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) for closure evidence and document-control rules. Design documents describe intended architecture; [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) is the authority for verified as-built status.
+
+## Document Library
+
+| # | File | Purpose | Audience |
+|---|---|---|---|
+| 01 | [PROJECT_OVERVIEW.md](./01_PROJECT_OVERVIEW.md) | Vision, product goals, non-goals, personas, honest current state | Everyone |
+| 02 | [SYSTEM_ARCHITECTURE.md](./02_SYSTEM_ARCHITECTURE.md) | Runtime architecture, data-flow pipeline, ADRs, IPC protocol | Developers |
+| 03 | [GESTURE_ENGINE.md](./03_GESTURE_ENGINE.md) | Gesture vocabulary, normalisation, rule-based classifier, safety engine, state machine | AI / CV Engineers |
+| 04 | [ML_AND_DATASET.md](./04_ML_AND_DATASET.md) | ML strategy, model candidates, training pipeline, dataset specification, versioning | AI / ML Engineers |
+| 05 | [CROSS_DEVICE_TRANSFER.md](./05_CROSS_DEVICE_TRANSFER.md) | Transfer architecture, networking, security, mobile PWA, spatial targeting | Backend / Networking |
+| 06 | [FRONTEND_AND_UI.md](./06_FRONTEND_AND_UI.md) | Design system, pages, calibration wizard, onboarding, accessibility | UI / Frontend |
+| 07 | [RESEARCH_AND_UX.md](./07_RESEARCH_AND_UX.md) | Research findings, formal experiments (A–E), UX studies, novelty assessment | Researchers / Designers |
+| 08 | [ENGINEERING_QUALITY.md](./08_ENGINEERING_QUALITY.md) | Testing strategy, observability, CI/CD, performance targets, packaging | QA / DevOps |
+| 09 | [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) | 31-phase roadmap, dependency graph, phase table, MVP/V1/V2 boundaries | All |
+| 10 | [RISK_AND_DECISIONS.md](./10_RISK_AND_DECISIONS.md) | Risk register, technical debt rules, feature prioritisation, license inventory | All |
+| Audit | [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) | Evidence-based implementation, test/build results, deficits, and priorities | All |
+| Phase 0 | [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) | Closure decision, review evidence, scope and maintenance rules | All |
+
+---
+
+## Quick Reference
+
+> **Authoritative current snapshot (2026-10-28):** Phase 0 is **100% complete**. The later implementation estimate is **~48% of written MVP scope** and **~25–30% of a verified demonstrable MVP**. The historical quick-reference subsections below are retained for traceability only; use the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) for current facts.
+
+### 🔴 Fix These Right Now (Blocks Everything)
+- **BUG-004** — `ui/app/globals.css` has `@import` inside a block → PostCSS fails → UI cannot build
+- **Clutch model missing** — absolute cursor mapping must be replaced before ANY user testing
+- **Safety engine missing** — system fires false activations constantly in real use
+
+### 🟡 Current Completion Estimate
+**~6–8% of a production-ready product.**  
+The remaining 92–94% is documented in [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md).
+
+### 🟢 Critical Path to MVP (Phases 0–6)
+```
+Phase 1 (Stabilise) → Phase 2 (Camera) → Phase 3 (Normalise) →
+Phase 4 (Gesture Engine) → Phase 5 (Air Mouse + Clutch) → Phase 6 (Safety + Calibration)
+```
+
+---
+
+## Document Conventions
+
+- Every document opens with a **Status** line (`✅ COMPLETE / 🔧 IN PROGRESS / 📋 PLANNED`).
+- Every decision is recorded with rationale — no decision without a reason.
+- `[ARCH]` prefix on git commits that change architecture documents.
+- Update `Last updated` date on every edit.
+
+---
+
+*Index version: 1.0 — Last updated: 2026-10-04*

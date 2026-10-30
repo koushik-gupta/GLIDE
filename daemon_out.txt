@@ -1,0 +1,7 @@
+[2m2026-10-04T18:59:12.573070Z[0m [32m INFO[0m [2mgestureflow_daemon[0m[2m:[0m GestureFlow Daemon v0.1.0 starting...
+[2m2026-10-04T18:59:12.574082Z[0m [32m INFO[0m [2mgestureflow_daemon::config[0m[2m:[0m No config file found. Using defaults.
+[2m2026-10-04T18:59:12.574584Z[0m [32m INFO[0m [2mgestureflow_daemon[0m[2m:[0m Config loaded.
+[2m2026-10-04T18:59:12.574986Z[0m [32m INFO[0m [2mgestureflow_daemon[0m[2m:[0m Settings API server started on http://127.0.0.1:8787
+[2m2026-10-04T18:59:12.575295Z[0m [32m INFO[0m [2mgestureflow_daemon[0m[2m:[0m System tray initializing...
+[2m2026-10-04T18:59:12.575510Z[0m [32m INFO[0m [2mgestureflow_daemon::ipc::api_server[0m[2m:[0m Settings API listening on http://127.0.0.1:8787
+[2m2026-10-04T18:59:12.575626Z[0m [32m INFO[0m [2mgestureflow_daemon::tray[0m[2m:[0m [Tray] System tray placeholder running. Press Ctrl+C to exit.

@@ -1,0 +1,73 @@
+# ── Python ──────────────────────────────────────────────────────
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+*.egg
+.pytest_cache/
+
+# ── Installer binaries (downloaded during setup, never commit) ───
+scripts/*.exe
+scripts/*.msi
+.coverage
+htmlcov/
+
+# ── C++ Build Artifacts ──────────────────────────────────────────
+build/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.so
+*.o
+*.a
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+_deps/
+
+# ── Rust Build Artifacts ─────────────────────────────────────────
+daemon/target/
+
+# ── VS / IDE files ────────────────────────────────────────────────
+.vs/
+*.suo
+*.user
+*.sln
+*.vcxproj
+*.vcxproj.filters
+.vscode/
+*.code-workspace
+*.idea/
+*.DS_Store
+
+# ── Config / Secrets ─────────────────────────────────────────────
+gestureflow.json            # User's local config — never commit this
+*.env
+.env.*
+
+# ── Third party downloads ─────────────────────────────────────────
+third_party/mediapipe/
+third_party/opencv/
+third_party/onnxruntime/
+
+# ── Logs ──────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ── ML Datasets (too large for Git) ─────────────────────────────
+ai/training/datasets/
+ai/models/**/*.onnx
+ai/models/**/*.pt
+ai/models/**/*.tflite
+
+# ── React / Vite UI ──────────────────────────────────────────────────
+ui/node_modules/
+ui/dist/
+ui/.vite/

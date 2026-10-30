@@ -1,0 +1,326 @@
+/* ─────────────────────────────────────────────────────────────────────────
+   GestureFlow — Aurora Glass Design System  (Tailwind v4)
+   Spec: GESTUREFLOW_APP_UI_ARCHITECTURE.md §7 tokens + §7.2 materials
+   ───────────────────────────────────────────────────────────────────────── */
+@import "tailwindcss";
+
+/* ── Bundled Offline Fonts ─────────────────────────────────────────────── */
+@import "@fontsource/sora/300.css";
+@import "@fontsource/sora/400.css";
+@import "@fontsource/sora/500.css";
+@import "@fontsource/sora/600.css";
+@import "@fontsource/sora/700.css";
+@import "@fontsource/sora/800.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+/* ── CSS Houdini registered properties ──────────────────────────────── */
+@property --p        { syntax: "<angle>";  inherits: false; initial-value: 0deg;    }
+@property --mode-a   { syntax: "<color>";  inherits: true;  initial-value: #22d3ee; }
+@property --mode-b   { syntax: "<color>";  inherits: true;  initial-value: #8b5cf6; }
+
+@theme {
+  --color-bg:      #08051c;
+  --color-ink:     #ffffff;
+  --color-ink-2:   rgba(255,255,255,.72);
+  --color-ink-3:   rgba(255,255,255,.52);
+  --color-violet:  #8b5cf6;
+  --color-pink:    #ff4fa3;
+  --color-cyan:    #22d3ee;
+  --color-amber:   #ffb347;
+  --color-mint:    #34d399;
+  --color-danger:  #ff6b81;
+  --color-ok:      #34d399;
+  --color-warn:    #ffb347;
+  --color-err:     #ff6b81;
+
+  --font-ui:   "Sora", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --radius-pill: 99px;
+  --radius-xl:   44px;
+  --radius-lg:   34px;
+  --radius-md:   22px;
+  --radius-sm:   14px;
+
+  --shadow-float:       0 28px 70px rgba(6,2,30,.5);
+  --shadow-glow-cyan:   0 0 20px rgba(34,211,238,.4);
+  --shadow-glow-pink:   0 0 20px rgba(255,79,163,.4);
+  --shadow-glow-violet: 0 0 22px rgba(139,92,246,.8);
+
+  --ease-spring: cubic-bezier(.3,1.6,.5,1);
+  --ease-out:    cubic-bezier(.2,.8,.2,1);
+}
+
+/* ── All §9 Keyframes — defined globally so they work everywhere ──────── */
+/* Aurora blobs — ambient 16s */
+@keyframes drift {
+  0%   { transform: translate(0px,0px)   scale(1);    }
+  50%  { transform: translate(40px,30px) scale(1.08); }
+  100% { transform: translate(70px,50px) scale(1.15); }
+}
+/* Orb ring spin — ambient 10s */
+@keyframes spin     { to { transform: rotate(360deg); } }
+/* Orb pulse rings — ambient 3.6s */
+@keyframes ring-pulse {
+  0%   { transform: scale(.65); opacity: .7; }
+  100% { transform: scale(1.55); opacity: 0;  }
+}
+/* Chip orbit — 28s */
+@keyframes orbit   { to { transform: rotate(360deg); } }
+/* Chip counter-rotate — keeps label upright */
+@keyframes counter { to { transform: rotate(-360deg); } }
+/* Screen stagger entrance — 0.5s ease-out, --i steps */
+@keyframes stagger-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+/* Command palette open — scale .96→1 + fade 0.18s */
+@keyframes palette-in {
+  from { opacity: 0; transform: scale(.96) translateY(-8px); }
+  to   { opacity: 1; transform: scale(1)   translateY(0);    }
+}
+/* Dock tooltip slide in — 0.18s */
+@keyframes tooltip-in {
+  from { opacity: 0; transform: translateY(-50%) translateX(-6px); }
+  to   { opacity: 1; transform: translateY(-50%) translateX(0);    }
+}
+/* Shake (blocked click) — 0.35s */
+@keyframes shake {
+  0%,100% { transform: translateX(0); }
+  20%     { transform: translateX(-5px); }
+  40%     { transform: translateX(5px); }
+  60%     { transform: translateX(-3px); }
+  80%     { transform: translateX(3px); }
+}
+/* Shimmer for "soon" tiles — 3.5s */
+@keyframes shimmer {
+  0%   { background-position: -200% 0; }
+  100% { background-position:  200% 0; }
+}
+/* Slide carousel countdown progress bar */
+@keyframes slide-progress {
+  from { width: 0%; }
+  to   { width: 100%; }
+}
+/* Gaze heatmap blob pulse */
+@keyframes heat-pulse {
+  from { transform: translate(-50%,-50%) scale(0.85); opacity: 0.6; }
+  to   { transform: translate(-50%,-50%) scale(1.15); opacity: 1;   }
+}
+/* Pipeline flow dots */
+@keyframes flow-dot {
+  0%, 100% { opacity: 0.15; transform: scale(0.7); }
+  50%       { opacity: 0.9;  transform: scale(1.2); }
+}
+/* ── Per-calibration-point unique animations ── */
+/* pt0: crosshair rotate */
+@keyframes pt-crosshair { to { transform: rotate(90deg); } }
+/* pt1: sonar — ring expands and fades */
+@keyframes pt-sonar {
+  0%   { transform: scale(0.3); opacity: 0.9; }
+  100% { transform: scale(2.6); opacity: 0;   }
+}
+/* pt2: spinning arc (the SVG group rotates) */
+@keyframes pt-spin-arc { to { transform: rotate(360deg); } }
+/* pt3: diamond spin */
+@keyframes pt-diamond { to { transform: rotate(45deg) scale(1.15); } }
+/* pt4: iris open — scale from 0 */
+@keyframes pt-iris {
+  0%,100% { transform: scale(1);    opacity: 1; }
+  50%      { transform: scale(1.35); opacity: 0.6; }
+}
+/* pt5: starburst rotate */
+@keyframes pt-star { to { transform: rotate(60deg); } }
+/* pt6: bounce gravity */
+@keyframes pt-bounce {
+  0%,100% { transform: translateY(0); }
+  40%      { transform: translateY(-10px); }
+  60%      { transform: translateY(-7px); }
+}
+/* pt7: horizontal scan */
+@keyframes pt-scan {
+  0%   { transform: translateX(-14px); opacity: 0; }
+  20%  { opacity: 1; }
+  80%  { opacity: 1; }
+  100% { transform: translateX(14px);  opacity: 0; }
+}
+/* pt8: ripple-fade spiral */
+@keyframes pt-ripple {
+  0%   { transform: scale(1)   rotate(0deg);   opacity: 0.8; }
+  100% { transform: scale(2.2) rotate(180deg); opacity: 0;   }
+}
+
+/* ── Base Reset ────────────────────────────────────────────────────────── */
+@layer base {
+  *,*::before,*::after { box-sizing: border-box; }
+  html, body, #root { height: 100%; }
+  html {
+    -webkit-font-smoothing: antialiased;
+    color-scheme: dark;
+    overflow: hidden;
+  }
+  body {
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-ui);
+    font-size: .875rem;
+    font-weight: 500;
+    line-height: 1.45;
+    user-select: none;
+  }
+  h1,h2,h3,h4 { margin: 0; font-weight: 700; line-height: 1.2; }
+  p { margin: 0; }
+  a { color: inherit; text-decoration: none; }
+  button { cursor: pointer; border: none; background: none; font: inherit; color: inherit; }
+  button:disabled { cursor: not-allowed; }
+  ::selection { background: rgba(139,92,246,.3); color: #fff; }
+  * { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.14) transparent; }
+  ::-webkit-scrollbar       { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track  { background: transparent; }
+  ::-webkit-scrollbar-thumb  { background: rgba(255,255,255,.14); border-radius: 999px; }
+  :focus-visible { outline: 2px solid rgba(255,255,255,.8); outline-offset: 3px; border-radius: 8px; }
+  code, .selectable { user-select: text; }
+}
+
+/* ── Glass Materials (§7.2) ────────────────────────────────────────────── */
+@layer components {
+
+  /* Primary frosted glass panel */
+  .glass {
+    background: linear-gradient(145deg, rgba(255,255,255,.17), rgba(255,255,255,.05));
+    backdrop-filter: blur(24px) saturate(170%);
+    -webkit-backdrop-filter: blur(24px) saturate(170%);
+    border-radius: var(--radius-lg);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.4),
+      inset 0 0 0 1px rgba(255,255,255,.1),
+      var(--shadow-float);
+  }
+
+  /* Small chip glass */
+  .glass-chip {
+    background: rgba(255,255,255,.12);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.2);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  /* Lightly tinted glass */
+  .glass-tint {
+    background: linear-gradient(145deg, rgba(255,255,255,.12), rgba(255,255,255,.03));
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.25),
+      inset 0 0 0 1px rgba(255,255,255,.08);
+  }
+
+  /* ── Text gradients ─────────────────────────────────────────────────── */
+  .text-gradient-title {
+    background: linear-gradient(135deg, #fff 0%, #d8b4fe 40%, #ff4fa3 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  .text-gradient-eyes {
+    background: linear-gradient(135deg, var(--color-cyan), var(--color-violet));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  /* ── Solid gradient fills ───────────────────────────────────────────── */
+  .grad-eyes  { background: linear-gradient(135deg, var(--color-cyan),   var(--color-violet)); }
+  .grad-hand  { background: linear-gradient(135deg, var(--color-amber),  var(--color-pink));   }
+  .grad-brand { background: linear-gradient(120deg, var(--color-violet), var(--color-pink) 60%, var(--color-amber)); }
+
+  /* ── Typography utilities ───────────────────────────────────────────── */
+  .caption { font-size: .6875rem; font-weight: 700; text-transform: uppercase; letter-spacing: .14em; color: var(--color-ink-2); }
+  .mono    { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  /* ── Aurora blob ────────────────────────────────────────────────────── */
+  .blob {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(70px);
+    opacity: .72;
+    animation: drift 18s ease-in-out infinite alternate;
+    will-change: transform;
+  }
+
+  /* ── Stagger entrance — §9 row 1 ───────────────────────────────────── */
+  .stagger-child {
+    opacity: 0;
+    animation: stagger-in .5s var(--ease-out) both;
+    animation-delay: calc(var(--i, 0) * 45ms + 50ms);
+  }
+
+  /* ── Expandable tile body — §7.3 ───────────────────────────────────── */
+  .expandable-body {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows .45s var(--ease-out);
+  }
+  .expandable-body > div { overflow: hidden; min-height: 0; }
+  .expandable-body.open  { grid-template-rows: 1fr; }
+
+  /* ── Dashed "soon" tile ─────────────────────────────────────────────── */
+  .dashed-tile {
+    border: 2px dashed rgba(255,255,255,.14);
+    background: rgba(255,255,255,.025);
+  }
+  .shimmer-tile {
+    background-image: linear-gradient(90deg, transparent 30%, rgba(255,255,255,.05) 50%, transparent 70%);
+    background-size: 200% 100%;
+    animation: shimmer 3.5s ease-in-out infinite;
+  }
+
+  /* ── §9 row 10: shake animation ────────────────────────────────────── */
+  .shake { animation: shake .35s ease-in-out; }
+
+  /* ── Window-blur: pause ambient animations — §9 row 14 ─────────────── */
+  .win-blurred .blob,
+  .win-blurred .orb-ring,
+  .win-blurred .orbit-track { animation-play-state: paused !important; }
+  .win-blurred { opacity: .82; transition: opacity .4s; }
+
+  /* ── Sleek Custom Scrollbars ────────────────────────────────────────── */
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.15);
+    border-radius: 999px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.28);
+  }
+}
+
+/* ── Lite mode — prefers-reduced-transparency ───────────────────────────── */
+@media (prefers-reduced-transparency: reduce) {
+  .glass,
+  .glass-chip,
+  .glass-tint {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: rgba(22, 16, 52, .96);
+  }
+  .blob { animation: none; filter: blur(40px); opacity: .5; }
+}
+
+/* ── Reduced motion — §9 last row ───────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
