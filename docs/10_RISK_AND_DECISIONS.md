@@ -4,7 +4,7 @@
 > **Document class: living risk/decision baseline.** Historical risk statuses are retained for traceability; current code/test status is governed by the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 LIVING DOCUMENT — update when new risks or decisions are identified  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Everyone — especially useful at project decision points  
 **Related docs:** [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md) · [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md)
 
