@@ -117,6 +117,9 @@ All ADRs are documented in [SYSTEM_ARCHITECTURE.md §6](./02_SYSTEM_ARCHITECTURE
 | ADR-008 | Update mechanism | 📋 Pending (Phase 25) |
 | ADR-009 | Logging framework selection | 📋 Pending (Phase 27) |
 | ADR-010 | Model versioning and registry schema | 📋 Pending (Phase 11) |
+| ADR-011 | Hand-first modality roles: hand primary, gaze pointer-only, voice explicit action layer; physical mouse overrides | ✅ Accepted 2026-10-30 |
+| ADR-012 | Local, replaceable speech-recognition adapter and deterministic allow-listed commands; start with click | ✅ Accepted 2026-10-30 |
+| ADR-013 | Gaze has no blink/wink/dwell action mapping; use calibrated/smoothed pointer tracking only | ✅ Accepted 2026-10-30 |
 
 ---
 
@@ -418,10 +421,10 @@ All items in Section 6 (Production Release Checklist) must be checked. There are
 ### Architecture decision records
 | ADR | Decision | Status |
 |---|---|---|
-| ADR-008 | Hand-first modality roles: hand primary, gaze pointer-only, voice explicit action layer; physical mouse overrides | ✅ Accepted 2026-10-30 |
-| ADR-009 | Local, replaceable speech-recognition adapter and deterministic allow-listed commands; start with click | ✅ Accepted 2026-10-30 |
-| ADR-010 | Gaze has no blink/wink/dwell action mapping; use calibrated/smoothed pointer tracking only | ✅ Accepted 2026-10-30 |
+| ADR-011 | Hand-first modality roles: hand primary, gaze pointer-only, voice explicit action layer; physical mouse overrides | ✅ Accepted 2026-10-30 |
+| ADR-012 | Local, replaceable speech-recognition adapter and deterministic allow-listed commands; start with click | ✅ Accepted 2026-10-30 |
+| ADR-013 | Gaze has no blink/wink/dwell action mapping; use calibrated/smoothed pointer tracking only | ✅ Accepted 2026-10-30 |
 
-These new ADR numbers are the current project decision identifiers. The earlier model-registry ADR-010 reference in the historical table should be renumbered when the model-registry work is next edited; do not lose its underlying decision. This amendment does not mark the modalities as implemented.
+The pre-existing ADR-008/009/010 decisions (update mechanism, logging framework, model registry) retain their original identifiers. This amendment does not mark the new modalities as implemented.
 
 
