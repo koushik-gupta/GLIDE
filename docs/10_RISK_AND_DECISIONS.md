@@ -393,7 +393,7 @@ All items in Section 6 (Production Release Checklist) must be checked. There are
 
 ---
 
-*Document 10 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*  
+*Document 10 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*  
 *This document must be updated whenever a risk is resolved, a new risk is identified, or a prioritisation decision changes.*
 
 ---
