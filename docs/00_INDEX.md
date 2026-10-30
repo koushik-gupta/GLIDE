@@ -8,6 +8,8 @@
 
 > **Product direction amendment (2026-10-30):** GestureFlow is hand-gesture-first, with gaze used only for smooth pointer tracking and voice used for explicit, allow-listed commands such as “click” at a gaze- or hand-positioned target. Eye-blink/wink actions are out of scope. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md). Phase 0 remains a documentation/research baseline, not implementation certification. Design documents describe intended architecture; [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) remains the authority for the audited as-built snapshot.
 
+> **Execution backlog:** [GitHub issue tracker #1 — ordered GLIDE / GestureFlow project roadmap](https://github.com/koushik-gupta/GLIDE/issues/1). It links 46 dependency-aware child issues covering stabilization through post-release iteration.
+
 ## Document Library
 
 | # | File | Purpose | Audience |
