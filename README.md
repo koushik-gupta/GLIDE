@@ -44,9 +44,9 @@ The voice and gaze integrations are plan items, not assertions that they are alr
 
 | Layer              | Technology         | Purpose                                  |
 |--------------------|--------------------|------------------------------------------|
-| AI / Vision        | Python + MediaPipe | Hand tracking, gesture classification    |
-| Core Engine        | C++ (MSVC)         | Input routing, OS integration, filtering |
-| System Daemon      | Rust               | IPC server, system tray, config          |
+| AI / Vision        | Python + MediaPipe | Primary hand tracking/gesture control; gaze-only pointer tracking; local voice command adapter (planned) |
+| Core Engine        | C++ (MSVC)         | Input arbitration, safety gates, OS integration and filtering |
+| System Daemon      | Rust               | Desktop lifecycle, status/config APIs and local UI serving |
 | Settings UI        | React + Vite       | User-facing settings panel, served by daemon |
 | Build System       | CMake + Cargo      | C++ and Rust builds respectively         |
 | IPC Protocol       | Unix-style Sockets | Fast local communication between layers  |
