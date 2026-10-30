@@ -384,7 +384,7 @@ Score: Items 1,3,5,7,9 → (response-1)×2.5; Items 2,4,6,8,10 → (5-response)�
 
 ---
 
-*Document 07 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 07 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
 
 ---
 
