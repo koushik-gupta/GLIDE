@@ -368,3 +368,23 @@ Current default parameters are reasonable starting values. The calibration wizar
 ---
 
 *Document 02 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+The architecture must now represent three distinct input responsibilities:
+
+| Input | Responsibility | Restrictions |
+|---|---|---|
+| Hand tracking | Primary gesture control: relative cursor movement, clutch, PINCH click/drag, scrolling | Owns pointer while deliberate hand interaction is active |
+| Gaze tracking | Smooth, calibrated pointer positioning and target pointing when hand control is idle | No blink/wink/dwell click or action mapping |
+| Voice | Explicit allow-listed action at the current pointer target; initial intent is “click” / “click it” | Does not move cursor; no arbitrary natural-language or shell execution |
+
+**Pointer source arbitration:** physical-mouse override takes precedence, then active hand control, then gaze. Never allow hand and gaze to inject competing cursor movement. Voice is an action-request channel, not a fourth pointer source. A voice request is rejected unless the pointer target is fresh, stable, and still owned by the same source that positioned it.
+
+**Voice pipeline:** microphone in a push-to-talk or explicitly enabled listening state → replaceable local/offline speech-recognition adapter → deterministic allow-listed intent parser → confidence/freshness/deduplication/target checks → shared input dispatcher → one action and UI feedback. A recogniser/provider has not yet been selected; evaluate options before adding a dependency. Raw audio must not be persisted or sent to cloud services. Show a visible listening indicator and fail closed when recognition or target validation fails.
+
+**Gaze pipeline:** eye/iris estimation → calibration and quality/confidence checks → gaze-specific temporal smoothing → pointer arbiter. Natural blinking is ignored, not interpreted. Low-confidence gaze holds the last safe position or yields pointer ownership. Do not reuse hand smoothing thresholds without measurement.
+
+The Python→C++ diagrams remain target architecture only where the current audit says those paths are not connected to the active hybrid runtime. These new modality requirements do not resolve the runtime split by themselves. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
