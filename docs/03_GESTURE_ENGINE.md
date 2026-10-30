@@ -4,7 +4,7 @@
 > **Document class: gesture/safety design baseline.** The vocabulary and C++ safety model are target specifications. The audit report identifies which portions are exercised by the active runtime and which remain inactive. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** AI/CV Engineers, C++ Engineers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [04_ML_AND_DATASET](./04_ML_AND_DATASET.md)
 
