@@ -105,7 +105,7 @@ ui/                                  # new
       eyes/      manifest.ts  EyesPage.tsx  CalibrationPreview.tsx  Accuracy.tsx
       safety/    manifest.ts  SafetyPage.tsx
       profile/   manifest.ts  ProfilePage.tsx
-      voice/     manifest.ts   # status: 'soon' (placeholder tile + dock slot)
+      voice/     manifest.ts   # status: 'soon' until built (planned core modality; show Planned, not optional novelty)
       macros/    manifest.ts   # status: 'soon'
 ai/src/
   ui_bridge.py   # new: WebSocket server thread + patch queue + telemetry
@@ -291,7 +291,8 @@ APPLY = {
   "gestures.pinch_ratio":  lambda o, v: setattr(o.hand, "pinch_enter", float(v)),
   "gestures.hand_speed":   lambda o, v: setattr(o.hand, "hand_speed", float(v)),
   "gestures.scroll_speed": lambda o, v: setattr(o.hand, "scroll_speed", float(v)),
-  "gestures.winks":        lambda o, v: setattr(o, "enable_winks", bool(v)),
+  # Legacy compatibility only: ignore/deprecate wink actions in the current product scope.
+  # "gestures.winks":        lambda o, v: setattr(o, "enable_winks", bool(v)),
   "gestures.swipe":        lambda o, v: setattr(o.hand, "enable_swipe", bool(v)),
   # ENGINE+ (after PinchFSM): "gestures.hold_to_confirm_ms": lambda o, v: setattr(o.hand.pinch, "CLOSE_S", v / 1000),
 }
@@ -308,7 +309,8 @@ Telemetry: build the `state` dict from `HandStepResult` + `GazeSample` + stage t
   "values": {
     "modules.gestures.enabled": true, "modules.eyes.enabled": true,
     "gestures.pinch_ratio": 0.30, "gestures.hand_speed": 1.0, "gestures.scroll_speed": 1.0,
-    "gestures.winks": false, "gestures.swipe": false,
+    # Legacy config key retained only for migration; no wink action control in the product UI.
+    "gestures.swipe": false,
     "eyes.snap": true, "eyes.debug_overlay": false,
     "safety.pause_hotkey": "Ctrl+Alt+G", "safety.override_px": 6
   }
@@ -328,7 +330,7 @@ Telemetry: build the `state` dict from `HandStepResult` + `GazeSample` + stage t
 | `gestures.scroll_speed`, `gestures.invert_scroll` | `--scroll-speed`, `--invert-scroll` | hot |
 | `gestures.scroll` | `--no-scroll` (inverse) | hot |
 | `gestures.swipe`, `gestures.swipe_sensitivity` | `--no-swipe` (inverse, **on by default today**) | fix plan makes it **off** by default |
-| `gestures.winks` | `--no-winks` (inverse, **on today**) | fix plan makes it **off** by default |
+| `gestures.winks` | Legacy compatibility only; force off/ignore in current product | No UI control or action dispatch; wink/blink actions are out of scope |
 | `eyes.calibrate_on_start` | `--calibrate` | fix plan makes calibration default |
 | `eyes.snap`, `eyes.debug_overlay` | none | `ENGINE+` Phase 3 items 8, 9 |
 | `gestures.hold_to_confirm_ms`, `gestures.right_click_strictness`, `gestures.arming_ms`, `gestures.fist_hold_ms`, `gestures.scroll_max_rate`, `gestures.wink_hold_ms`, `gestures.swipe_arm_ms` | none | `ENGINE+` Phase 1/2 (`PinchFSM`, `PoseTracker`, `ScrollRate`); render controls with `needsEngine` until present |
