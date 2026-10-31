@@ -56,9 +56,9 @@ public:
      */
     void reset();
 
-    // Tuning setters (can be changed at runtime via settings)
-    void set_min_cutoff(double mincutoff) { m_mincutoff = mincutoff; }
-    void set_beta(double beta)            { m_beta = beta; }
+    // Invalid runtime values are ignored; constructor parameters are validated.
+    void set_min_cutoff(double mincutoff);
+    void set_beta(double beta);
 
 private:
     double alpha(double cutoff) const;

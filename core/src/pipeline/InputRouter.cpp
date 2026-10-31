@@ -26,7 +26,9 @@
  */
 
 #include "pipeline/InputRouter.hpp"
+#include <algorithm>
 #include <iostream>
+#include <utility>
 #include <chrono>
 #include <cmath>
 
@@ -51,61 +53,101 @@ InputRouter::InputRouter()
 // ─────────────────────────────────────────────────────────────────────────────
 
 void InputRouter::route(const GestureEvent& event) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_enabled) return;
 
-    // ── Session timer (Phase 6) ───────────────────────────────────────────────
     if (m_state != RouterState::INACTIVE) {
         if (m_session_start_ms == 0) {
             m_session_start_ms = current_time_ms();
-        } else if (!m_session_warned) {
-            int64_t session_ms = current_time_ms() - m_session_start_ms;
-            if (session_ms >= SESSION_WARN_MS) {
-                m_session_warned = true;
-                std::cout << "[InputRouter] WARNING: 10 minutes of active use. "
-                          << "Consider resting your arm.\n";
-            }
+        } else if (!m_session_warned
+                   && current_time_ms() - m_session_start_ms >= SESSION_WARN_MS) {
+            m_session_warned = true;
+            std::cout << "[InputRouter] WARNING: 10 minutes of active use. "
+                      << "Consider resting your arm.\n";
         }
     }
 
-    // ── Safety Engine Pipeline ────────────────────────────────────────────────
-
-    // Layer 1: Confidence guard
     GestureType after_confidence = apply_confidence_guard(event);
+    if (!std::isfinite(event.cursor_x) || !std::isfinite(event.cursor_y)
+        || event.cursor_x < 0.0f || event.cursor_x > 1.0f
+        || event.cursor_y < 0.0f || event.cursor_y > 1.0f
+        || event.timestamp_ms <= 0) {
+        after_confidence = GestureType::NONE;
+    }
 
-    // Layer 2: Dwell timer
-    GestureType after_dwell = apply_dwell(after_confidence);
-
-    // Layer 3: Hysteresis
-    GestureType stable = apply_hysteresis(after_dwell);
-
-    // Layer 4: State machine dispatch (includes cooldown for clicks)
+    const GestureType after_dwell = apply_dwell(after_confidence);
+    const GestureType stable = apply_hysteresis(after_dwell);
+    if (stable != GestureType::PEACE_SIGN) {
+        m_peace_hold_start = 0;
+    }
     process_state_machine(stable, event);
 }
 
+InputRouter::~InputRouter() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_mouse) m_mouse->release_all();
+}
+
+bool InputRouter::is_enabled() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_enabled;
+}
+
+RouterState InputRouter::get_state() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_state;
+}
+
 void InputRouter::set_sensitivity(float sensitivity) {
-    m_sensitivity = sensitivity;
+    if (!std::isfinite(sensitivity)) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sensitivity = std::clamp(sensitivity, 0.1f, 5.0f);
 }
 
 void InputRouter::set_enabled(bool enabled) {
-    m_enabled = enabled;
-    if (!enabled) {
-        // Safely release any held buttons
-        if (m_is_dragging) {
-            m_mouse->release(input::MouseButton::LEFT);
-            m_is_dragging = false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (enabled) {
+        if (m_is_dragging && !m_mouse->release(input::MouseButton::LEFT)) {
+            std::cerr << "[InputRouter] Cannot resume: left button is still held.\n";
+            m_enabled = false;
+            return;
         }
-        m_is_tracking   = false;
-        m_state         = RouterState::INACTIVE;
-        m_session_start_ms = 0;
-        m_session_warned   = false;
-        m_smoother->reset();
-        m_last_y = -1.0f;
+        m_is_dragging = false;
+        reset_safety_state();
+        m_enabled = true;
+        return;
     }
+
+    const bool left_released = m_mouse->release(input::MouseButton::LEFT);
+    m_mouse->release_all();
+    if (left_released) m_is_dragging = false;
+    m_enabled = false;
+    reset_safety_state();
+}
+
+void InputRouter::reset_safety_state() {
+    m_state = RouterState::INACTIVE;
+    m_is_tracking = false;
+    m_baseline_hand_x = 0.0;
+    m_baseline_hand_y = 0.0;
+    m_baseline_cursor_x = 0;
+    m_baseline_cursor_y = 0;
+    m_dwell = DwellState{};
+    m_last_non_none = GestureType::NONE;
+    m_hysteresis_gate_open = true;
+    m_last_y = -1.0f;
+    m_last_x = 0.0f;
+    m_peace_hold_start = 0;
+    m_session_start_ms = 0;
+    m_session_warned = false;
+    m_smoother->reset();
 }
 
 void InputRouter::set_custom_gesture_handler(
     std::function<void(const gesture::GestureEvent&)> handler)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_custom_handler = std::move(handler);
 }
 
@@ -114,11 +156,34 @@ void InputRouter::set_custom_gesture_handler(
 // ─────────────────────────────────────────────────────────────────────────────
 
 GestureType InputRouter::apply_confidence_guard(const GestureEvent& event) {
-    if (event.confidence > 0.0f && event.confidence < CONFIDENCE_THRESHOLD) {
-        // Low-confidence reading → downgrade to NONE
+    const float confidence = event.confidence;
+    if (!std::isfinite(confidence)
+        || confidence < CONFIDENCE_THRESHOLD
+        || confidence > 1.0f) {
         return GestureType::NONE;
     }
-    return event.type;
+
+    switch (event.type) {
+        case GestureType::NONE:
+        case GestureType::POINT:
+        case GestureType::PINCH:
+        case GestureType::OPEN_PALM:
+        case GestureType::INDEX_CLICK:
+        case GestureType::MIDDLE_CLICK:
+        case GestureType::TWO_FINGER_TAP:
+        case GestureType::TWO_FINGER_SWIPE:
+        case GestureType::THREE_FINGER_SWIPE:
+        case GestureType::FIST:
+        case GestureType::PEACE_SIGN:
+        case GestureType::THUMBS_UP:
+        case GestureType::THUMBS_DOWN:
+        case GestureType::CUSTOM_1:
+        case GestureType::CUSTOM_2:
+        case GestureType::CUSTOM_3:
+            return event.type;
+        default:
+            return GestureType::NONE;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -166,11 +231,12 @@ GestureType InputRouter::apply_hysteresis(GestureType incoming) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 bool InputRouter::can_click_now() {
-    int64_t now = current_time_ms();
-    if (now - m_last_click_time < CLICK_COOLDOWN_MS) {
+    const int64_t now = current_time_ms();
+    if (m_has_clicked && now - m_last_click_time < CLICK_COOLDOWN_MS) {
         return false;
     }
     m_last_click_time = now;
+    m_has_clicked = true;
     return true;
 }
 
@@ -219,10 +285,11 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             // Transition to CLICKING: hold left button
             handle_cursor_move(raw);  // Also move cursor during drag
             if (!m_is_dragging && can_click_now()) {
-                m_mouse->press(input::MouseButton::LEFT);
-                m_is_dragging = true;
-                m_state = RouterState::CLICKING;
-                std::cout << "[InputRouter] State: CLICKING (drag start)\n";
+                if (m_mouse->press(input::MouseButton::LEFT)) {
+                    m_is_dragging = true;
+                    m_state = RouterState::CLICKING;
+                    std::cout << "[InputRouter] State: CLICKING (drag start)\n";
+                }
             } else if (m_is_dragging) {
                 m_state = RouterState::CLICKING;
             }
@@ -256,12 +323,20 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
 
     // ── CLICKING — left button held for drag ─────────────────────────────────
     case RouterState::CLICKING:
-        if (stable == GestureType::PINCH) {
+        if (stable == GestureType::PEACE_SIGN) {
+            // Release an active drag as soon as the deactivation gesture is
+            // recognised; do not hold the OS button during the hold timer.
+            if (m_is_dragging) {
+                if (!m_mouse->release(input::MouseButton::LEFT)) break;
+                m_is_dragging = false;
+            }
+            handle_peace_sign(raw);
+        } else if (stable == GestureType::PINCH) {
             handle_cursor_move(raw);  // Move cursor during drag
         } else if (stable == GestureType::OPEN_PALM || stable == GestureType::NONE) {
             // Release mouse button
             if (m_is_dragging) {
-                m_mouse->release(input::MouseButton::LEFT);
+                if (!m_mouse->release(input::MouseButton::LEFT)) break;
                 m_is_dragging = false;
                 std::cout << "[InputRouter] Drag released.\n";
             }
@@ -271,7 +346,7 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             std::cout << "[InputRouter] State: TRACKING (drag end)\n";
         } else if (stable == GestureType::FIST) {
             if (m_is_dragging) {
-                m_mouse->release(input::MouseButton::LEFT);
+                if (!m_mouse->release(input::MouseButton::LEFT)) break;
                 m_is_dragging = false;
             }
             handle_fist();
@@ -342,8 +417,8 @@ void InputRouter::handle_cursor_move(const GestureEvent& event) {
     double delta_y = smooth_y - m_baseline_hand_y;
 
     // BUG-002 FIX: Use SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN for multi-monitor
-    int screen_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int screen_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const int screen_w = m_mouse->screen_width();
+    const int screen_h = m_mouse->screen_height();
 
     int target_x = m_baseline_cursor_x
                    + static_cast<int>(delta_x * screen_w * m_sensitivity * 2.0);
@@ -375,12 +450,12 @@ void InputRouter::handle_scroll(const GestureEvent& event) {
 }
 
 void InputRouter::handle_peace_sign(const GestureEvent& event) {
-    if (m_peace_hold_start == 0) {
+    if (m_peace_hold_start == 0 || event.timestamp_ms <= m_peace_hold_start) {
         m_peace_hold_start = event.timestamp_ms;
         return;
     }
 
-    int64_t held_ms = event.timestamp_ms - m_peace_hold_start;
+    const int64_t held_ms = event.timestamp_ms - m_peace_hold_start;
 
     if (m_state == RouterState::INACTIVE && held_ms >= ACTIVATE_HOLD_MS) {
         m_state            = RouterState::ACTIVE;
@@ -393,7 +468,7 @@ void InputRouter::handle_peace_sign(const GestureEvent& event) {
     } else if (m_state != RouterState::INACTIVE && held_ms >= DEACTIVATE_HOLD_MS) {
         // Deactivate: safely release everything
         if (m_is_dragging) {
-            m_mouse->release(input::MouseButton::LEFT);
+            if (!m_mouse->release(input::MouseButton::LEFT)) return;
             m_is_dragging = false;
         }
         m_state            = RouterState::INACTIVE;
@@ -409,7 +484,7 @@ void InputRouter::handle_peace_sign(const GestureEvent& event) {
 void InputRouter::handle_fist() {
     // Clutch release: freeze cursor at current position, reset tracking baseline
     if (m_is_dragging) {
-        m_mouse->release(input::MouseButton::LEFT);
+        if (!m_mouse->release(input::MouseButton::LEFT)) return;
         m_is_dragging = false;
     }
     m_is_tracking = false;
