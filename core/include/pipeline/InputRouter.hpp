@@ -101,6 +101,7 @@ private:
     static constexpr int64_t ACTIVATE_HOLD_MS = 1000;
     static constexpr int64_t DEACTIVATE_HOLD_MS = 2000;
     int64_t m_peace_hold_start = 0;
+    bool m_peace_rearm_required = false;
 
     static constexpr int64_t SESSION_WARN_MS = 600000;
     int64_t m_session_start_ms = 0;
