@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(GestureFlow VERSION 0.1.0 LANGUAGES CXX)
 
+include(CTest)
+
 # ─────────────────────────────────────────────
 # Global C++ Standard
 # ─────────────────────────────────────────────
