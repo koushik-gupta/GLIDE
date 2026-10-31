@@ -109,8 +109,8 @@ void InputRouter::set_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     if (enabled) {
-        if (m_is_dragging && !m_mouse->release(input::MouseButton::LEFT)) {
-            std::cerr << "[InputRouter] Cannot resume: left button is still held.\n";
+        if (!m_mouse->release_all() || !m_keyboard->release_all()) {
+            std::cerr << "[InputRouter] Cannot resume: an injected input is still held.\n";
             m_enabled = false;
             return;
         }
