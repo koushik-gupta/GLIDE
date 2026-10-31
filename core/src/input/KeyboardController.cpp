@@ -10,6 +10,7 @@
 #include "input/KeyboardController.hpp"
 
 #include <iostream>
+#include <vector>
 
 namespace gestureflow {
 namespace input {
@@ -24,24 +25,54 @@ UINT KeyboardController::send_input(INPUT* inputs, UINT count) {
     return sent;
 }
 
+KeyboardController::~KeyboardController() {
+    release_all();
+}
+
 bool KeyboardController::press_key(WORD vk) {
     if (!key_down(vk)) return false;
+    if (key_up(vk)) return true;
+
+    // A transient API failure must not leave a key logically held forever.
     return key_up(vk);
 }
 
 bool KeyboardController::key_down(WORD vk) {
+    if (m_pressed_keys.find(vk) != m_pressed_keys.end()) return true;
+
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vk;
-    return send_input(&input, 1) == 1;
+    if (send_input(&input, 1) != 1) return false;
+
+    m_pressed_keys.insert(vk);
+    return true;
 }
 
 bool KeyboardController::key_up(WORD vk) {
+    const auto held = m_pressed_keys.find(vk);
+    if (held == m_pressed_keys.end()) return true;
+
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vk;
     input.ki.dwFlags = KEYEVENTF_KEYUP;
-    return send_input(&input, 1) == 1;
+    if (send_input(&input, 1) != 1) return false;
+
+    m_pressed_keys.erase(held);
+    return true;
+}
+
+bool KeyboardController::release_all() {
+    std::vector<WORD> held(m_pressed_keys.begin(), m_pressed_keys.end());
+    bool released_all = true;
+    for (auto it = held.rbegin(); it != held.rend(); ++it) {
+        // Retry once on a failed key-up. The key remains tracked if both fail.
+        if (!key_up(*it) && !key_up(*it)) {
+            released_all = false;
+        }
+    }
+    return released_all;
 }
 
 bool KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) {
@@ -53,17 +84,23 @@ bool KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) 
             for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
                 key_up(*it);
             }
+            release_all();
             return false;
         }
         pressed.push_back(modifier);
     }
 
-    const bool key_sent = press_key(key);
-    bool modifiers_released = true;
+    bool success = press_key(key);
     for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
-        if (!key_up(*it)) modifiers_released = false;
+        if (!key_up(*it)) success = false;
     }
-    return key_sent && modifiers_released;
+
+    // A partial key-up must never leave a modifier logically held when the
+    // next gesture arrives. Retry tracked keys immediately.
+    if (!success) {
+        success = release_all() && success;
+    }
+    return success;
 }
 
 bool KeyboardController::type_text(const std::wstring& text) {
@@ -78,8 +115,6 @@ bool KeyboardController::type_text(const std::wstring& text) {
 
         const UINT sent = send_input(inputs, 2);
         if (sent == 1) {
-            // Windows accepted key-down but not key-up. Make one more
-            // best-effort release before aborting the text sequence.
             send_input(&inputs[1], 1);
             return false;
         }
