@@ -374,7 +374,9 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
 
     // ── CLUTCH_RELEASED — cursor frozen, hand can reposition ─────────────────
     case RouterState::CLUTCH_RELEASED:
-        if (stable == GestureType::POINT || stable == GestureType::PINCH) {
+        if (stable == GestureType::PEACE_SIGN) {
+            handle_peace_sign(raw);
+        } else if (stable == GestureType::POINT || stable == GestureType::PINCH) {
             // Re-engage: set new baseline at current hand position
             m_is_tracking = false;  // Force new baseline on next cursor move
             m_smoother->reset();
@@ -405,7 +407,12 @@ void InputRouter::handle_cursor_move(const GestureEvent& event) {
         // Clutch engaged: record baseline hand position and current cursor position
         m_baseline_hand_x  = smooth_x;
         m_baseline_hand_y  = smooth_y;
-        POINT current_pos  = m_mouse->get_position();
+        POINT current_pos{};
+        if (!m_mouse->get_position(current_pos)) {
+            // Do not establish a baseline at (0,0) when the OS cursor query
+            // fails; retry the baseline on the next valid tracking frame.
+            return;
+        }
         m_baseline_cursor_x = current_pos.x;
         m_baseline_cursor_y = current_pos.y;
         m_is_tracking       = true;
