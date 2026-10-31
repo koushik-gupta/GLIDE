@@ -1,6 +1,6 @@
 /**
  * @file KeyboardController.cpp
- * @brief Win32 keyboard input simulation implementation.
+ * @brief Checked Win32 keyboard input simulation implementation.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -9,64 +9,94 @@
 
 #include "input/KeyboardController.hpp"
 
+#include <iostream>
+
 namespace gestureflow {
 namespace input {
 
+bool KeyboardController::send_input(INPUT* inputs, UINT count) {
+    const UINT sent = SendInput(count, inputs, sizeof(INPUT));
+    if (sent != count) {
+        std::cerr << "[KeyboardController] SendInput failed or was blocked (sent "
+                  << sent << " of " << count << "). GetLastError="
+                  << GetLastError() << "\n";
+        return false;
+    }
+    return true;
+}
+
 void KeyboardController::press_key(WORD vk) {
-    key_down(vk);
-    key_up(vk);
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = vk;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = vk;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+
+    // SendInput preserves order; a partial send is reported by the helper.
+    send_input(inputs, 2);
 }
 
 void KeyboardController::key_down(WORD vk) {
-    INPUT input = {};
-    input.type       = INPUT_KEYBOARD;
-    input.ki.wVk     = vk;
-    input.ki.dwFlags = 0;
-    SendInput(1, &input, sizeof(INPUT));
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    send_input(&input, 1);
 }
 
 void KeyboardController::key_up(WORD vk) {
-    INPUT input = {};
-    input.type       = INPUT_KEYBOARD;
-    input.ki.wVk     = vk;
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
     input.ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(1, &input, sizeof(INPUT));
+    send_input(&input, 1);
 }
 
 void KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) {
-    // Press all modifiers
-    for (WORD mod : modifiers) key_down(mod);
-    // Press and release the main key
-    press_key(key);
-    // Release modifiers in reverse order
-    for (auto it = modifiers.rbegin(); it != modifiers.rend(); ++it) key_up(*it);
-}
+    std::vector<WORD> pressed;
+    pressed.reserve(modifiers.size());
 
-void KeyboardController::type_text(const std::wstring& text) {
-    for (wchar_t ch : text) {
-        INPUT input[2] = {};
-        // Key down
-        input[0].type        = INPUT_KEYBOARD;
-        input[0].ki.wVk      = 0;
-        input[0].ki.wScan    = static_cast<WORD>(ch);
-        input[0].ki.dwFlags  = KEYEVENTF_UNICODE;
-        // Key up
-        input[1].type        = INPUT_KEYBOARD;
-        input[1].ki.wVk      = 0;
-        input[1].ki.wScan    = static_cast<WORD>(ch);
-        input[1].ki.dwFlags  = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        SendInput(2, input, sizeof(INPUT));
+    for (const WORD modifier : modifiers) {
+        INPUT input{};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = modifier;
+        if (!send_input(&input, 1)) {
+            break;
+        }
+        pressed.push_back(modifier);
+    }
+
+    if (pressed.size() == modifiers.size()) {
+        press_key(key);
+    }
+
+    // Always release every modifier that this shortcut successfully pressed.
+    for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+        key_up(*it);
     }
 }
 
-// ── Media & System Shortcuts ─────────────────────────────────────────────────
+void KeyboardController::type_text(const std::wstring& text) {
+    for (const wchar_t ch : text) {
+        INPUT inputs[2]{};
+        inputs[0].type = INPUT_KEYBOARD;
+        inputs[0].ki.wScan = static_cast<WORD>(ch);
+        inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
+        inputs[1].type = INPUT_KEYBOARD;
+        inputs[1].ki.wScan = static_cast<WORD>(ch);
+        inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        if (!send_input(inputs, 2)) {
+            break;
+        }
+    }
+}
 
-void KeyboardController::volume_up()       { press_key(VK_VOLUME_UP);    }
-void KeyboardController::volume_down()     { press_key(VK_VOLUME_DOWN);  }
-void KeyboardController::volume_mute()     { press_key(VK_VOLUME_MUTE);  }
-void KeyboardController::media_play_pause(){ press_key(VK_MEDIA_PLAY_PAUSE); }
-void KeyboardController::media_next()      { press_key(VK_MEDIA_NEXT_TRACK); }
-void KeyboardController::media_prev()      { press_key(VK_MEDIA_PREV_TRACK); }
+void KeyboardController::volume_up()        { press_key(VK_VOLUME_UP); }
+void KeyboardController::volume_down()      { press_key(VK_VOLUME_DOWN); }
+void KeyboardController::volume_mute()      { press_key(VK_VOLUME_MUTE); }
+void KeyboardController::media_play_pause() { press_key(VK_MEDIA_PLAY_PAUSE); }
+void KeyboardController::media_next()       { press_key(VK_MEDIA_NEXT_TRACK); }
+void KeyboardController::media_prev()       { press_key(VK_MEDIA_PREV_TRACK); }
 
 void KeyboardController::show_desktop() {
     shortcut({VK_LWIN}, 'D');
