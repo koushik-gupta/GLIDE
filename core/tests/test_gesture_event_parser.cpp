@@ -67,6 +67,21 @@ void test_unknown_nested_fields() {
     CHECK(event.type == GestureType::OPEN_PALM, "Preserves known field values");
 }
 
+void test_rejects_excessive_nesting() {
+    std::string json =
+        "{\\"gesture_type\\":\\"POINT\\",\\"cursor_x\\":0,"
+        "\\"cursor_y\\":0,\\"confidence\\":1,"
+        "\\"is_right_hand\\":true,\\"timestamp_ms\\":1,\\"extra\\":";
+    for (int i = 0; i < 40; ++i) json += "[";
+    json += "0";
+    for (int i = 0; i < 40; ++i) json += "]";
+    json += "}";
+
+    GestureEvent event{};
+    CHECK(!parse_gesture_event_json(json, event),
+          "Rejects deeply nested untrusted fields without unbounded recursion");
+}
+
 void test_rejects_malformed_and_ambiguous_payloads() {
     GestureEvent event{};
     event.type = GestureType::THUMBS_UP;
@@ -119,6 +134,7 @@ int main() {
     test_python_json_whitespace();
     test_compact_json_and_escaped_label();
     test_unknown_nested_fields();
+    test_rejects_excessive_nesting();
     test_rejects_malformed_and_ambiguous_payloads();
     std::cout << "\nResults: " << passed << " passed, " << failed << " failed\n";
     return failed == 0 ? 0 : 1;
