@@ -10,65 +10,100 @@
 #include "input/KeyboardController.hpp"
 
 #include <iostream>
+#include <vector>
 
 namespace gestureflow {
 namespace input {
 
-bool KeyboardController::send_input(INPUT* inputs, UINT count) {
+UINT KeyboardController::send_input(INPUT* inputs, UINT count) {
     const UINT sent = SendInput(count, inputs, sizeof(INPUT));
     if (sent != count) {
         std::cerr << "[KeyboardController] SendInput failed or was blocked (sent "
                   << sent << " of " << count << "). GetLastError="
                   << GetLastError() << "\n";
-        return false;
     }
-    return true;
+    return sent;
 }
 
-void KeyboardController::press_key(WORD vk) {
-    // Separate calls ensure that a key-up is still attempted if Windows only
-    // accepts the key-down event of a two-event batch.
-    key_down(vk);
-    key_up(vk);
+KeyboardController::~KeyboardController() {
+    release_all();
 }
 
-void KeyboardController::key_down(WORD vk) {
+bool KeyboardController::press_key(WORD vk) {
+    if (!key_down(vk)) return false;
+    if (key_up(vk)) return true;
+
+    // A transient API failure must not leave a key logically held forever.
+    return key_up(vk);
+}
+
+bool KeyboardController::key_down(WORD vk) {
+    if (m_pressed_keys.find(vk) != m_pressed_keys.end()) return true;
+
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vk;
-    send_input(&input, 1);
+    if (send_input(&input, 1) != 1) return false;
+
+    m_pressed_keys.insert(vk);
+    return true;
 }
 
-void KeyboardController::key_up(WORD vk) {
+bool KeyboardController::key_up(WORD vk) {
+    const auto held = m_pressed_keys.find(vk);
+    if (held == m_pressed_keys.end()) return true;
+
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vk;
     input.ki.dwFlags = KEYEVENTF_KEYUP;
-    send_input(&input, 1);
+    if (send_input(&input, 1) != 1) return false;
+
+    m_pressed_keys.erase(held);
+    return true;
 }
 
-void KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) {
+bool KeyboardController::release_all() {
+    std::vector<WORD> held(m_pressed_keys.begin(), m_pressed_keys.end());
+    bool released_all = true;
+    for (auto it = held.rbegin(); it != held.rend(); ++it) {
+        // Retry once on a failed key-up. The key remains tracked if both fail.
+        if (!key_up(*it) && !key_up(*it)) {
+            released_all = false;
+        }
+    }
+    return released_all;
+}
+
+bool KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) {
     std::vector<WORD> pressed;
     pressed.reserve(modifiers.size());
 
     for (const WORD modifier : modifiers) {
-        INPUT input{};
-        input.type = INPUT_KEYBOARD;
-        input.ki.wVk = modifier;
-        if (!send_input(&input, 1)) break;
+        if (!key_down(modifier)) {
+            for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+                key_up(*it);
+            }
+            release_all();
+            return false;
+        }
         pressed.push_back(modifier);
     }
 
-    if (pressed.size() == modifiers.size()) {
-        press_key(key);
+    bool success = press_key(key);
+    for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+        if (!key_up(*it)) success = false;
     }
 
-    for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
-        key_up(*it);
+    // A partial key-up must never leave a modifier logically held when the
+    // next gesture arrives. Retry tracked keys immediately.
+    if (!success) {
+        success = release_all() && success;
     }
+    return success;
 }
 
-void KeyboardController::type_text(const std::wstring& text) {
+bool KeyboardController::type_text(const std::wstring& text) {
     for (const wchar_t ch : text) {
         INPUT inputs[2]{};
         inputs[0].type = INPUT_KEYBOARD;
@@ -77,8 +112,15 @@ void KeyboardController::type_text(const std::wstring& text) {
         inputs[1].type = INPUT_KEYBOARD;
         inputs[1].ki.wScan = static_cast<WORD>(ch);
         inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        if (!send_input(inputs, 2)) break;
+
+        const UINT sent = send_input(inputs, 2);
+        if (sent == 1) {
+            send_input(&inputs[1], 1);
+            return false;
+        }
+        if (sent != 2) return false;
     }
+    return true;
 }
 
 void KeyboardController::volume_up()        { press_key(VK_VOLUME_UP); }

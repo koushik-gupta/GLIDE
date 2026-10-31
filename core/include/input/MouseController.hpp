@@ -36,7 +36,7 @@ public:
     bool scroll(int delta);
     bool scroll_horizontal(int delta);
 
-    POINT get_position() const;
+    bool get_position(POINT& position) const;
     int screen_width() const noexcept { return m_screen_w; }
     int screen_height() const noexcept { return m_screen_h; }
 

@@ -46,7 +46,7 @@ public:
     /**
      * @brief Filter a new raw value.
      * @param x The new raw input value.
-     * @param timestamp_ms Timestamp of the sample. If 0, uses internal counter.
+     * @param timestamp_ms Optional sample timestamp in milliseconds; 0 uses the configured frequency.
      * @return Filtered (smoothed) value.
      */
     double filter(double x, int64_t timestamp_ms = 0);

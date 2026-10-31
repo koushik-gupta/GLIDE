@@ -12,6 +12,7 @@
 
 #include "gesture/GestureEvent.hpp"
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <string>

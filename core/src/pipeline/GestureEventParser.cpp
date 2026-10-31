@@ -226,8 +226,15 @@ private:
         return true;
     }
 
+    struct DepthGuard {
+        explicit DepthGuard(int& depth) : m_depth(depth) { ++m_depth; }
+        ~DepthGuard() { --m_depth; }
+        int& m_depth;
+    };
+
     bool parse_array() {
-        if (!consume('[')) return false;
+        if (m_depth >= MAX_NESTING_DEPTH || !consume('[')) return false;
+        DepthGuard guard(m_depth);
         skip_whitespace();
         if (consume(']')) return true;
 
@@ -243,7 +250,8 @@ private:
     }
 
     bool parse_nested_object() {
-        if (!consume('{')) return false;
+        if (m_depth >= MAX_NESTING_DEPTH || !consume('{')) return false;
+        DepthGuard guard(m_depth);
         skip_whitespace();
         if (consume('}')) return true;
 
@@ -299,8 +307,10 @@ private:
         return parse_number(value);
     }
 
+    static constexpr int MAX_NESTING_DEPTH = 32;
     const std::string& m_input;
     std::size_t m_pos = 0;
+    int m_depth = 0;
 };
 
 bool get_number(

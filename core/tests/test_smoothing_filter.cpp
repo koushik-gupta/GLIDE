@@ -16,6 +16,8 @@
 #include <iostream>
 #include <cassert>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 // ── Minimal manual test runner (no framework dependency) ─────────────────────
 
@@ -62,12 +64,51 @@ void test_2d_smoother_passthrough() {
     CHECK(std::fabs(sy - 0.7) < 0.01, "Y axis converges to 0.7");
 }
 
+void test_invalid_values_do_not_poison_filter() {
+    std::cout << "\nTest: OneEuroFilter — invalid samples are ignored\n";
+    gestureflow::utils::OneEuroFilter f(30.0, 1.0, 0.007);
+    const double first = f.filter(0.25, 1000);
+    const double invalid = f.filter(std::numeric_limits<double>::quiet_NaN(), 1033);
+    const double next = f.filter(0.25, 1066);
+
+    CHECK(std::isfinite(first), "First output is finite");
+    CHECK(std::fabs(invalid - first) < 1e-9, "NaN sample returns previous stable output");
+    CHECK(std::isfinite(next), "Filter remains finite after an invalid sample");
+}
+
+void test_invalid_constructor_parameters_are_rejected() {
+    std::cout << "\nTest: OneEuroFilter — invalid parameters are rejected\n";
+    bool threw = false;
+    try {
+        gestureflow::utils::OneEuroFilter invalid(0.0, 1.0, 0.007);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw, "Zero sample frequency throws invalid_argument");
+}
+
+void test_duplicate_and_out_of_order_timestamps_stay_finite() {
+    std::cout << "\nTest: OneEuroFilter — timestamp edge cases\n";
+    gestureflow::utils::OneEuroFilter f(30.0, 1.0, 0.007);
+    f.filter(0.0, 1000);
+    const double duplicate = f.filter(0.2, 1000);
+    const double older = f.filter(0.4, 900);
+    const double later = f.filter(0.6, 1033);
+
+    CHECK(std::isfinite(duplicate), "Duplicate timestamps do not divide by zero");
+    CHECK(std::isfinite(older), "Out-of-order timestamps remain finite");
+    CHECK(std::isfinite(later), "Filter recovers after timestamp discontinuity");
+}
+
 int main() {
     std::cout << "=== GestureFlow C++ Unit Tests ===\n";
 
     test_one_euro_filter_static_signal();
     test_one_euro_filter_reset();
     test_2d_smoother_passthrough();
+    test_invalid_values_do_not_poison_filter();
+    test_invalid_constructor_parameters_are_rejected();
+    test_duplicate_and_out_of_order_timestamps_stay_finite();
 
     std::cout << "\n=== Results: " << passed << " passed, " << failed << " failed ===\n";
     return failed > 0 ? 1 : 0;

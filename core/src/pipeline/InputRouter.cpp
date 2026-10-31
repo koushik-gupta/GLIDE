@@ -79,6 +79,7 @@ void InputRouter::route(const GestureEvent& event) {
     const GestureType stable = apply_hysteresis(after_dwell);
     if (stable != GestureType::PEACE_SIGN) {
         m_peace_hold_start = 0;
+        m_peace_rearm_required = false;
     }
     process_state_machine(stable, event);
 }
@@ -108,8 +109,8 @@ void InputRouter::set_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     if (enabled) {
-        if (m_is_dragging && !m_mouse->release(input::MouseButton::LEFT)) {
-            std::cerr << "[InputRouter] Cannot resume: left button is still held.\n";
+        if (!m_mouse->release_all() || !m_keyboard->release_all()) {
+            std::cerr << "[InputRouter] Cannot resume: an injected input is still held.\n";
             m_enabled = false;
             return;
         }
@@ -121,6 +122,7 @@ void InputRouter::set_enabled(bool enabled) {
 
     const bool left_released = m_mouse->release(input::MouseButton::LEFT);
     m_mouse->release_all();
+    m_keyboard->release_all();
     if (left_released) m_is_dragging = false;
     m_enabled = false;
     reset_safety_state();
@@ -139,6 +141,7 @@ void InputRouter::reset_safety_state() {
     m_last_y = -1.0f;
     m_last_x = 0.0f;
     m_peace_hold_start = 0;
+    m_peace_rearm_required = false;
     m_session_start_ms = 0;
     m_session_warned = false;
     m_smoother->reset();
@@ -192,7 +195,9 @@ GestureType InputRouter::apply_confidence_guard(const GestureEvent& event) {
 
 GestureType InputRouter::apply_dwell(GestureType incoming) {
     if (incoming == m_dwell.current_gesture) {
-        m_dwell.consecutive_count++;
+        if (m_dwell.consecutive_count < DwellState::REQUIRED_FRAMES) {
+            ++m_dwell.consecutive_count;
+        }
     } else {
         m_dwell.current_gesture   = incoming;
         m_dwell.consecutive_count = 1;
@@ -374,7 +379,9 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
 
     // ── CLUTCH_RELEASED — cursor frozen, hand can reposition ─────────────────
     case RouterState::CLUTCH_RELEASED:
-        if (stable == GestureType::POINT || stable == GestureType::PINCH) {
+        if (stable == GestureType::PEACE_SIGN) {
+            handle_peace_sign(raw);
+        } else if (stable == GestureType::POINT || stable == GestureType::PINCH) {
             // Re-engage: set new baseline at current hand position
             m_is_tracking = false;  // Force new baseline on next cursor move
             m_smoother->reset();
@@ -405,7 +412,12 @@ void InputRouter::handle_cursor_move(const GestureEvent& event) {
         // Clutch engaged: record baseline hand position and current cursor position
         m_baseline_hand_x  = smooth_x;
         m_baseline_hand_y  = smooth_y;
-        POINT current_pos  = m_mouse->get_position();
+        POINT current_pos{};
+        if (!m_mouse->get_position(current_pos)) {
+            // Do not establish a baseline at (0,0) when the OS cursor query
+            // fails; retry the baseline on the next valid tracking frame.
+            return;
+        }
         m_baseline_cursor_x = current_pos.x;
         m_baseline_cursor_y = current_pos.y;
         m_is_tracking       = true;
@@ -450,6 +462,10 @@ void InputRouter::handle_scroll(const GestureEvent& event) {
 }
 
 void InputRouter::handle_peace_sign(const GestureEvent& event) {
+    // A completed activation/deactivation needs a release before the same
+    // continuous pose may trigger another toggle.
+    if (m_peace_rearm_required) return;
+
     if (m_peace_hold_start == 0 || event.timestamp_ms <= m_peace_hold_start) {
         m_peace_hold_start = event.timestamp_ms;
         return;
@@ -460,6 +476,7 @@ void InputRouter::handle_peace_sign(const GestureEvent& event) {
     if (m_state == RouterState::INACTIVE && held_ms >= ACTIVATE_HOLD_MS) {
         m_state            = RouterState::ACTIVE;
         m_peace_hold_start = 0;
+        m_peace_rearm_required = true;
         m_session_start_ms = current_time_ms();
         m_session_warned   = false;
         std::cout << "[InputRouter] State: ACTIVE (PEACE_SIGN activated after "
@@ -473,6 +490,7 @@ void InputRouter::handle_peace_sign(const GestureEvent& event) {
         }
         m_state            = RouterState::INACTIVE;
         m_peace_hold_start = 0;
+        m_peace_rearm_required = true;
         m_is_tracking      = false;
         m_smoother->reset();
         m_session_start_ms = 0;
