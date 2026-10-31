@@ -137,6 +137,9 @@ void IpcServer::listen_loop() {
             }
             break;
         }
+        if (!m_running.load()) {
+            break;
+        }
 
         sockaddr_in client_address{};
         int address_length = static_cast<int>(sizeof(client_address));
@@ -155,19 +158,25 @@ void IpcServer::listen_loop() {
         // A timeout makes an idle connection stoppable and bounds shutdown
         // latency even when the peer stays connected but sends no data.
         const DWORD receive_timeout = static_cast<DWORD>(POLL_INTERVAL_MS);
-        setsockopt(
-            client,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            reinterpret_cast<const char*>(&receive_timeout),
-            static_cast<int>(sizeof(receive_timeout))
-        );
+        if (setsockopt(
+                client,
+                SOL_SOCKET,
+                SO_RCVTIMEO,
+                reinterpret_cast<const char*>(&receive_timeout),
+                static_cast<int>(sizeof(receive_timeout))
+            ) == SOCKET_ERROR) {
+            std::cerr << "[IpcServer] Could not configure receive timeout: "
+                      << WSAGetLastError() << "\n";
+            closesocket(client);
+            continue;
+        }
 
         std::cout << "[IpcServer] Local AI client connected.\n";
         handle_client(client);
         closesocket(client);
         std::cout << "[IpcServer] Client disconnected.\n";
     }
+    m_running.store(false);
 }
 
 void IpcServer::handle_client(SOCKET client_socket) {
