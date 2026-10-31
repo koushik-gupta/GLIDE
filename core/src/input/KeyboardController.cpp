@@ -26,15 +26,10 @@ bool KeyboardController::send_input(INPUT* inputs, UINT count) {
 }
 
 void KeyboardController::press_key(WORD vk) {
-    INPUT inputs[2]{};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = vk;
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = vk;
-    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-
-    // SendInput preserves order; a partial send is reported by the helper.
-    send_input(inputs, 2);
+    // Separate calls ensure that a key-up is still attempted if Windows only
+    // accepts the key-down event of a two-event batch.
+    key_down(vk);
+    key_up(vk);
 }
 
 void KeyboardController::key_down(WORD vk) {
@@ -60,9 +55,7 @@ void KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) 
         INPUT input{};
         input.type = INPUT_KEYBOARD;
         input.ki.wVk = modifier;
-        if (!send_input(&input, 1)) {
-            break;
-        }
+        if (!send_input(&input, 1)) break;
         pressed.push_back(modifier);
     }
 
@@ -70,7 +63,6 @@ void KeyboardController::shortcut(const std::vector<WORD>& modifiers, WORD key) 
         press_key(key);
     }
 
-    // Always release every modifier that this shortcut successfully pressed.
     for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
         key_up(*it);
     }
@@ -85,9 +77,7 @@ void KeyboardController::type_text(const std::wstring& text) {
         inputs[1].type = INPUT_KEYBOARD;
         inputs[1].ki.wScan = static_cast<WORD>(ch);
         inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        if (!send_input(inputs, 2)) {
-            break;
-        }
+        if (!send_input(inputs, 2)) break;
     }
 }
 
