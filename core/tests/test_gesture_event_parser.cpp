@@ -69,9 +69,9 @@ void test_unknown_nested_fields() {
 
 void test_rejects_excessive_nesting() {
     std::string json =
-        "{\\"gesture_type\\":\\"POINT\\",\\"cursor_x\\":0,"
-        "\\"cursor_y\\":0,\\"confidence\\":1,"
-        "\\"is_right_hand\\":true,\\"timestamp_ms\\":1,\\"extra\\":";
+        "{\"gesture_type\":\"POINT\",\"cursor_x\":0,"
+        "\"cursor_y\":0,\"confidence\":1,"
+        "\"is_right_hand\":true,\"timestamp_ms\":1,\"extra\":";
     for (int i = 0; i < 40; ++i) json += "[";
     json += "0";
     for (int i = 0; i < 40; ++i) json += "]";
