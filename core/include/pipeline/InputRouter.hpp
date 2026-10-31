@@ -20,6 +20,7 @@
 #include <functional>
 #include <cstdint>
 #include <chrono>
+#include <mutex>
 
 namespace gestureflow {
 namespace pipeline {
@@ -58,7 +59,7 @@ struct DwellState {
 class InputRouter {
 public:
     InputRouter();
-    ~InputRouter() = default;
+    ~InputRouter();
 
     // Non-copyable, moveable
     InputRouter(const InputRouter&) = delete;
@@ -78,15 +79,17 @@ public:
     /** @brief Enable/disable the router (kill switch). */
     void set_enabled(bool enabled);
 
-    bool is_enabled() const noexcept { return m_enabled; }
+    bool is_enabled() const;
 
     /** @brief Get current state machine state (for status reporting). */
-    RouterState get_state() const noexcept { return m_state; }
+    RouterState get_state() const;
 
     /** @brief Register callback for unhandled/custom gestures. */
     void set_custom_gesture_handler(
         std::function<void(const gesture::GestureEvent&)> handler
     );
+
+    void reset_safety_state();
 
 private:
     // ── Safety Engine Layers ──────────────────────────────────────────────────
@@ -126,6 +129,7 @@ private:
 
     // ── Components ───────────────────────────────────────────────────────────
 
+    mutable std::mutex m_mutex;
     std::unique_ptr<input::MouseController>    m_mouse;
     std::unique_ptr<input::KeyboardController> m_keyboard;
     std::unique_ptr<utils::SmoothingFilter>    m_smoother;
@@ -148,6 +152,7 @@ private:
 
     DwellState m_dwell;
     int64_t    m_last_click_time     = 0;
+    bool       m_has_clicked         = false;
 
     // Hysteresis
     gesture::GestureType m_last_non_none = gesture::GestureType::NONE;
@@ -186,4 +191,149 @@ private:
 };
 
 } // namespace pipeline
-} // namespace gestureflow
+} // namespace gestureflowvoid InputRouter::route(const GestureEvent& event) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_enabled) return;
+
+    // Session timer (Phase 6).
+    if (m_state != RouterState::INACTIVE) {
+        if (m_session_start_ms == 0) {
+            m_session_start_ms = current_time_ms();
+        } else if (!m_session_warned) {
+            const int64_t session_ms = current_time_ms() - m_session_start_ms;
+            if (session_ms >= SESSION_WARN_MS) {
+                m_session_warned = true;
+                std::cout << "[InputRouter] WARNING: 10 minutes of active use. "
+                          << "Consider resting your arm.\n";
+            }
+        }
+    }
+
+    GestureType after_confidence = apply_confidence_guard(event);
+    if (!std::isfinite(event.cursor_x) || !std::isfinite(event.cursor_y)
+        || event.cursor_x < 0.0f || event.cursor_x > 1.0f
+        || event.cursor_y < 0.0f || event.cursor_y > 1.0f
+        || event.timestamp_ms <= 0) {
+        after_confidence = GestureType::NONE;
+    }
+
+    const GestureType after_dwell = apply_dwell(after_confidence);
+    const GestureType stable = apply_hysteresis(after_dwell);
+
+    // A peace-sign hold must be continuous. Any other stable state resets it.
+    if (stable != GestureType::PEACE_SIGN) {
+        m_peace_hold_start = 0;
+    }
+
+    process_state_machine(stable, event);
+}
+
+InputRouter::~InputRouter() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_mouse) {
+        m_mouse->release_all();
+    }
+}
+
+bool InputRouter::is_enabled() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_enabled;
+}
+
+RouterState InputRouter::get_state() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_state;
+}
+
+void InputRouter::set_sensitivity(float sensitivity) {
+    if (!std::isfinite(sensitivity)) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sensitivity = std::clamp(sensitivity, 0.1f, 5.0f);
+}
+
+void InputRouter::set_enabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (enabled) {
+        // Do not resume while an injected button is still held after a failed
+        // release attempt. The caller can retry after the input API recovers.
+        if (m_is_dragging && !m_mouse->release(input::MouseButton::LEFT)) {
+            std::cerr << "[InputRouter] Cannot resume: left button is still held.\n";
+            m_enabled = false;
+            return;
+        }
+        m_is_dragging = false;
+        reset_safety_state();
+        m_enabled = true;
+        return;
+    }
+
+    const bool left_released = m_mouse->release(input::MouseButton::LEFT);
+    m_mouse->release_all();
+    if (left_released) {
+        m_is_dragging = false;
+    }
+    m_enabled = false;
+    reset_safety_state();
+}
+
+void InputRouter::reset_safety_state() {
+    m_state = RouterState::INACTIVE;
+    m_is_tracking = false;
+    m_baseline_hand_x = 0.0;
+    m_baseline_hand_y = 0.0;
+    m_baseline_cursor_x = 0;
+    m_baseline_cursor_y = 0;
+    m_dwell = DwellState{};
+    m_last_non_none = GestureType::NONE;
+    m_hysteresis_gate_open = true;
+    m_last_y = -1.0f;
+    m_last_x = 0.0f;
+    m_peace_hold_start = 0;
+    m_session_start_ms = 0;
+    m_session_warned = false;
+    m_smoother->reset();
+}
+
+GestureType InputRouter::apply_confidence_guard(const GestureEvent& event) {
+    const float confidence = event.confidence;
+    if (!std::isfinite(confidence)
+        || confidence < CONFIDENCE_THRESHOLD
+        || confidence > 1.0f) {
+        return GestureType::NONE;
+    }
+
+    switch (event.type) {
+        case GestureType::NONE:
+        case GestureType::POINT:
+        case GestureType::PINCH:
+        case GestureType::OPEN_PALM:
+        case GestureType::INDEX_CLICK:
+        case GestureType::MIDDLE_CLICK:
+        case GestureType::TWO_FINGER_TAP:
+        case GestureType::TWO_FINGER_SWIPE:
+        case GestureType::THREE_FINGER_SWIPE:
+        case GestureType::FIST:
+        case GestureType::PEACE_SIGN:
+        case GestureType::THUMBS_UP:
+        case GestureType::THUMBS_DOWN:
+        case GestureType::CUSTOM_1:
+        case GestureType::CUSTOM_2:
+        case GestureType::CUSTOM_3:
+            return event.type;
+        default:
+            return GestureType::NONE;
+    }
+}
+
+bool InputRouter::can_click_now() {
+    const int64_t now = current_time_ms();
+    if (m_has_clicked && now - m_last_click_time < CLICK_COOLDOWN_MS) {
+        return false;
+    }
+    m_last_click_time = now;
+    m_has_clicked = true;
+    return true;
+}
+
+
