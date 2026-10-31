@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <cmath>
 
 namespace gestureflow {
 namespace input {
@@ -155,8 +156,8 @@ POINT MouseController::get_position() const {
 }
 
 POINT MouseController::normalized_to_screen(float nx, float ny) const {
-    const float safe_x = std::clamp(nx, 0.0f, 1.0f);
-    const float safe_y = std::clamp(ny, 0.0f, 1.0f);
+    const float safe_x = std::isfinite(nx) ? std::clamp(nx, 0.0f, 1.0f) : 0.0f;
+    const float safe_y = std::isfinite(ny) ? std::clamp(ny, 0.0f, 1.0f) : 0.0f;
     return {
         static_cast<LONG>(m_screen_ox + safe_x * static_cast<float>(m_screen_w - 1)),
         static_cast<LONG>(m_screen_oy + safe_y * static_cast<float>(m_screen_h - 1))
