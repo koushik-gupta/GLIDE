@@ -26,7 +26,9 @@
  */
 
 #include "pipeline/InputRouter.hpp"
+#include <algorithm>
 #include <iostream>
+#include <utility>
 #include <chrono>
 #include <cmath>
 
@@ -145,6 +147,7 @@ void InputRouter::reset_safety_state() {
 void InputRouter::set_custom_gesture_handler(
     std::function<void(const gesture::GestureEvent&)> handler)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_custom_handler = std::move(handler);
 }
 
@@ -320,7 +323,15 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
 
     // ── CLICKING — left button held for drag ─────────────────────────────────
     case RouterState::CLICKING:
-        if (stable == GestureType::PINCH) {
+        if (stable == GestureType::PEACE_SIGN) {
+            // Release an active drag as soon as the deactivation gesture is
+            // recognised; do not hold the OS button during the hold timer.
+            if (m_is_dragging) {
+                if (!m_mouse->release(input::MouseButton::LEFT)) break;
+                m_is_dragging = false;
+            }
+            handle_peace_sign(raw);
+        } else if (stable == GestureType::PINCH) {
             handle_cursor_move(raw);  // Move cursor during drag
         } else if (stable == GestureType::OPEN_PALM || stable == GestureType::NONE) {
             // Release mouse button
@@ -439,12 +450,12 @@ void InputRouter::handle_scroll(const GestureEvent& event) {
 }
 
 void InputRouter::handle_peace_sign(const GestureEvent& event) {
-    if (m_peace_hold_start == 0) {
+    if (m_peace_hold_start == 0 || event.timestamp_ms <= m_peace_hold_start) {
         m_peace_hold_start = event.timestamp_ms;
         return;
     }
 
-    int64_t held_ms = event.timestamp_ms - m_peace_hold_start;
+    const int64_t held_ms = event.timestamp_ms - m_peace_hold_start;
 
     if (m_state == RouterState::INACTIVE && held_ms >= ACTIVATE_HOLD_MS) {
         m_state            = RouterState::ACTIVE;
