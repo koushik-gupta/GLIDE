@@ -77,7 +77,12 @@ void KeyboardController::type_text(const std::wstring& text) {
         inputs[1].type = INPUT_KEYBOARD;
         inputs[1].ki.wScan = static_cast<WORD>(ch);
         inputs[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        if (!send_input(inputs, 2)) break;
+        if (!send_input(inputs, 2)) {
+            // If Windows accepted the down event but rejected the batch's
+            // key-up, make a best-effort standalone release before aborting.
+            send_input(&inputs[1], 1);
+            break;
+        }
     }
 }
 
