@@ -1,106 +1,282 @@
-# GLIDE 🖐️
+<!-- GLIDE project README: local SMIL animation + readme-typing-svg + Shields.io. -->
 
-> A hand-gesture-first multimodal OS control system using hand gestures, gaze pointer tracking, and voice-confirmed actions.
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=34&duration=2600&pause=900&color=7CFFB2&center=true&vCenter=true&repeat=true&width=760&height=66&lines=GLIDE;Move+naturally.+Control+directly.;A+more+natural+desktop+experience." alt="GLIDE — move naturally, control directly" />
+</p>
+
+<p align="center">
+  <strong>A hand-first desktop interaction system.</strong><br/>
+  Bringing gesture control and gaze-based pointer positioning to Windows, with explicit voice actions on the roadmap.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%2010%2B-17231D?style=flat-square&logo=windows&logoColor=91F5B4" alt="Windows 10 and later" />
+  <img src="https://img.shields.io/badge/PYTHON-3.11-17231D?style=flat-square&logo=python&logoColor=91F5B4" alt="Python 3.11" />
+  <img src="https://img.shields.io/badge/C%2B%2B-20-17231D?style=flat-square&logo=cplusplus&logoColor=91F5B4" alt="C++20" />
+  <img src="https://img.shields.io/badge/INTERFACE-REACT%20%2B%20VITE-17231D?style=flat-square&logo=react&logoColor=91F5B4" alt="React and Vite" />
+  <a href="https://github.com/koushik-gupta/GLIDE/actions/workflows/cpp-engine-windows.yml">
+    <img src="https://img.shields.io/badge/CI-WINDOWS%20BUILD%20%26%20TESTS-17231D?style=flat-square&logo=githubactions&logoColor=91F5B4" alt="Windows build and test workflow" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="#the-idea">The idea</a> ·
+  <a href="#interaction-in-motion">Interaction</a> ·
+  <a href="#capabilities">Capabilities</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#under-the-hood">Architecture</a> ·
+  <a href="#development">Development</a>
+</p>
+
+---
+
+## The idea
+
+**GLIDE turns natural movement into desktop control.**
+
+The goal is simple: make interacting with a computer feel less tied to a physical mouse. A webcam reads hand and face landmarks; the active controller interprets movement and gestures; Windows receives the resulting pointer input.
+
+The product is being built around three complementary modalities:
+
+| Modality | Role |
+|---|---|
+| **Hand** | Primary control for pointer movement, pinch interactions and scrolling |
+| **Gaze** | Pointer positioning, with calibration and smoothing |
+| **Voice** | A future explicit, allow-listed action layer — never arbitrary command execution |
+
+Voice interaction is a roadmap item, not an implemented feature. The current Python prototype also retains some legacy gaze behaviour: fixation-based cursor jumps are implemented, while wink clicking is disabled by default.
+
+## Interaction in motion
+
+<p align="center">
+  <img src="docs/assets/glide-interaction-loop.gif" alt="Animated interaction flow: webcam capture moves through the active Python controller to Windows pointer input. C++ and the desktop interface are shown separately." width="100%" />
+</p>
+
+<p align="center">
+  <sub>The animated pulse illustrates the active Python path; it is not a live telemetry feed. <a href="docs/assets/glide-interaction-loop.svg">View the static SVG version</a>.</sub>
+</p>
+
+## Capabilities
+
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=500&size=15&duration=1900&pause=650&color=91F5B4&center=true&vCenter=true&repeat=true&width=700&height=32&lines=HAND+TRACKING;PINCH+TO+CLICK+%2F+DRAG;TWO-FINGER+SCROLLING;GAZE-BASED+POINTER+POSITIONING" alt="Hand tracking, pinch interactions, scrolling, and gaze-based pointer positioning" />
+</p>
+
+| Available in the Python prototype | What it does |
+|---|---|
+| **Hand tracking** | Detects hand landmarks through MediaPipe |
+| **Pointer movement** | Uses filtered relative hand movement and pointer acceleration |
+| **Pinch interaction** | Handles click and held-button drag states |
+| **Two-finger scrolling** | Scrolls vertically with adjustable speed and direction |
+| **Gaze positioning** | Uses fixation/dwell logic to reposition the pointer |
+| **Physical mouse override** | Gives control back to the physical mouse when it is moved |
+| **Debug HUD** | Shows the camera feed and controller state |
+| **CSV telemetry** | Can record per-frame controller data for debugging |
+
+These are prototype capabilities. Accuracy and responsiveness depend on camera quality, lighting, hand visibility, distance, and display setup.
+
+<details>
+<summary><strong>Controls and optional modes</strong></summary>
+
+| Input | Behaviour |
+|---|---|
+| Move your hand | Move the pointer while hand control is active |
+| Pinch | Click or hold for a drag |
+| Two-finger gesture | Scroll vertically |
+| Press <kbd>R</kbd> in the preview | Run five-point gaze calibration |
+| Press <kbd>Q</kbd> or <kbd>Esc</kbd> in the preview | Exit |
+| Press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the terminal | Stop the Python process |
+
+Optional command-line modes:
+
+- <code>--calibrate</code> runs gaze calibration at startup.
+- <code>--swipe</code> enables horizontal swipe navigation.
+- <code>--winks</code> enables the legacy wink-click path; it is off by default.
+- <code>--no-scroll</code> disables two-finger scrolling.
+- <code>--trace path/to/file.csv</code> records controller telemetry.
+
+Calibration is currently held in memory and is not persisted after the process exits. Keep the physical mouse accessible as an override while testing.
+
+</details>
+
+## Project status
+
+GLIDE is a work in progress. The repository contains multiple components, but they are not yet one fully integrated runtime.
+
+| Component | Current state |
+|---|---|
+| Python vision and control | <img src="https://img.shields.io/badge/ACTIVE%20PROTOTYPE-91F5B4?style=flat-square&labelColor=17231D" alt="Active prototype" /> |
+| C++ native input engine | <img src="https://img.shields.io/badge/BUILDS%20%26%20TESTS-91F5B4?style=flat-square&labelColor=17231D" alt="Builds and tests" /> Separate from the active Python path |
+| React + Vite interface | <img src="https://img.shields.io/badge/IN%20DEVELOPMENT-D7B56D?style=flat-square&labelColor=17231D" alt="In development" /> |
+| Rust desktop service | <img src="https://img.shields.io/badge/INTEGRATION%20WORK-D7B56D?style=flat-square&labelColor=17231D" alt="Integration work" /> |
+| Voice commands | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
+| Persistent gaze calibration | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
+
+**Important:** the currently runnable controller is <code>ai/src/main_hybrid.py</code>. It sends input directly through Python's Windows input layer. The C++ engine has its own IPC server and input routing, but the active Python controller does not yet send events through it. Launching both processes does not connect them.
+
+## Quick start
+
+### Requirements
+
+- Windows 10 or Windows 11 (64-bit)
+- Python 3.11 recommended
+- A working webcam
+- Git
+
+### 1 · Get the source
+
+~~~powershell
+git clone https://github.com/koushik-gupta/GLIDE.git
+cd GLIDE
+~~~
+
+The repository is private, so your GitHub account must have access.
+
+### 2 · Prepare Python
+
+~~~powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r ai\requirements.txt
+~~~
+
+### 3 · Launch GLIDE
+
+~~~powershell
+.\.venv\Scripts\python.exe ai\src\main_hybrid.py --show
+~~~
+
+A camera preview/HUD should appear after the webcam opens successfully.
+
+To start with the five-point gaze calibration:
+
+~~~powershell
+.\.venv\Scripts\python.exe ai\src\main_hybrid.py --show --calibrate
+~~~
+
+> **First test:** use a clear desktop and a harmless window such as Notepad. Keep your physical mouse close so you can immediately take back control.
+
+## Under the hood
+
+The main path below is the part that currently runs. The supporting components are shown separately so the diagram does not imply integrations that are not active yet.
+
+~~~mermaid
+flowchart LR
+    CAM[Webcam] --> MP[MediaPipe]
+    MP --> PY[Python controller]
+    PY --> WIN[Windows pointer]
+
+    subgraph SUPPORT[Supporting components]
+      CPP[C++ input engine]
+      RS[Rust service]
+      UI[React + Vite interface]
+      RS <--> UI
+    end
+
+    PY -. integration work .-> CPP
+    RS -. lifecycle integration .-> PY
+    RS -. lifecycle integration .-> CPP
+~~~
+
+<details>
+<summary><strong>Technology and responsibilities</strong></summary>
+
+| Layer | Stack | Responsibility |
+|---|---|---|
+| Vision and control | Python, MediaPipe, OpenCV, NumPy | Capture, landmark tracking and hand/gaze interpretation |
+| Native input engine | C++20, Win32, CMake | IPC parsing, input routing and mouse/keyboard control |
+| Desktop service | Rust, Tokio, Axum, WebView2 | Local service and desktop lifecycle foundation |
+| Interface | React 19, Vite, Tailwind CSS | Settings interface |
+| Tests and automation | pytest, CTest, GitHub Actions | Regression checks and Windows C++ build/test workflow |
+
+</details>
+
+## Development
+
+<details>
+<summary><strong>Python · run the test suite</strong></summary>
+
+From the repository root:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest ai\tests -q
+~~~
+
+The last recorded full Python audit had one failing test. Run the suite locally and inspect the result; do not assume it is green.
+
+</details>
+
+<details>
+<summary><strong>C++ · build and run regression tests</strong></summary>
+
+Requires CMake and Visual Studio C++ build tools on Windows.
+
+~~~powershell
+cmake -S . -B build -A x64 -DBUILD_TESTING=ON
+cmake --build build --config Debug --parallel
+ctest --test-dir build -C Debug --output-on-failure
+~~~
+
+The executable is produced under <code>build/bin/Debug/</code>. The C++ engine is a separately testable component and is not currently the input backend used by the Python prototype.
+
+The same Windows build and CTest steps are defined in [the GitHub Actions workflow](.github/workflows/cpp-engine-windows.yml).
+
+</details>
+
+<details>
+<summary><strong>Interface · run the Vite development server</strong></summary>
+
+~~~powershell
+cd ui
+npm ci
+npm run dev
+~~~
+
+For a production build:
+
+~~~powershell
+npm run build
+~~~
+
+This starts/builds the interface only. It does not automatically start the Rust service or connect the Python controller.
+
+</details>
+
+## Safety first
+
+GLIDE can move the real Windows pointer and send mouse-button events.
+
+- Test with a harmless window and avoid destructive controls.
+- Keep the physical mouse accessible to override vision control.
+- Do not test while unsaved work or sensitive forms are open.
+- Exit with <kbd>Q</kbd>, <kbd>Esc</kbd>, or <kbd>Ctrl</kbd> + <kbd>C</kbd>.
+
+The Python runtime attempts to release held mouse buttons during shutdown. The C++ engine has its own pause and emergency-stop hotkeys; those apply to the standalone C++ process, not to the active Python controller.
+
+## Explore the project
+
+- [Documentation index](docs/00_INDEX.md) — start here
+- [Project overview](docs/01_PROJECT_OVERVIEW.md)
+- [System architecture](docs/02_SYSTEM_ARCHITECTURE.md)
+- [Gesture engine](docs/03_GESTURE_ENGINE.md)
+- [Multimodal interaction plan](docs/11_MULTIMODAL_INTERACTION_PLAN.md)
+
+## Contributing
+
+Contributions are welcome from repository collaborators.
+
+1. Create a focused branch for each change.
+2. Keep pull requests scoped and describe how you tested the change.
+3. Update documentation when architecture or user-facing behaviour changes.
+4. Mark features complete only after they are connected to the active runtime and verified.
 
 ---
 
-## Current product interaction plan (2026-10-30)
+<p align="center">
+  <strong>GLIDE</strong><br/>
+  <sub>Natural interaction, built one reliable gesture at a time.</sub>
+</p>
 
-GLIDE's product, GestureFlow, is **hand-gesture-first**:
-
-- **Hand gestures are the primary control:** deliberate cursor movement, clutch, click/drag and scrolling.
-- **Gaze is pointer-only:** calibrated, smoothly tracked pointer positioning when hand control is not engaged. No blink/wink/dwell clicks or eye-gesture actions.
-- **Voice is an important explicit action layer:** the user can gaze at or point to a button and say “click” / “click it”; the system validates the active target and executes one click.
-- **Pointer ownership:** physical mouse override > active hand control > gaze. Voice does not move the pointer.
-- **Privacy:** local/offline speech processing is the target; use push-to-talk or explicitly enabled listening, visible microphone status, no raw-audio retention/upload and no arbitrary voice-triggered code execution.
-
-The voice and gaze integrations are plan items, not assertions that they are already implemented. The older architecture diagram below remains a target/historical reference; consult [the evidence-based audit](docs/GESTUREFLOW_FULL_AUDIT_REPORT.md) for as-built status and [the multimodal plan](docs/11_MULTIMODAL_INTERACTION_PLAN.md) for interaction, safety and acceptance details.
-
-## Architecture Overview
-
-> **Current-state note (reviewed 2026-10-28):** This diagram is the target Python-to-C++ IPC architecture. The active prototype instead launches `ai/src/main_hybrid.py`, which currently injects input directly through Python. See [the evidence-based audit](docs/GESTUREFLOW_FULL_AUDIT_REPORT.md) and [Phase 0 closure](docs/PHASE_0_BASELINE_REVIEW.md) before treating this diagram as as-built.
-
-```
-┌────────────────────────────────────────────────────────────┐
-│                           GLIDE                            │
-│                                                            │
-│  ┌──────────┐    IPC     ┌──────────┐    Win32   ┌──────┐ │
-│  │ Python   │ ─────────► │  C++     │ ─────────► │  OS  │ │
-│  │ AI Layer │  (Socket)  │  Engine  │   APIs     │      │ │
-│  │(MediaPipe│            │ (Input   │            │Mouse │ │
-│  │ Tracker) │            │  Router) │            │Keybd │ │
-│  └──────────┘            └──────────┘            └──────┘ │
-│        │                      │                           │
-│        │                 ┌──────────┐                     │
-│        └────────────────►│   Rust   │                     │
-│                          │  Daemon  │◄──── Settings UI    │
-│                          │ (Tray +  │      (Web/HTML)     │
-│                          │   IPC)   │                     │
-│                          └──────────┘                     │
-└────────────────────────────────────────────────────────────┘
-```
-
-## Tech Stack
-
-| Layer              | Technology         | Purpose                                  |
-|--------------------|--------------------|------------------------------------------|
-| AI / Vision        | Python + MediaPipe | Primary hand tracking/gesture control; gaze-only pointer tracking; local voice command adapter (planned) |
-| Core Engine        | C++ (MSVC)         | Input arbitration, safety gates, OS integration and filtering |
-| System Daemon      | Rust               | Desktop lifecycle, status/config APIs and local UI serving |
-| Settings UI        | React + Vite       | User-facing settings panel, served by daemon |
-| Build System       | CMake + Cargo      | C++ and Rust builds respectively         |
-| IPC Protocol       | Unix-style Sockets | Fast local communication between layers  |
-
-## Directory Structure
-
-```
-GLIDE/
-├── core/               ← C++ Engine (performance-critical OS integration)
-│   ├── include/        ← Public header files (.hpp)
-│   └── src/            ← Source files (.cpp)
-├── ai/                 ← Python AI layer (MediaPipe, ONNX inference)
-│   ├── models/         ← Pre-trained model files
-│   ├── src/            ← Python tracking + gesture detection code
-│   └── training/       ← Training scripts and datasets
-├── daemon/             ← Rust daemon (system tray, IPC, config server)
-│   └── src/
-├── ui/                 ← Web-based settings panel (HTML/CSS/JS)
-│   └── src/
-├── assets/             ← Icons, sounds, model binaries
-├── docs/               ← Architecture diagrams, API docs, reports
-├── scripts/            ← Build, setup, and install helper scripts
-├── third_party/        ← External dependencies (MediaPipe, OpenCV, ONNX)
-├── build/              ← Compiled output (gitignored)
-├── CMakeLists.txt      ← Root CMake build config
-└── .venv/              ← Python virtual environment (gitignored)
-```
-
-## Quick Start (After Setup)
-
-```bash
-# 1. Activate Python environment
-.venv\Scripts\activate
-
-# 2. Build C++ core
-cmake -B build -S . -G "Visual Studio 17 2022"
-cmake --build build --config Release
-
-# 3. Build Rust daemon
-cd daemon && cargo build --release
-
-# 4. Run the system
-python ai/src/main_hybrid.py --show  # Current prototype AI runtime
-./build/release/gestureflow_core.exe  # Start C++ engine
-./daemon/target/release/gestureflow_daemon.exe  # Start Rust daemon
-```
-
-## Team Roles
-
-| Member   | Domain               | Primary Tech          |
-|----------|----------------------|-----------------------|
-| Member 1 | Vision & AI Engineer | Python, MediaPipe     |
-| Member 2 | Core Engine Dev      | C++, Win32 API        |
-| Member 3 | UI & Systems Dev     | Rust, HTML/CSS/JS     |
-
----
-*Final Year Project — Gesture-Based OS Control System*
+<p align="center">
+  <sub>Animated interaction map: local GIF · Static fallback: SVG · Animated text: <a href="https://github.com/DenverCoder1/readme-typing-svg">readme-typing-svg</a> · Badges: <a href="https://shields.io/">Shields.io</a></sub>
+</p>
