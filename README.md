@@ -260,6 +260,7 @@ The Python runtime attempts to release held mouse buttons during shutdown. The C
 - [System architecture](docs/02_SYSTEM_ARCHITECTURE.md)
 - [Gesture engine](docs/03_GESTURE_ENGINE.md)
 - [Multimodal interaction plan](docs/11_MULTIMODAL_INTERACTION_PLAN.md)
+- [Cross-platform architecture](docs/12_CROSS_PLATFORM_ARCHITECTURE.md) — Windows, macOS and Linux target
 
 ## Contributing
 
