@@ -25,6 +25,7 @@
 | 09 | [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) | 31-phase roadmap, dependency graph, phase table, MVP/V1/V2 boundaries | All |
 | 10 | [RISK_AND_DECISIONS.md](./10_RISK_AND_DECISIONS.md) | Risk register, technical debt rules, feature prioritisation, license inventory | All |
 | 11 | [MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) | Accepted hand-first interaction direction: hand gestures, gaze-only pointer tracking, voice commands, arbitration, safety and privacy | All |
+| 12 | [CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) | Target architecture for Windows, macOS, Linux X11 and supported Wayland sessions; platform adapters, IPC, permissions, safety, CI and migration roadmap | Developers / QA |
 | Audit | [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) | Evidence-based implementation, test/build results, deficits, and priorities | All |
 | Phase 0 | [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) | Closure decision, review evidence, scope and maintenance rules | All |
 
@@ -62,4 +63,4 @@ The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine
 
 ---
 
-*Index version: 1.1 — Last updated: 2026-10-30*
+*Index version: 1.2 — Last updated: 2026-11-01*

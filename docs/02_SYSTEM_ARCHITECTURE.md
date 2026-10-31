@@ -1,7 +1,9 @@
 # 02 — System Architecture
 ## GestureFlow: Runtime, Data Flow, IPC Protocol, and ADRs
 
-> **Document class: target architecture.** The Python-to-C++ IPC diagrams and ADRs below describe the intended architecture. The active prototype currently uses `main_hybrid.py` with direct Python Win32 input; see the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) before treating any diagram as as-built. Phase 0 documentation review was closed on 2026-10-28.
+> **Document class: Windows-oriented architecture reference.** The diagrams and ADRs below preserve the original Windows-centric design. The current cross-platform target is specified in [12_CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md). The active prototype currently uses `main_hybrid.py` with direct Python Win32 input; see the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) before treating any diagram as as-built. Phase 0 documentation review was closed on 2026-10-28.
+
+> **Cross-platform architecture amendment (2026-11-01):** The long-term target is one shared GLIDE vision/interaction core and C++ input router with platform-specific Windows, macOS, Linux X11 and consent-based Linux Wayland adapters. See [12_CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) for the target, capability contract, IPC, permission model and migration plan. This is a design baseline, not a claim that macOS/Linux are implemented. The code in this document remains a Windows-oriented reference until migrated and audited.
 
 **Status:** 🔧 IN PROGRESS  
 **Last updated:** 2026-10-30  
