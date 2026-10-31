@@ -4,7 +4,7 @@
 > **Document class: living risk/decision baseline.** Historical risk statuses are retained for traceability; current code/test status is governed by the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 LIVING DOCUMENT — update when new risks or decisions are identified  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Everyone — especially useful at project decision points  
 **Related docs:** [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md) · [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md)
 
@@ -117,6 +117,9 @@ All ADRs are documented in [SYSTEM_ARCHITECTURE.md §6](./02_SYSTEM_ARCHITECTURE
 | ADR-008 | Update mechanism | 📋 Pending (Phase 25) |
 | ADR-009 | Logging framework selection | 📋 Pending (Phase 27) |
 | ADR-010 | Model versioning and registry schema | 📋 Pending (Phase 11) |
+| ADR-011 | Hand-first modality roles: hand primary, gaze pointer-only, voice explicit action layer; physical mouse overrides | ✅ Accepted 2026-10-30 |
+| ADR-012 | Local, replaceable speech-recognition adapter and deterministic allow-listed commands; start with click | ✅ Accepted 2026-10-30 |
+| ADR-013 | Gaze has no blink/wink/dwell action mapping; use calibrated/smoothed pointer tracking only | ✅ Accepted 2026-10-30 |
 
 ---
 
@@ -334,7 +337,7 @@ In this exact order:
 
 ### Q6: What will NOT be built?
 
-macOS/Linux support, voice integration, virtual keyboard, air drawing, cloud gesture recognition, physical phone targeting (unless Phase 19 validates it), real-time camera video stream to UI.
+macOS/Linux support, free-form voice assistant/dictation, speaker recognition, arbitrary voice-triggered code execution, virtual keyboard, air drawing, cloud gesture recognition, physical phone targeting (unless Phase 19 validates it), real-time camera video stream to UI. Narrow local allow-listed voice commands are in scope under the 2026-10-30 plan amendment.
 
 ### Q7: What could cause the project to FAIL?
 
@@ -390,5 +393,38 @@ All items in Section 6 (Production Release Checklist) must be checked. There are
 
 ---
 
-*Document 10 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*  
+*Document 10 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*  
 *This document must be updated whenever a risk is resolved, a new risk is identified, or a prioritisation decision changes.*
+
+---
+
+## Plan amendment — Multimodal decisions and new risks (2026-10-30)
+
+### Accepted product decisions
+- Hand gestures remain the primary control modality.
+- Gaze is limited to calibrated, smoothed pointer tracking and target positioning; no eye-blink/wink/dwell actions.
+- Voice is an important explicit command layer. Initial command: “click” / “click it” at the current stable hand- or gaze-positioned target.
+- Physical mouse override has pointer priority; deliberate hand control takes priority over gaze. Voice does not own or move the pointer.
+- Local/offline speech recognition is required by the current privacy direction. Push-to-talk or an explicitly enabled listening session is preferred initially; no raw-audio retention or upload.
+
+### New risk register entries
+| ID | Risk | Prob | Impact | Mitigation |
+|---|---|---|---|---|
+| R-25 | Gaze noise or calibration drift causes pointer jitter or incorrect target positioning | HIGH | HIGH | Per-user calibration, confidence/quality gates, gaze-specific smoothing, measured hold/yield behaviour and head-movement validation |
+| R-26 | Hand and gaze compete for pointer authority, producing jumps or conflicting events | MED | HIGH | Single pointer arbiter; physical mouse > active hand > gaze; explicit ownership and transition tests |
+| R-27 | Background speech or false recognition causes unintended clicks | MED | VERY HIGH | Explicit listening state, local recogniser evaluation, deterministic allow-list, target freshness checks, one-shot deduplication and fail-closed behaviour |
+| R-28 | Voice click executes at a stale or moving pointer target | MED | VERY HIGH | Bind target to source and timestamp; require stable target and revalidate when source changes |
+| R-29 | Microphone capture creates privacy or user-trust concerns | MED | HIGH | Visible listening state, push-to-talk/explicit enable, local processing, no raw-audio persistence/upload, no speaker identification |
+| R-30 | Speech engine dependency increases packaging size or degrades performance | MED | MED | Benchmark candidate local engines for accuracy, latency, CPU/RAM, licence and Windows packaging before selection |
+| R-31 | Eye-blink/wink logic accidentally remains connected to action dispatch | MED | HIGH | Keep legacy examples out of active runtime; add negative tests proving blink/wink never issues actions |
+
+### Architecture decision records
+| ADR | Decision | Status |
+|---|---|---|
+| ADR-011 | Hand-first modality roles: hand primary, gaze pointer-only, voice explicit action layer; physical mouse overrides | ✅ Accepted 2026-10-30 |
+| ADR-012 | Local, replaceable speech-recognition adapter and deterministic allow-listed commands; start with click | ✅ Accepted 2026-10-30 |
+| ADR-013 | Gaze has no blink/wink/dwell action mapping; use calibrated/smoothed pointer tracking only | ✅ Accepted 2026-10-30 |
+
+The pre-existing ADR-008/009/010 decisions (update mechanism, logging framework, model registry) retain their original identifiers. This amendment does not mark the new modalities as implemented. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for the accepted scope and implementation gates.
+
+

@@ -4,7 +4,7 @@
 > **Document class: UI design baseline.** The maintained implementation is React/Vite served by the Rust daemon, not the historical Next.js structure described in parts of this document. The UI polls daemon REST endpoints but does not yet expose verified AI/core telemetry. See the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS (UI currently broken — see BUG-004)  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** UI/Frontend Engineers, Designers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md)
 
@@ -417,4 +417,18 @@ useEffect(() => {
 
 ---
 
-*Document 06 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 06 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+The UI plan now has three clearly separated input surfaces while preserving the existing visual system:
+
+- **Gestures (primary):** live hand pose, gesture controls, calibration and hand-specific safety feedback.
+- **Gaze (pointer tracking only):** gaze tracking readiness, calibration quality, smoothing/hold settings, monitor selection, pointer ownership and clear unavailable/lost states. Do not expose wink/blink click settings in the product UI.
+- **Voice (important planned modality):** microphone selection/permission, push-to-talk or explicit listening toggle, visible microphone/listening status, supported command examples (initially “click” / “click it”), command accepted/rejected feedback and privacy explanation. Voice is not a generic assistant.
+
+Home/system status must show which source currently owns the pointer (Physical Mouse, Hand or Gaze) and whether voice listening is enabled. Do not show mock command confidence, FPS, gaze accuracy or engine status as real telemetry. If the voice engine is not implemented or microphone access fails, label it unavailable and leave hand/gaze control usable.
+
+A gaze target by itself never clicks. Voice can issue one click only at a fresh, stable target positioned by gaze or hand, after source arbitration and command safety checks. No eye-blink/wink action controls. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).

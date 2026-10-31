@@ -4,7 +4,7 @@
 > **Document class: gesture/safety design baseline.** The vocabulary and C++ safety model are target specifications. The audit report identifies which portions are exercised by the active runtime and which remain inactive. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** AI/CV Engineers, C++ Engineers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [04_ML_AND_DATASET](./04_ML_AND_DATASET.md)
 
@@ -458,4 +458,18 @@ zoom_delta = (current_dist - previous_dist) * ZOOM_SENSITIVITY
 
 ---
 
-*Document 03 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 03 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+Hand gesture recognition remains the primary interaction engine. Gaze and voice are separate subsystems and must not be added as classes to the hand landmark classifier.
+
+**Gaze:** use calibrated and smoothed gaze only to position the pointer when hand control is not engaged. Gaze loss/low confidence holds the last safe pointer position or yields ownership. A gaze-positioned control is not activated automatically. In particular, remove/disable any product-path wink, blink, squint, eyelid or gaze-dwell action. Ordinary blinking must not interrupt tracking or trigger anything.
+
+**Voice:** local speech recognition feeds a deterministic allow-listed parser. Initial command: “click” / “click it”. A valid voice intent requests one click at the current stable pointer target, whether that target was positioned by gaze or by POINT/hand control. It must pass listening-state, confidence, freshness, duplicate, source-ownership and target-stability gates. Unknown or ambiguous speech produces no OS action. PINCH remains the direct hand click/drag path; voice click is an additional explicit option.
+
+**Pointer arbitration:** physical mouse override > active deliberate hand control > gaze tracking. Voice does not own/move the pointer. Any change of pointer owner invalidates a pending target until it is revalidated.
+
+The existing gesture vocabulary, classifier and safety design remain relevant to hand gestures. ML/dataset work is for hand landmarks only; gaze samples and audio/transcripts are not to be mixed into the hand gesture training dataset. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for the complete interaction and safety contract.

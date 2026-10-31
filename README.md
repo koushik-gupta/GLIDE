@@ -1,8 +1,20 @@
 # GLIDE 🖐️
 
-> A high-performance, hands-free OS control system using real-time hand gesture recognition.
+> A hand-gesture-first multimodal OS control system using hand gestures, gaze pointer tracking, and voice-confirmed actions.
 
 ---
+
+## Current product interaction plan (2026-10-30)
+
+GLIDE's product, GestureFlow, is **hand-gesture-first**:
+
+- **Hand gestures are the primary control:** deliberate cursor movement, clutch, click/drag and scrolling.
+- **Gaze is pointer-only:** calibrated, smoothly tracked pointer positioning when hand control is not engaged. No blink/wink/dwell clicks or eye-gesture actions.
+- **Voice is an important explicit action layer:** the user can gaze at or point to a button and say “click” / “click it”; the system validates the active target and executes one click.
+- **Pointer ownership:** physical mouse override > active hand control > gaze. Voice does not move the pointer.
+- **Privacy:** local/offline speech processing is the target; use push-to-talk or explicitly enabled listening, visible microphone status, no raw-audio retention/upload and no arbitrary voice-triggered code execution.
+
+The voice and gaze integrations are plan items, not assertions that they are already implemented. The older architecture diagram below remains a target/historical reference; consult [the evidence-based audit](docs/GESTUREFLOW_FULL_AUDIT_REPORT.md) for as-built status and [the multimodal plan](docs/11_MULTIMODAL_INTERACTION_PLAN.md) for interaction, safety and acceptance details.
 
 ## Architecture Overview
 
@@ -32,9 +44,9 @@
 
 | Layer              | Technology         | Purpose                                  |
 |--------------------|--------------------|------------------------------------------|
-| AI / Vision        | Python + MediaPipe | Hand tracking, gesture classification    |
-| Core Engine        | C++ (MSVC)         | Input routing, OS integration, filtering |
-| System Daemon      | Rust               | IPC server, system tray, config          |
+| AI / Vision        | Python + MediaPipe | Primary hand tracking/gesture control; gaze-only pointer tracking; local voice command adapter (planned) |
+| Core Engine        | C++ (MSVC)         | Input arbitration, safety gates, OS integration and filtering |
+| System Daemon      | Rust               | Desktop lifecycle, status/config APIs and local UI serving |
 | Settings UI        | React + Vite       | User-facing settings panel, served by daemon |
 | Build System       | CMake + Cargo      | C++ and Rust builds respectively         |
 | IPC Protocol       | Unix-style Sockets | Fast local communication between layers  |

@@ -4,7 +4,7 @@
 > **Document class: research and study design baseline.** Findings, hypotheses and study protocols are not claims that formal experiments or user studies have been completed. Consult the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) for evidence. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 IN PROGRESS (studies planned, some findings already validated)  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Researchers, Designers, Product  
 **Related docs:** [04_ML_AND_DATASET](./04_ML_AND_DATASET.md) · [03_GESTURE_ENGINE](./03_GESTURE_ENGINE.md)
 
@@ -384,4 +384,26 @@ Score: Items 1,3,5,7,9 → (response-1)×2.5; Items 2,4,6,8,10 → (5-response)�
 
 ---
 
-*Document 07 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 07 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Gaze pointer and voice-command research (2026-10-30)
+
+The interaction study plan must now evaluate the intended **hand-first, gaze-pointer, voice-action** model. Existing hand-gesture experiments (classifier comparison, clutch, gesture vocabulary, transfer) remain relevant and are not removed.
+
+### New research questions
+- Can webcam gaze provide sufficiently stable pointer positioning after per-user calibration and smoothing, including head movement, ordinary blinking, glasses/glare, different screen sizes and display scaling?
+- Does explicit voice confirmation at a gaze- or hand-positioned target improve task completion or reduce hand effort without increasing accidental actions?
+- Which local/offline speech recogniser performs best for a small command vocabulary across supported microphones, accents, room noise and background speech?
+- Does source arbitration (physical mouse > active hand > gaze) behave predictably and avoid cursor jumps or stale target activation?
+
+### New pilot study: gaze and voice interaction
+Measure gaze median/p90 pointing error, within-target precision/jitter, tracking loss/recovery, calibration time, head-pose sensitivity and pointer-source transitions. Separately measure voice command precision/recall, false activation rate on negative speech/background audio, missed-command rate, command-to-action latency, duplicate-action rate, CPU/RAM and microphone failure recovery.
+
+Test at least these conditions: hand-only, gaze pointer without action, gaze + “click”, hand point + “click”, ordinary conversation near the microphone, background media, ambiguous phrases, repeated “click” utterances, target movement during speech, physical mouse override, and microphone disconnect. Include a negative trial for natural blink/wink: it must never trigger an action.
+
+Do not decide numeric thresholds before collecting pilot baselines. Report participants, hardware, microphone, lighting, display resolution/scaling, room-noise context, raw counts, confidence intervals where appropriate, and all unverified conditions. Do not record/store raw voice samples for this product evaluation unless a separate consent and retention protocol is approved; prefer local ephemeral processing and aggregate outcome metrics.
+
+Voice recognition quality and gaze pointing quality are independent metrics. A good recogniser cannot compensate for an unstable gaze target, and a good gaze estimate cannot justify an action without an explicit command. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
+

@@ -52,3 +52,11 @@ Phase 0 does not complete Phases 1-31. In particular, the following remain imple
 ## Next review trigger
 
 Review this baseline again immediately if the project chooses either the direct Python input runtime or the Python-to-C++ IPC runtime as its single supported architecture. Until then, both are documented as design/current-state divergence rather than silently merged.
+
+---
+
+## Subsequent product-plan amendment (2026-10-30)
+
+After this Phase 0 review closed on 2026-10-28, the product interaction direction was refined and recorded in [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md): hand gestures remain primary, gaze is pointer-only, and voice provides explicit allow-listed actions at a stable gaze- or hand-positioned target. This is a design update, not proof of implementation or a retroactive change to the Phase 0 exit-gate decision.
+
+The amended plan is reflected in the index, README, system architecture, project overview, gesture engine, UI, research, quality, risk and roadmap documents. The 2026-10-28 audit remains the as-built snapshot until a new source/test audit is performed.

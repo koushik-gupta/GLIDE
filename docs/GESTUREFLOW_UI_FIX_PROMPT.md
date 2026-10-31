@@ -83,3 +83,17 @@ One **Switch** component (56×32, 26 px knob, ON colour via `--c`) used in the s
 - [ ] Contrast ≥4.5:1 for all text (run an automated check), keyboard focus visible, tab order = visual order.
 - [ ] Screenshots at 1920×1080, 1440×900, 1280×720, 390×844 attached, plus a side-by-side with the reference.
 - [ ] You stated what you could not verify.
+
+---
+
+## Product-direction override — 2026-10-30
+
+This layout prompt remains valid for geometry and visual quality. Update the product semantics as follows:
+
+- Keep Gestures as the primary surface.
+- Treat Gaze as a pointer-tracking surface only; no wink/blink/dwell action controls.
+- Treat Voice as an important planned core input surface (not an optional novelty module). Its UI must show mic permission/device, push-to-talk or explicit listening, listening indicator, the supported “click” / “click it” command, and privacy/status feedback. Until the engine exists, show planned/unavailable, never fake-ready.
+- Show pointer ownership (Physical Mouse / Hand / Gaze) separately from voice listening state. Voice acts at the current fresh, stable pointer target; it does not move the pointer.
+- Do not describe the product's interaction as gaze-first. The hierarchy is hand-primary, gaze pointer support, voice explicit action.
+
+See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for full interaction rules and acceptance gates.

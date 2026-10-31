@@ -25,7 +25,7 @@ Scope: layout, spacing, proportion, hierarchy, contrast. Do not change gesture l
   1. *Live recognition card* (padding 28×32, purple gradient surface): eyebrow 14/700 tracking .16em → state row: pose name 56/800 + muted "tracking" 18 → pose chips (Neutral · Pinch · Fist · Scroll · Open palm; 36 px high; active = gradient) → status row: green dot + **Armed** 16/700 + helper "Clicks wait 250 ms after any pose change" → **two pinch meters** (label 112 px | track 10 px high with a tick at the click threshold | mono value). All rows share the card's single left padding.
   2. *Fine-tune card* (`flex:1`, `justify-content:space-between`): header row ("Fine-tune" 18/700, "Reset" link) → three equal dial columns → each: dial 144 px, label 16/700, helper 14, −/+ buttons 40 px with `aria-label`s.
 * **Right column — gesture cards (2×3) + one full-width row**
-  Card (same component as Home module card): top row = 52 px gradient icon circle + Switch; bottom = name 20/700, sub 15, **trigger chip** ("Pinch · index", "Pinch · middle", "Fist", "Two fingers ↑ ↓", "Wink", "Open palm ← →"). Order: Left click, Right click, Fist clutch, Two-finger scroll, Wink clicks, Palm swipe. Off-by-default items (Wink, Palm swipe) are shown **off but fully legible** (no opacity dimming). Last row spans both columns (120 px, dashed): + icon, "Custom gesture / Record your own", **Soon** chip.
+  Card (same component as Home module card): top row = 52 px gradient icon circle + Switch; bottom = name 20/700, sub 15, **trigger chip** ("Pinch · index", "Pinch · middle", "Fist", "Two fingers ↑ ↓", "Palm swipe ← →"). Order: Left click, Right click, Fist clutch, Two-finger scroll, Palm swipe. Do not include a wink-click card in the active product UI. Optional Palm swipe is shown **off but fully legible** (no opacity dimming). Wink/blink actions are excluded from the current product UI; retain legacy reference only in documentation. Last row spans both columns (120 px, dashed): + icon, "Custom gesture / Record your own", **Soon** chip.
 
 ## 3. Dial spec (identical for all three)
 SVG 144×144, `<g transform="rotate(135 72 72)">`, track + value circles `r=56`, `stroke-width=12`, `stroke-linecap=round`, track `stroke-dasharray="263.9 351.86"` (270° sweep), value arc `dasharray="<fraction×263.9> 351.86"` where `fraction=(value−min)/(max−min)`. Value text centred, mono 28/700. Suggested ranges: click sensitivity 0.20–0.50 (lower = stricter), hold to confirm 40–200 ms, scroll speed 0.5–2.0×. Derive the arc from the real setting; never hard-code the dash length.
@@ -53,3 +53,11 @@ Switches are `<button aria-pressed aria-label="<gesture>">`; dials expose `role=
 - [ ] Switch ↔ label distance ≤ 400 px on every card.
 - [ ] No text under 14 px (kbd chip 13); contrast ≥4.5:1 verified by an automated check.
 - [ ] Screenshots at the four sizes + side-by-side with the reference board; list of anything unverified.
+
+---
+
+## Product-direction override — 2026-10-30
+
+This screen remains the hand gesture control surface. Hand gestures are the primary modality. Remove wink/blink-click controls from the active gesture cards; natural blinking must never activate anything. Gaze tracking and Voice commands belong to their own first-class UI surfaces, not to the hand-gesture vocabulary. The Voice surface is planned core functionality (not a novelty “soon” card) and starts with “click” / “click it” at a current, stable hand- or gaze-positioned target. Until implemented, indicate planned/unavailable honestly.
+
+See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for the full multimodal interaction contract.

@@ -35,7 +35,7 @@ GestureFlow is a touchless mouse (eyes aim, hand refines/acts). The app is a **c
 | Eye-friendly targets | Interactive targets ≥ 48 px high, whole rows clickable, generous gaps. The app may be operated with the product itself. |
 | Extensible by default | New capability (voice, macros...) = one new module folder. No core edits except adding it to a list of icons if needed. |
 | Calm motion | Micro-animations are feedback (hover, toggle, state change) or ambient (aurora, orb). Nothing blocks input. Everything respects reduced-motion. |
-| Safe by default | Risky features (winks, palm swipe) ship **off**. Pause/emergency stop is always one click or one hotkey away. |
+| Safe by default | Optional palm swipe ships **off**. Wink/blink action features are excluded from the current product scope and must not be exposed as controls. Pause/emergency stop is always one click or one hotkey away. |
 
 Visual material: **frosted glass over a slow aurora**, soft-embossed switches (neumorphic knob), glowing gradient accents, pill and asymmetric-radius shapes. No flat grey cards, no hard borders.
 
@@ -105,7 +105,7 @@ ui/                                  # new
       eyes/      manifest.ts  EyesPage.tsx  CalibrationPreview.tsx  Accuracy.tsx
       safety/    manifest.ts  SafetyPage.tsx
       profile/   manifest.ts  ProfilePage.tsx
-      voice/     manifest.ts   # status: 'soon' (placeholder tile + dock slot)
+      voice/     manifest.ts   # status: 'soon' until built (planned core modality; show Planned, not optional novelty)
       macros/    manifest.ts   # status: 'soon'
 ai/src/
   ui_bridge.py   # new: WebSocket server thread + patch queue + telemetry
@@ -170,7 +170,7 @@ export default {
   status: 'active', order: 20, route: '/gestures',
   Page: lazy(() => import('./GesturesPage')),
   summary: s => `${[s['gestures.left_click'], s['gestures.right_click'], s['gestures.fist_clutch'],
-                    s['gestures.scroll'], s['gestures.winks'], s['gestures.swipe']].filter(Boolean).length} gestures on`,
+                    s['gestures.scroll'], s['gestures.swipe']].filter(Boolean).length} gestures on`,
   settings: [
     { key: 'gestures.pinch_ratio', type: 'slider', label: 'Click sensitivity', display: 'dial',
       min: 0.20, max: 0.45, step: 0.01, default: 0.30, apply: 'hot', cli: '--pinch-ratio',
@@ -291,7 +291,8 @@ APPLY = {
   "gestures.pinch_ratio":  lambda o, v: setattr(o.hand, "pinch_enter", float(v)),
   "gestures.hand_speed":   lambda o, v: setattr(o.hand, "hand_speed", float(v)),
   "gestures.scroll_speed": lambda o, v: setattr(o.hand, "scroll_speed", float(v)),
-  "gestures.winks":        lambda o, v: setattr(o, "enable_winks", bool(v)),
+  # Legacy compatibility only: ignore/deprecate wink actions in the current product scope.
+  # "gestures.winks":        lambda o, v: setattr(o, "enable_winks", bool(v)),
   "gestures.swipe":        lambda o, v: setattr(o.hand, "enable_swipe", bool(v)),
   # ENGINE+ (after PinchFSM): "gestures.hold_to_confirm_ms": lambda o, v: setattr(o.hand.pinch, "CLOSE_S", v / 1000),
 }
@@ -308,7 +309,8 @@ Telemetry: build the `state` dict from `HandStepResult` + `GazeSample` + stage t
   "values": {
     "modules.gestures.enabled": true, "modules.eyes.enabled": true,
     "gestures.pinch_ratio": 0.30, "gestures.hand_speed": 1.0, "gestures.scroll_speed": 1.0,
-    "gestures.winks": false, "gestures.swipe": false,
+    # Legacy config key retained only for migration; no wink action control in the product UI.
+    "gestures.swipe": false,
     "eyes.snap": true, "eyes.debug_overlay": false,
     "safety.pause_hotkey": "Ctrl+Alt+G", "safety.override_px": 6
   }
@@ -328,7 +330,7 @@ Telemetry: build the `state` dict from `HandStepResult` + `GazeSample` + stage t
 | `gestures.scroll_speed`, `gestures.invert_scroll` | `--scroll-speed`, `--invert-scroll` | hot |
 | `gestures.scroll` | `--no-scroll` (inverse) | hot |
 | `gestures.swipe`, `gestures.swipe_sensitivity` | `--no-swipe` (inverse, **on by default today**) | fix plan makes it **off** by default |
-| `gestures.winks` | `--no-winks` (inverse, **on today**) | fix plan makes it **off** by default |
+| `gestures.winks` | Legacy compatibility only; force off/ignore in current product | No UI control or action dispatch; wink/blink actions are out of scope |
 | `eyes.calibrate_on_start` | `--calibrate` | fix plan makes calibration default |
 | `eyes.snap`, `eyes.debug_overlay` | none | `ENGINE+` Phase 3 items 8, 9 |
 | `gestures.hold_to_confirm_ms`, `gestures.right_click_strictness`, `gestures.arming_ms`, `gestures.fist_hold_ms`, `gestures.scroll_max_rate`, `gestures.wink_hold_ms`, `gestures.swipe_arm_ms` | none | `ENGINE+` Phase 1/2 (`PinchFSM`, `PoseTracker`, `ScrollRate`); render controls with `needsEngine` until present |
@@ -505,15 +507,15 @@ Reference canvas 1120×720; build with CSS grid so it also works at 960×620 and
 
 ### 8.1 Home (core page, not a module)
 * **Top row:** live pill ("Control is live" / "Paused" / "Engine offline") + profile segmented switcher (Work · Gaming · Present · +). Right: **Pause** button (brand gradient) with the hotkey shown as mono chip.
-* **Left column:** title "Eyes aim. Hand finishes." (58 px gradient text) + subtitle; compact glass card with the 2–3 most-used toggles (Snap to targets, Debug overlay).
+* **Left column:** title "Hands lead. Eyes position. Voice confirms." (58 px gradient text) + subtitle; compact glass card with the 2–3 most-used toggles (Snap to targets, Debug overlay).
 * **Right:** Orb (380 px) bound to `state.mode`; three orbiting chips: snap state, `fps · resolution`, calibration age.
-* **Bottom row:** 5 module tiles (174×128): Gestures, Eyes, Voice(soon), Macros(soon), Add module. Tiles are generated from the registry (active first, then soon, then Add). Master switch = `modules.<id>.enabled`.
+* **Bottom row:** 5 module tiles (174×128): Gestures, Gaze, Voice (planned core modality), Macros (soon), Add module. Tiles are generated from the registry (active first, then soon, then Add). Master switch = `modules.<id>.enabled`.
 * **States:** engine offline (orb desaturated, "Start engine" button); camera lost (orb warns, amber chip "Camera lost"); paused (orb dims, pill turns pink).
 
 ### 8.2 Gestures (module)
 * **Left top: Live recognition** (replaces the removed pinch preview). Big label of `state.pose` (+ `pinch.button` → "Pinch · left click"), 5 pose chips, and an **Armed / Blocked** pill with the reason from the last `event: blocked` ("Fist", "Waiting 250 ms", "Hand near edge"). `ENGINE+` for `pose`/`armed`.
 * **Left bottom: Fine-tuning dials** (3): Click sensitivity, Hold to confirm, Scroll speed. Generated from settings with `display:'dial'`.
-* **Right: tile stack** (alternate tiles are nudged 14 px for rhythm): Left click, Right click, Fist clutch, Two-finger scroll, Wink clicks (off), Palm swipe (off), Custom gesture (dashed, "coming soon"). Each tile's toggle = enable, chevron reveals that gesture's slider(s). Enabling Winks/Swipe the first time shows a one-time confirm toast explaining the false-trigger risk.
+* **Right: tile stack** (alternate tiles are nudged 14 px for rhythm): Left click, Right click, Fist clutch, Two-finger scroll, Palm swipe (off), Custom gesture (dashed, "coming soon"). Do not show a wink-click tile. Each active hand-gesture tile's toggle = enable, chevron reveals that gesture's slider(s).
 * **Empty/disabled:** controls whose engine hook is missing render dimmed with a "needs engine update" tag.
 
 ### 8.3 Eyes (module)
@@ -672,13 +674,13 @@ Add scenarios: camera lost, engine offline, rejected patch, `needs: 'restart-eng
 | # | Deliverable | Acceptance |
 |---|---|---|
 | **M0** | Vite+React app, tokens, fonts bundled, Backdrop, Dock, router, mock engine, design-system components in a small gallery route | gallery shows every component in all states; axe clean; reduced-motion honoured |
-| **M1** | Home, Gestures, Eyes **read-only** from mock telemetry; module registry + generic SettingsPanel | Home tiles generated from registry; adding `voice/manifest.ts` as `soon` needs no other edit; live pose chips follow the mock |
+| **M1** | Home, Gestures, Eyes **read-only** from mock telemetry; module registry + generic SettingsPanel | Home tiles generated from registry; adding `voice/manifest.ts` as a first-class planned input surface needs no other edit; live pose chips follow the mock |
 | **M2** | Settings write path (optimistic + ack), profiles, offline banner | rejected patch rolls back with toast; profile switch = one batched patch; reconnect works |
 | **M3** | Command palette, Safety page, Profile page, Add-module library | every setting reachable by search and highlighted on open; estop works against the mock |
 | **M4a** | Real `ui_bridge.py` + `settings.py` + `APPLY`; Eyes screen mirrors the engine's existing calibration progress | contract tests pass against the real bridge; UI open/closed does not change engine FPS; settings survive engine restart |
 | **M4b** | Accuracy check UI (`validate.start`), gauge with real numbers, calibration result handling | no placeholder numbers shown anywhere |
 | **M5** | Tauri shell: sidecar, tray, global hotkey, overlay window, real calibration overlay window, installer | hotkey pauses with app closed to tray; buttons released on any exit path; calibration targets land on correct pixels on a second monitor / 125–150 % scaling |
-| **M6** | New modules (Voice, Macros...) using the checklist in section 4 | each new module needs only its folder + engine keys |
+| **M6** | Future optional modules (Macros...) using the checklist in section 4; Voice is part of the core multimodal interaction plan | each new module needs only its folder + engine keys |
 
 ---
 
@@ -700,3 +702,18 @@ Add scenarios: camera lost, engine offline, rejected patch, `needs: 'restart-eng
 5. Should profiles auto-switch by foreground app (e.g. Gaming when a game is focused)? Not designed yet; would add a rules editor to the Profile page.
 6. Single monitor or multi-monitor users? Decides how much calibration-overlay work M5 needs.
 7. Windows version floor (Windows 10 needs the WebView2 runtime installed; Windows 11 ships it).
+
+---
+
+## Product-direction override — 2026-10-30
+
+This UI architecture reference predates the accepted hand-first multimodal plan. Preserve the component/system design, but apply the following product rules:
+
+- Hand gestures are the primary input experience and should receive the strongest navigation and interaction emphasis.
+- The Gaze surface is **pointer tracking only**: calibration, tracking readiness, smoothing/hold settings, monitor selection, confidence and pointer ownership. It must not expose wink/blink-click or gaze-dwell actions.
+- Voice is an important planned input surface, not a throwaway “soon” novelty tile. Until implemented, show it as planned/unavailable rather than pretending it is operational. The surface should provide microphone selection/permission, push-to-talk or explicit listening, visible listening indicator, supported commands (“click” / “click it”), command outcome and privacy explanation.
+- Home/system must show the current pointer owner (Physical Mouse / Hand / Gaze), whether voice listening is enabled, and whether each subsystem is genuinely connected. Do not use mock values for live status.
+- A gaze or hand pointer target is acted on only when a valid voice command is received and target freshness/stability/source ownership checks pass. Hand PINCH remains independently available.
+- No raw audio or transcript is persisted/uploaded by default. No speaker recognition, open-ended voice assistant or arbitrary voice-triggered action.
+
+See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for command semantics, safety arbitration, privacy and acceptance requirements.

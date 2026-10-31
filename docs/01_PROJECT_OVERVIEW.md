@@ -4,7 +4,7 @@
 > **Document class: design baseline.** This file states the intended product and may describe later phases. For audited implementation state, use [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28 in [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md).
 
 **Status:** 🔧 IN PROGRESS  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Everyone — developers, designers, researchers, stakeholders  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md)
 
@@ -12,7 +12,7 @@
 
 ## 1. The One-Line Description
 
-GestureFlow lets you control your computer and transfer files to nearby devices using only your hand and an ordinary webcam — no special hardware, no cloud, fully private.
+GestureFlow is a local-first, hand-gesture-first desktop interaction system: hands provide primary control, gaze smoothly positions the pointer, and voice confirms explicit actions at the current target. It also plans nearby-device file transfer — without specialised hardware or cloud processing.
 
 ---
 
@@ -20,12 +20,14 @@ GestureFlow lets you control your computer and transfer files to nearby devices 
 
 ### 2.1 What We Are Building
 
-A **local-first, privacy-preserving, vision-based spatial interaction platform** for Windows that:
+A **local-first, privacy-preserving, hand-gesture-first multimodal interaction platform** for Windows that:
 
-1. Transforms a standard webcam into a gesture-controlled input device (cursor, click, scroll, drag).
-2. Allows users to transfer files to nearby devices by physically "grabbing" and "carrying" content with their hand, then "releasing" it at a target device — the **grab-carry-release** metaphor.
-3. Processes everything on-device. No cloud APIs. No camera data leaves the machine.
-4. Ships as a single installer. No Python knowledge required.
+1. Uses deliberate hand gestures as the primary control method for relative cursor movement, clutching, direct click/drag and scrolling.
+2. Uses calibrated gaze only for smooth pointer tracking and target positioning when hand control is not engaged. Gaze never clicks or triggers actions.
+3. Uses explicit voice commands as an important action layer: the user can gaze at or point to a control and say "click" / "click it" to perform one validated action at the current target.
+4. Preserves the planned grab-carry-release workflow for transferring files to nearby devices.
+5. Processes camera and speech inputs locally. Speech recognition is intended to be offline; no raw audio is retained or uploaded.
+6. Targets a single installer that non-technical Windows users can run.
 
 ### 2.2 The Core Interaction Model
 
@@ -72,13 +74,15 @@ This project is NOT differentiating by having more gestures, using MediaPipe (ev
 
 | Priority | Goal |
 |---|---|
-| G1 | Reliable, comfortable single-hand cursor control on Windows with a standard webcam |
-| G2 | A small, precise set of well-executed gestures reliable under household lighting |
-| G3 | A single installable binary that non-technical users can run |
-| G4 | Local-first, privacy-preserving: no camera data leaves the device |
-| G5 | Formal usability evaluation comparing gesture control to conventional mouse |
-| G6 (Research) | Cross-device file transfer via grab-carry-release gesture |
-| G7 (Research) | Formal ML experiment comparing rule-based vs. trained classifier |
+| G1 | Reliable, comfortable **hand-gesture-first** cursor control on Windows with a standard webcam |
+| G2 | A small, precise gesture vocabulary with reliable clutch, click/drag and scroll behaviour |
+| G3 | Calibrated, smooth **gaze-only pointer tracking** that complements hand control and never auto-clicks |
+| G4 | Safe local **voice commands** at a stable gaze- or hand-positioned target, initially "click" / "click it" |
+| G5 | Local-first privacy for camera, gaze and speech processing |
+| G6 | A single installable Windows application for non-technical users |
+| G7 | Formal usability evaluation of hand, gaze and multimodal interaction |
+| G8 (Research) | Cross-device file transfer via grab-carry-release gesture |
+| G9 (Research) | Formal ML experiment comparing rule-based vs. trained hand-gesture classifier |
 
 ### Non-Goals
 
@@ -88,7 +92,7 @@ This project is NOT differentiating by having more gestures, using MediaPipe (ev
 | NG2 | macOS or Linux support | Win32 is too tightly coupled in V1 |
 | NG3 | Cross-network (internet) file transfer | Local LAN only — complexity and security scope |
 | NG4 | Real-time camera video stream to the UI | Hard privacy boundary |
-| NG5 | Voice recognition integration | Separate project domain |
+| NG5 | Free-form conversational assistant, dictation, speaker identification or arbitrary voice-triggered code execution | Outside scope; narrow local allow-listed voice commands are in scope |
 | NG6 | Air keyboard as primary input | Accessibility edge case only |
 | NG7 | Physical monocular phone targeting in V1 | Not reliable without depth sensor — Research only |
 
@@ -138,13 +142,14 @@ Motivated by novelty. Abandons the system quickly if false activations are frequ
 
 ### 5.3 What Is Completely Missing
 
-The following have zero implementation — not even a stub:
+The following were missing, incomplete or unverified in the 2026-10-28 audit. This is an as-built gap list, not a claim that no experimental code exists:
 
 - Relative cursor movement / clutch model
 - Temporal gesture classification (state machine with history)
 - Confidence thresholding + hysteresis
 - Multi-hand tracking
-- Calibration system
+- Persisted, validated gaze calibration and reliable gaze pointer-source arbitration
+- Local voice recognition, deterministic command parsing and safe target-aware action dispatch
 - Safety engine (dwell, cooldown, confidence guard)
 - Cross-device discovery and transfer
 - Mobile companion
@@ -239,4 +244,19 @@ cd ui && npm install && npm run build
 
 ---
 
-*Document 01 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 01 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Plan amendment — Hand-first multimodal direction (2026-10-30)
+
+This amendment supersedes older wording that treated voice as a non-goal or described GestureFlow as hand-only. Preserve the original sections as the historical vision baseline, but use this updated product contract for new work:
+
+- **Hand gestures remain the primary interaction.** POINT/clutch movement, PINCH click/drag, FIST clutch release and two-finger scrolling remain the central user experience.
+- **Gaze is retained only as smooth pointer tracking and target positioning.** It may own the pointer when deliberate hand control is not engaged. It does not perform clicks or any other action.
+- **Voice becomes an important, explicit action layer.** The initial target flow is: gaze at or point to a button, say “click” / “click it”, validate the target and execute one click.
+- No wink, blink, squint, eyelid, gaze-dwell or automatic gaze-click feature is in the current scope. Existing eye-gesture experiments are historical/reference material only.
+- Physical mouse input overrides automated pointer movement. Voice never moves the pointer; it acts only at a fresh, stable target belonging to the active hand/gaze pointer source.
+- Speech recognition is intended to be local/offline. Start with push-to-talk or an explicitly enabled listening session, visible listening state, no raw-audio retention, no transcript logging by default, and a deterministic allow-list rather than open-ended voice execution.
+
+The audited implementation snapshot is not changed by this plan amendment. Gaze calibration, gaze source arbitration, local speech recognition, safe command dispatch and their UI are **planned work**, not claims about existing implementation. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for full acceptance gates and failure semantics.

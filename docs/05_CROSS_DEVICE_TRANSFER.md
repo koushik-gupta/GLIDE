@@ -4,7 +4,7 @@
 > **Document class: future-phase design baseline.** Discovery, pairing, transfer and PWA content below are specifications, not current product capabilities. Consult the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md) for current evidence. Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 📋 PLANNED (Phase 15–18)  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Backend / Networking Engineers, Security Reviewers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [10_RISK_AND_DECISIONS](./10_RISK_AND_DECISIONS.md)
 
@@ -415,4 +415,4 @@ Physical spatial targeting means: the user physically points their hand at a pho
 
 ---
 
-*Document 05 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 05 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*

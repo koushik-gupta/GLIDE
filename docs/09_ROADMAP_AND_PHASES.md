@@ -2,7 +2,7 @@
 ## 31-Phase Roadmap, Dependency Graph, MVP/V1/V2 Boundaries, Phase Table
 
 **Status:** 📋 PLANNING  
-**Last updated:** 2026-10-04  
+**Last updated:** 2026-10-30  
 **Audience:** Everyone  
 **Related docs:** [01_PROJECT_OVERVIEW](./01_PROJECT_OVERVIEW.md) · [10_RISK_AND_DECISIONS](./10_RISK_AND_DECISIONS.md)
 
@@ -14,15 +14,16 @@
 
 | Milestone | Phases | What it includes |
 |---|---|---|
-| **MVP** | 0–6 | Working gesture cursor control. Safety engine. Calibration. No packaging, no transfer, no ML. |
-| **V1** | 0–25 | Packaged .msi installer. Cross-device file transfer. Mobile PWA. Security hardened. Formally evaluated. |
-| **V2** | Future | C++ monolith (no Python). ML classifier. Physical phone targeting (if validated). |
-| **Research** | Concurrent | Experiments A–E. Usability studies 1–3. Published findings. |
-| **Future / Don't build** | — | Voice, virtual keyboard, air drawing, macOS, cloud, AR overlay |
+| **Hand-control MVP (foundation)** | 0–6 | Working hand-gesture cursor control. Safety engine. Calibration. No packaging, transfer or ML. |
+| **Multimodal interaction MVP** | 0–7A | Hand gestures remain primary; gaze provides smooth pointer tracking only; local voice confirms an explicit action such as “click” at a stable hand/gaze target. No blink/wink actions. |
+| **V1** | 0–25 (including 7A) | Packaged .msi installer. Multimodal interaction. Cross-device file transfer. Mobile PWA. Security hardened. Formally evaluated. |
+| **V2** | Future | C++ monolith (no Python). ML hand-gesture classifier. Physical phone targeting (if validated). |
+| **Research** | Concurrent | Hand-gesture ML experiments, gaze/voice interaction validation, transfer experiments and usability studies. |
+| **Future / Don't build** | — | Free-form voice assistant, dictation, speaker recognition, arbitrary voice-triggered code execution, virtual keyboard, air drawing, macOS, cloud, AR overlay |
 
 ---
 
-## 2. Critical Path to MVP (Phases 0–6)
+## 2. Critical Path to Hand-Control MVP (Phases 0–6)
 
 ```
 Phase 0 (Architecture)
@@ -44,14 +45,19 @@ MVP ✓
 
 The clutch model (Phase 5) is the most critical single implementation item. Everything else is secondary.
 
+**Next product milestone:** after the hand-control foundation is stable, Phase 7 formalises interaction state and Phase 7A adds the gaze pointer + voice command path. Completion of Phase 7A is the exit gate for the **Multimodal Interaction MVP**; do not describe Phase 0–6 alone as the complete multimodal product. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for command, privacy and safety details.
+
+
 ---
 
 ## 3. Full Dependency Graph
 
 ```
-P0 → P1 → P2 → P3 → P4 → P5 → P6    ← Critical path (MVP)
+P0 → P1 → P2 → P3 → P4 → P5 → P6    ← hand-control foundation
                                ↓
                          P7 (State Machine)
+                               ↓
+                         P7A (Gaze + Voice multimodal track)
                          ↓
               ┌──────────┴──────────┐
               ↓                     ↓
@@ -198,6 +204,26 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6    ← Critical path (MVP)
 **Exit gate:** State machine passes all unit tests. No unexpected state transitions observed in a 5-minute test session.
 
 ---
+
+### PHASE 7A — Gaze Pointer and Voice Command Integration (New Product Track)
+**Objective:** Add gaze-only smooth pointer tracking and safe voice-confirmed actions without displacing hand gestures as the primary input method. This is a new sub-phase; the existing Phase 0–31 numbering is preserved.
+
+**Prerequisites:** The active hand-control runtime and its safety guarantees must be stable enough to serve as the primary interaction path. Resolve the runtime split and ensure physical-mouse override / held-button release work before adding another pointer source.
+
+**Tasks:**
+- [ ] Define a single pointer arbiter: physical mouse override → active hand control → gaze tracking. Verify that only one source injects cursor movement at a time.
+- [ ] Complete gaze calibration persistence, confidence/quality checks, monitor/DPI mapping, head-movement validation and gaze-specific smoothing. Gaze may move the pointer only; it never clicks.
+- [ ] Disable/remove wink, blink, squint, eyelid and gaze-dwell action triggers from the active product path. Natural blinking must remain harmless.
+- [ ] Evaluate local/offline speech-recognition engines behind a replaceable adapter; compare recognition accuracy, false activations, command latency, CPU/RAM, Windows packaging and language/accent behaviour before selecting one.
+- [ ] Implement an explicit listening state (push-to-talk or deliberate listening session), visible microphone indicator and stop control; microphone unavailable must not disable hand or gaze.
+- [ ] Implement a deterministic command allow-list with the initial “click” / “click it” intent. Do not use free-form LLM-to-action execution.
+- [ ] Require command confidence, freshness, one-shot deduplication, active pointer-source ownership and stable target checks before sending one click to the shared action dispatcher.
+- [ ] Cancel pending voice actions on pointer-source changes, physical mouse override, emergency stop, target loss or app shutdown.
+- [ ] Add UI surfaces for Gaze and Voice status/settings/help; show actual source ownership and never fabricate telemetry.
+- [ ] Test hand-only, gaze-only tracking, gaze+voice click, hand+voice click, physical-mouse override, background speech, ordinary conversation, duplicate commands and microphone failure.
+- [ ] Document privacy behaviour: local speech processing, no raw-audio persistence/upload, no voiceprints and no transcript logging by default.
+
+**Exit gate:** Hand gestures still work as the primary control with no regressions; gaze tracking meets a measured accuracy/jitter/recovery target; “click” produces exactly one correct action at a fresh gaze- or hand-positioned target; negative speech/target tests produce zero actions; no blink/wink triggers; all voice processing remains local; the UI accurately reports listening and pointer ownership. Numeric thresholds must be set from pilot measurements rather than guessed.
 
 ### PHASE 8 — Advanced Interaction (Two-Hand, Context)
 **Objective:** Enable two-hand gesture prototypes and add application context awareness.
@@ -544,6 +570,7 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6    ← Critical path (MVP)
 | 5 | Air Mouse + Clutch | ✓ | User navigates/clicks/scrolls in 10-min session |
 | 6 | Safety + Calibration | ✓ | False activation <5%; SUS >60 |
 | 7 | State machine | | All transitions unit-tested |
+| 7A | Gaze pointer + voice command integration | | Gaze-only pointer validated; local “click” command safely acts once at current hand/gaze target; no blink actions |
 | 8 | Two-hand + context | | Zoom works in photo viewer |
 | 9 | Onboarding | | 8/10 first-timers succeed in 10 minutes |
 | 10 | Dataset collection | | 10,000 samples, correct split |
@@ -571,4 +598,4 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6    ← Critical path (MVP)
 
 ---
 
-*Document 09 of 10 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+*Document 09 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*

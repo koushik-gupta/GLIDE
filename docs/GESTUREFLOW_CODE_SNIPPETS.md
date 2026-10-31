@@ -407,3 +407,13 @@ def snap_target(x, y, radius=120, budget_s=0.015, rings=(40, 80, 120), n_dirs=8)
 - [ ] Unit + end-to-end tests added and green from a clean clone
 - [ ] No frame-count constants, no normalised-coordinate distances, no single-threshold triggers
 - [ ] Stated plainly what was NOT verified (real camera / Windows / real traces)
+
+---
+
+## Scope warning — legacy eye-action snippets (2026-10-30)
+
+S4 below contains EAR baseline and wink-classification reference code from an earlier experiment. **Do not wire its WINK / BLINK outputs to product actions.** The current product direction excludes wink-click, blink-click, squint, eyelid action and gaze-dwell activation. Natural blinking must never issue an action. The gaze subsystem may use appropriate eye landmarks for gaze estimation and quality handling, but its only output to the pointer arbiter is a calibrated/smoothed pointer position plus confidence/validity.
+
+Voice is a separate command subsystem, not part of S4/S5 gaze estimation and not part of the hand landmark classifier. Start with local/offline recognition and a deterministic “click” / “click it” allow-list. Dispatch only one action at a fresh, stable gaze- or hand-positioned target after source-ownership and safety checks.
+
+The snippets remain preserved as historical/research material; this scope notice supersedes their older wink-action examples. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).

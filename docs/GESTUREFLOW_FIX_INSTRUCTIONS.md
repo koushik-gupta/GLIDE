@@ -95,7 +95,7 @@ Implement as **pure functions + a small state machine in a new `gestures.py`** (
 4. **Arming delay:** block clicks for 250 ms after: hand appearance, any pose-class change (esp. leaving FIST/SCROLL/OPEN_PALM), mouse-override end. Also block when the palm centroid is within ~6 % of any frame border or `palm_len` is outside a sane range.
 5. **Time-based debounce:** commit ≥ 80-100 ms of closed state (not 2 frames); release ≥ 60-80 ms. Express in seconds and use `dt`.
 6. **Left/right disambiguation:** decide at commit time on the *mean over the confirm window*. Right-click only if `d_middle < 0.85 x d_index` **and** the index is clearly not part of the pinch (e.g. `d_index > 0.6`). Once a button is engaged, lock it until release. Evaluate making right-click harder to trigger by accident than left (it is the rarer action).
-7. **Winks:** default **off** (`--winks` to enable). If kept: 6-point EAR (two vertical pairs), per-user baseline from the first 3 s of open eyes (stored in the profile), wink = one eye < 55 % of its baseline while the other > 85 % for ≥ 250 ms, gate by head yaw and by "looking down", never while the hand is active or any button is held.
+7. **Winks (LEGACY — OUT OF CURRENT PRODUCT SCOPE):** Do not implement or enable wink/blink/squint actions. The old EAR baseline material may be consulted only for gaze-estimator quality handling; its output must never become an action or click event. Natural blinking must not trigger actions.
 8. **Swipe (Alt+Left/Right):** default **off**. If kept: require an explicit arm gesture held ≥ 300 ms, much higher speed threshold, one-shot with on-screen indicator, and never within 500 ms of hand-driven cursor movement.
 9. **Mouse override:** while overridden, put the gesture state machine in *suppressed* (no `active_button` latching); on resume require the hand to re-arm (rule 3-4).
 
@@ -154,7 +154,7 @@ Do these **in order, re-running `--validate-gaze` after each**; keep a change on
 * **Performance:** log per-stage time (capture, hands, face, logic) every 5 s and end-to-end FPS; consider running FaceMesh every 2nd frame while in HAND mode (gaze is locked out then).
 * **Multi-monitor / DPI:** test with a secondary monitor to the left/above the primary and at 125-150 % scaling; confirm calibration targets and `press_at` land on the right pixel.
 * **Config:** one `config.toml`/JSON with all thresholds and a documented `--help`; profile file per user.
-* **Docs:** a short README: install, first-run calibration, gestures table (pinch left/right, fist clutch, two-finger scroll up/down, optional swipe/winks), troubleshooting using the new trace/validation tools.
+* **Docs:** a short README: install, first-run calibration, gestures table (pinch left/right, fist clutch, two-finger scroll up/down, optional swipe; no eye-action gestures), troubleshooting using the new trace/validation tools.
 
 ---
 
@@ -185,3 +185,18 @@ Short recordings with the new `--trace` (hand landmarks included), each 20-30 s:
 2. *Positive gestures:* 30 left pinches, 30 right pinches, 10 drags, 10 double-clicks, two-finger scroll up and down.
 3. *Gaze:* stare at one point 20 s; look around the screen edges; run `--validate-gaze` with and without head movement.
 4. Setup facts: screen size and resolution, viewing distance, webcam model, lighting, glasses (yes/no), left- or right-handed, whether the C++ engine is still used.
+
+---
+
+## Product-direction override — 2026-10-30
+
+This historical fix guide was written around a hand + gaze prototype that included optional wink actions. The current product plan is now **hand-gesture-first, gaze-pointer-only, voice-command-enabled**. Preserve useful gaze measurement/calibration work, but apply these overrides before using this guide for implementation:
+
+- Hand gestures remain the primary control. Keep the pose/pinch/scroll safety work and existing direct hand interactions.
+- Gaze may estimate and smoothly position the pointer only. Do not use EAR/wink/blink/squint detection to click, scroll, activate, deactivate or trigger shortcuts. The S4 wink-click example is legacy research material, not an implementation instruction.
+- Voice is a separate local speech-to-command adapter. Initially recognise only “click” / “click it” through a deterministic allow-list and execute at most one click at a fresh, stable pointer target positioned by gaze or hand.
+- The pointer arbiter must enforce physical mouse override > active hand control > gaze tracking. Voice does not move the pointer. A pointer-source change invalidates a pending target.
+- Use push-to-talk or an explicitly enabled listening session, visible listening status, no raw-audio retention/upload and fail-closed handling for unknown/ambiguous phrases.
+- Update the old hygiene checklist wording “optional swipe/winks” to “optional swipe; no eye-action gestures in current scope”.
+
+This amendment supersedes conflicting wink-related advice in this historical guide without deleting its probes, measurements or code archaeology. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md).
