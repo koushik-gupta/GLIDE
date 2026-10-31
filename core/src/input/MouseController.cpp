@@ -146,13 +146,15 @@ bool MouseController::scroll_horizontal(int delta) {
     return send_input(input);
 }
 
-POINT MouseController::get_position() const {
-    POINT point{};
-    if (!GetCursorPos(&point)) {
+bool MouseController::get_position(POINT& position) const {
+    POINT current{};
+    if (!GetCursorPos(&current)) {
         std::cerr << "[MouseController] GetCursorPos failed. GetLastError="
                   << GetLastError() << "\n";
+        return false;
     }
-    return point;
+    position = current;
+    return true;
 }
 
 POINT MouseController::normalized_to_screen(float nx, float ny) const {
