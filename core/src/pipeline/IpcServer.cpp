@@ -1,97 +1,18 @@
 /**
  * @file IpcServer.cpp
- * @brief Winsock TCP server that receives GestureEvent JSON from the Python AI layer.
- *
- * Protocol:
- *   - Each message is a UTF-8 JSON string terminated by '\n'
- *   - Example: {"gesture_type":"POINT","cursor_x":0.5,"cursor_y":0.3,...}\n
+ * @brief Bounded, stoppable Winsock server for GestureEvent JSON messages.
  */
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
 
 #include "pipeline/IpcServer.hpp"
+#include "pipeline/GestureEventParser.hpp"
+
 #include <iostream>
-#include <sstream>
-#include <stdexcept>
-#include <charconv>
-
-// Minimal JSON key extractor (avoids pulling in a full JSON library for now)
-// TODO: Replace with nlohmann/json once added to third_party/
-static std::string json_get_string(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\":\"";
-    auto pos = json.find(search);
-    if (pos == std::string::npos) return "";
-    pos += search.size();
-    auto end = json.find('"', pos);
-    if (end == std::string::npos) return "";
-    return json.substr(pos, end - pos);
-}
-
-static double json_get_double(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\":";
-    auto pos = json.find(search);
-    if (pos == std::string::npos) return 0.0;
-    pos += search.size();
-    // Skip whitespace
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    // Read until comma, '}', or end
-    auto end = json.find_first_of(",}", pos);
-    if (end == std::string::npos) end = json.size();
-    try {
-        return std::stod(json.substr(pos, end - pos));
-    } catch (...) {
-        return 0.0;
-    }
-}
-
-static bool json_get_bool(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\":";
-    auto pos = json.find(search);
-    if (pos == std::string::npos) return false;
-    pos += search.size();
-    while (pos < json.size() && json[pos] == ' ') ++pos;
-    return json.substr(pos, 4) == "true";
-}
-
-static int64_t json_get_int64(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\":";
-    auto pos = json.find(search);
-    if (pos == std::string::npos) return 0;
-    pos += search.size();
-    while (pos < json.size() && json[pos] == ' ') ++pos;
-    auto end = json.find_first_of(",}", pos);
-    if (end == std::string::npos) end = json.size();
-    try {
-        return std::stoll(json.substr(pos, end - pos));
-    } catch (...) {
-        return 0;
-    }
-}
-
-// Map gesture type string to enum
-static gestureflow::gesture::GestureType parse_gesture_type(const std::string& s) {
-    using GT = gestureflow::gesture::GestureType;
-    if (s == "POINT")              return GT::POINT;
-    if (s == "PINCH")              return GT::PINCH;
-    if (s == "OPEN_PALM")          return GT::OPEN_PALM;
-    if (s == "INDEX_CLICK")        return GT::INDEX_CLICK;
-    if (s == "MIDDLE_CLICK")       return GT::MIDDLE_CLICK;
-    if (s == "TWO_FINGER_TAP")     return GT::TWO_FINGER_TAP;
-    if (s == "TWO_FINGER_SWIPE")   return GT::TWO_FINGER_SWIPE;
-    if (s == "THREE_FINGER_SWIPE") return GT::THREE_FINGER_SWIPE;
-    if (s == "FIST")               return GT::FIST;
-    if (s == "PEACE_SIGN")         return GT::PEACE_SIGN;
-    if (s == "THUMBS_UP")          return GT::THUMBS_UP;
-    if (s == "THUMBS_DOWN")        return GT::THUMBS_DOWN;
-    if (s == "CUSTOM_1")           return GT::CUSTOM_1;
-    if (s == "CUSTOM_2")           return GT::CUSTOM_2;
-    if (s == "CUSTOM_3")           return GT::CUSTOM_3;
-    return GT::NONE;
-}
+#include <utility>
 
 namespace gestureflow {
 namespace pipeline {
@@ -100,9 +21,8 @@ IpcServer::IpcServer(
     std::function<void(gesture::GestureEvent)> on_event,
     int port
 )
-    : m_on_event(std::move(on_event))
-    , m_port(port)
-    , m_listen_socket(INVALID_SOCKET)
+    : m_on_event(std::move(on_event)),
+      m_port(port)
 {}
 
 IpcServer::~IpcServer() {
@@ -110,132 +30,209 @@ IpcServer::~IpcServer() {
 }
 
 bool IpcServer::start() {
-    // ── Init Winsock ─────────────────────────────────────────────────────────
-    WSADATA wsa_data;
-    int result = WSAStartup(MAKEWORD(2, 2), &wsa_data);
-    if (result != 0) {
-        std::cerr << "[IpcServer] WSAStartup failed: " << result << "\n";
+    if (m_running.load() || m_thread.joinable()) {
+        std::cerr << "[IpcServer] Server is already running or has not been joined.\n";
+        return false;
+    }
+    if (!m_on_event) {
+        std::cerr << "[IpcServer] No event callback was provided.\n";
+        return false;
+    }
+    if (m_port < 1 || m_port > 65535) {
+        std::cerr << "[IpcServer] Port must be between 1 and 65535.\n";
         return false;
     }
 
-    // ── Create listen socket ─────────────────────────────────────────────────
+    WSADATA wsa_data{};
+    const int startup_result = WSAStartup(MAKEWORD(2, 2), &wsa_data);
+    if (startup_result != 0) {
+        std::cerr << "[IpcServer] WSAStartup failed: " << startup_result << "\n";
+        return false;
+    }
+    m_wsa_initialized = true;
+
     m_listen_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listen_socket == INVALID_SOCKET) {
         std::cerr << "[IpcServer] socket() failed: " << WSAGetLastError() << "\n";
-        WSACleanup();
+        stop();
         return false;
     }
 
-    // Allow reuse of port immediately after restart
-    int opt = 1;
-    setsockopt(m_listen_socket, SOL_SOCKET, SO_REUSEADDR,
-               reinterpret_cast<const char*>(&opt), sizeof(opt));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<u_short>(m_port));
+    if (InetPtonA(AF_INET, "127.0.0.1", &address.sin_addr) != 1) {
+        std::cerr << "[IpcServer] Could not parse localhost address.\n";
+        stop();
+        return false;
+    }
 
-    // ── Bind to localhost ────────────────────────────────────────────────────
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    // BUG-007 FIX: inet_addr is deprecated. Use InetPton() (requires ws2tcpip.h).
-    InetPton(AF_INET, TEXT("127.0.0.1"), &addr.sin_addr);
-    addr.sin_port = htons(static_cast<u_short>(m_port));
-
-    if (bind(m_listen_socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+    if (bind(
+            m_listen_socket,
+            reinterpret_cast<sockaddr*>(&address),
+            static_cast<int>(sizeof(address))
+        ) == SOCKET_ERROR) {
         std::cerr << "[IpcServer] bind() failed: " << WSAGetLastError() << "\n";
-        closesocket(m_listen_socket);
-        WSACleanup();
+        stop();
         return false;
     }
 
-    // ── Start listening ──────────────────────────────────────────────────────
     if (listen(m_listen_socket, SOMAXCONN) == SOCKET_ERROR) {
         std::cerr << "[IpcServer] listen() failed: " << WSAGetLastError() << "\n";
-        closesocket(m_listen_socket);
-        WSACleanup();
+        stop();
         return false;
     }
 
     m_running.store(true);
-    m_thread = std::thread(&IpcServer::listen_loop, this);
+    try {
+        m_thread = std::thread(&IpcServer::listen_loop, this);
+    } catch (const std::exception& error) {
+        std::cerr << "[IpcServer] Could not start listener thread: "
+                  << error.what() << "\n";
+        stop();
+        return false;
+    }
 
+    std::cout << "[IpcServer] Listening on 127.0.0.1:" << m_port << "\n";
     return true;
 }
 
 void IpcServer::stop() {
     m_running.store(false);
+
+    // The listener uses select()/recv() timeouts, so it observes the stop flag
+    // without requiring a cross-thread closesocket() on an active socket.
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
+
     if (m_listen_socket != INVALID_SOCKET) {
         closesocket(m_listen_socket);
         m_listen_socket = INVALID_SOCKET;
     }
-    if (m_thread.joinable()) {
-        m_thread.join();
+
+    if (m_wsa_initialized) {
+        WSACleanup();
+        m_wsa_initialized = false;
     }
-    WSACleanup();
 }
 
 void IpcServer::listen_loop() {
-    std::cout << "[IpcServer] Listening on 127.0.0.1:" << m_port << "\n";
-
     while (m_running.load()) {
-        // accept() blocks until a client connects
-        sockaddr_in client_addr{};
-        int addr_len = sizeof(client_addr);
-        SOCKET client = accept(m_listen_socket,
-                               reinterpret_cast<sockaddr*>(&client_addr),
-                               &addr_len);
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(m_listen_socket, &readable);
+
+        timeval timeout{};
+        timeout.tv_sec = POLL_INTERVAL_MS / 1000;
+        timeout.tv_usec = (POLL_INTERVAL_MS % 1000) * 1000;
+
+        const int ready = select(0, &readable, nullptr, nullptr, &timeout);
+        if (ready == 0) {
+            continue;
+        }
+        if (ready == SOCKET_ERROR) {
+            if (m_running.load()) {
+                std::cerr << "[IpcServer] select() failed: " << WSAGetLastError() << "\n";
+            }
+            break;
+        }
+
+        sockaddr_in client_address{};
+        int address_length = static_cast<int>(sizeof(client_address));
+        SOCKET client = accept(
+            m_listen_socket,
+            reinterpret_cast<sockaddr*>(&client_address),
+            &address_length
+        );
         if (client == INVALID_SOCKET) {
             if (m_running.load()) {
                 std::cerr << "[IpcServer] accept() failed: " << WSAGetLastError() << "\n";
             }
-            break;
+            continue;
         }
-        std::cout << "[IpcServer] Python AI layer connected.\n";
+
+        // A timeout makes an idle connection stoppable and bounds shutdown
+        // latency even when the peer stays connected but sends no data.
+        const DWORD receive_timeout = static_cast<DWORD>(POLL_INTERVAL_MS);
+        setsockopt(
+            client,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&receive_timeout),
+            static_cast<int>(sizeof(receive_timeout))
+        );
+
+        std::cout << "[IpcServer] Local AI client connected.\n";
         handle_client(client);
-        std::cout << "[IpcServer] Python AI layer disconnected. Waiting for reconnect...\n";
+        closesocket(client);
+        std::cout << "[IpcServer] Client disconnected.\n";
     }
 }
 
 void IpcServer::handle_client(SOCKET client_socket) {
     constexpr int BUFFER_SIZE = 4096;
-    char buf[BUFFER_SIZE];
-    std::string accumulator;  // Holds partial messages across recv() calls
+    char buffer[BUFFER_SIZE];
+    std::string accumulator;
+    accumulator.reserve(BUFFER_SIZE);
 
     while (m_running.load()) {
-        int bytes = recv(client_socket, buf, BUFFER_SIZE - 1, 0);
-        if (bytes <= 0) break;  // Client disconnected or error
+        const int received = recv(client_socket, buffer, BUFFER_SIZE, 0);
+        if (received == 0) {
+            break; // Graceful peer shutdown.
+        }
+        if (received == SOCKET_ERROR) {
+            const int error = WSAGetLastError();
+            if (error == WSAETIMEDOUT || error == WSAEWOULDBLOCK) {
+                continue;
+            }
+            if (m_running.load()) {
+                std::cerr << "[IpcServer] recv() failed: " << error << "\n";
+            }
+            break;
+        }
 
-        buf[bytes] = '\0';
-        accumulator += buf;
+        accumulator.append(buffer, static_cast<std::size_t>(received));
 
-        // Process complete newline-delimited messages
-        size_t newline_pos;
-        while ((newline_pos = accumulator.find('\n')) != std::string::npos) {
-            std::string message = accumulator.substr(0, newline_pos);
-            accumulator.erase(0, newline_pos + 1);
+        std::size_t newline = std::string::npos;
+        while ((newline = accumulator.find('\n')) != std::string::npos) {
+            std::string message = accumulator.substr(0, newline);
+            accumulator.erase(0, newline + 1);
 
-            if (!message.empty()) {
-                try {
-                    gesture::GestureEvent event = deserialize_event(message);
-                    m_on_event(std::move(event));
-                } catch (const std::exception& e) {
-                    std::cerr << "[IpcServer] Parse error: " << e.what()
-                              << " | Raw: " << message.substr(0, 80) << "\n";
-                }
+            if (!message.empty() && message.back() == '\r') {
+                message.pop_back();
+            }
+            if (message.empty()) {
+                continue;
+            }
+            if (message.size() > MAX_MESSAGE_BYTES) {
+                std::cerr << "[IpcServer] Dropped oversized event message.\n";
+                continue;
+            }
+
+            gesture::GestureEvent event{};
+            std::string parse_error;
+            if (!parse_gesture_event_json(message, event, &parse_error)) {
+                std::cerr << "[IpcServer] Dropped invalid event: " << parse_error << "\n";
+                continue;
+            }
+
+            try {
+                m_on_event(std::move(event));
+            } catch (const std::exception& error) {
+                std::cerr << "[IpcServer] Event callback failed: " << error.what() << "\n";
+            } catch (...) {
+                std::cerr << "[IpcServer] Event callback failed with an unknown exception.\n";
             }
         }
+
+        // No newline means this is one incomplete message. Close rather than
+        // allowing an untrusted local client to grow memory without a bound.
+        if (accumulator.size() > MAX_MESSAGE_BYTES) {
+            std::cerr << "[IpcServer] Closing client that exceeded message limit.\n";
+            break;
+        }
     }
-
-    closesocket(client_socket);
-}
-
-gesture::GestureEvent IpcServer::deserialize_event(const std::string& json) {
-    gesture::GestureEvent event;
-    event.type         = parse_gesture_type(json_get_string(json, "gesture_type"));
-    event.cursor_x     = static_cast<float>(json_get_double(json, "cursor_x"));
-    event.cursor_y     = static_cast<float>(json_get_double(json, "cursor_y"));
-    event.confidence   = static_cast<float>(json_get_double(json, "confidence"));
-    event.is_right_hand= json_get_bool(json, "is_right_hand");
-    event.timestamp_ms = json_get_int64(json, "timestamp_ms");
-    event.label        = json_get_string(json, "label");
-    return event;
 }
 
 } // namespace pipeline
