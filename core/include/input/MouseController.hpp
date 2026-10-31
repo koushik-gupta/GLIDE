@@ -27,14 +27,14 @@ public:
     MouseController(const MouseController&) = delete;
     MouseController& operator=(const MouseController&) = delete;
 
-    void move_to(int x, int y);
-    void move_by(int dx, int dy);
-    void click(MouseButton button = MouseButton::LEFT);
-    void press(MouseButton button = MouseButton::LEFT);
-    void release(MouseButton button = MouseButton::LEFT);
-    void release_all();
-    void scroll(int delta);
-    void scroll_horizontal(int delta);
+    bool move_to(int x, int y);
+    bool move_by(int dx, int dy);
+    bool click(MouseButton button = MouseButton::LEFT);
+    bool press(MouseButton button = MouseButton::LEFT);
+    bool release(MouseButton button = MouseButton::LEFT);
+    bool release_all();
+    bool scroll(int delta);
+    bool scroll_horizontal(int delta);
 
     POINT get_position() const;
     int screen_width() const noexcept { return m_screen_w; }
