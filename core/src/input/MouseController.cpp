@@ -1,10 +1,6 @@
 /**
  * @file MouseController.cpp
- * @brief Win32 mouse input simulation implementation.
- *
- * Uses SendInput() which is the correct, modern Win32 API for injecting input.
- * It is NOT blocked by UAC (unlike older mouse_event() API) and works with
- * most applications including games (DirectX, etc.).
+ * @brief Checked Win32 mouse input simulation implementation.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -12,41 +8,76 @@
 #include <windows.h>
 
 #include "input/MouseController.hpp"
-#include <stdexcept>
+
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <limits>
 
 namespace gestureflow {
 namespace input {
 
 MouseController::MouseController() {
-    // BUG-002 FIX: SM_CXSCREEN/SM_CYSCREEN only returns the PRIMARY monitor size.
-    // SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN spans ALL monitors on the virtual desktop.
-    // SM_XVIRTUALSCREEN/SM_YVIRTUALSCREEN is the virtual desktop origin (may not be 0,0
-    // when a monitor is positioned to the left or above the primary monitor).
-    m_screen_w    = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    m_screen_h    = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    m_screen_ox   = GetSystemMetrics(SM_XVIRTUALSCREEN);   // Virtual desktop left edge
-    m_screen_oy   = GetSystemMetrics(SM_YVIRTUALSCREEN);   // Virtual desktop top edge
+    refresh_metrics();
+}
+
+MouseController::~MouseController() {
+    release_all();
+}
+
+void MouseController::refresh_metrics() {
+    m_screen_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    m_screen_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    m_screen_ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    m_screen_oy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+
+    // Defensive fallback for unusual display-driver states. Keep dimensions
+    // non-zero so absolute coordinate conversion can never divide by zero.
+    if (m_screen_w <= 0 || m_screen_h <= 0) {
+        m_screen_ox = 0;
+        m_screen_oy = 0;
+        m_screen_w = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+        m_screen_h = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+    }
+}
+
+bool MouseController::send_input(INPUT& input, UINT count) {
+    const UINT sent = SendInput(count, &input, sizeof(INPUT));
+    if (sent != count) {
+        std::cerr << "[MouseController] SendInput failed or was blocked (sent "
+                  << sent << " of " << count << "). GetLastError="
+                  << GetLastError() << "\n";
+        return false;
+    }
+    return true;
 }
 
 void MouseController::move_to(int x, int y) {
-    // SendInput MOUSEEVENTF_ABSOLUTE uses a coordinate system of [0, 65535]
-    // mapped across the VIRTUAL desktop (all monitors combined).
-    // We normalise our pixel coords into that range.
-    INPUT input = {};
-    input.type       = INPUT_MOUSE;
-    input.mi.dx      = static_cast<LONG>(((x - m_screen_ox) * 65535L) / m_screen_w);
-    input.mi.dy      = static_cast<LONG>(((y - m_screen_oy) * 65535L) / m_screen_h);
+    const int64_t min_x = m_screen_ox;
+    const int64_t min_y = m_screen_oy;
+    const int64_t max_x = min_x + static_cast<int64_t>(m_screen_w) - 1;
+    const int64_t max_y = min_y + static_cast<int64_t>(m_screen_h) - 1;
+
+    const int64_t clamped_x = std::clamp<int64_t>(x, min_x, max_x);
+    const int64_t clamped_y = std::clamp<int64_t>(y, min_y, max_y);
+    const int64_t denom_x = std::max<int64_t>(1, static_cast<int64_t>(m_screen_w) - 1);
+    const int64_t denom_y = std::max<int64_t>(1, static_cast<int64_t>(m_screen_h) - 1);
+
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = static_cast<LONG>(((clamped_x - min_x) * 65535LL + denom_x / 2) / denom_x);
+    input.mi.dy = static_cast<LONG>(((clamped_y - min_y) * 65535LL + denom_y / 2) / denom_y);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    SendInput(1, &input, sizeof(INPUT));
+    send_input(input);
 }
 
 void MouseController::move_by(int dx, int dy) {
-    INPUT input = {};
-    input.type       = INPUT_MOUSE;
-    input.mi.dx      = static_cast<LONG>(dx);
-    input.mi.dy      = static_cast<LONG>(dy);
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = static_cast<LONG>(dx);
+    input.mi.dy = static_cast<LONG>(dy);
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(1, &input, sizeof(INPUT));
+    send_input(input);
 }
 
 void MouseController::click(MouseButton button) {
@@ -55,56 +86,80 @@ void MouseController::click(MouseButton button) {
 }
 
 void MouseController::press(MouseButton button) {
-    INPUT input = {};
-    input.type = INPUT_MOUSE;
+    DWORD flag = 0;
+    bool* state = nullptr;
     switch (button) {
-        case MouseButton::LEFT:   input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;   break;
-        case MouseButton::RIGHT:  input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;  break;
-        case MouseButton::MIDDLE: input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN; break;
+        case MouseButton::LEFT:   flag = MOUSEEVENTF_LEFTDOWN;   state = &m_left_down; break;
+        case MouseButton::RIGHT:  flag = MOUSEEVENTF_RIGHTDOWN;  state = &m_right_down; break;
+        case MouseButton::MIDDLE: flag = MOUSEEVENTF_MIDDLEDOWN; state = &m_middle_down; break;
+        default: return;
     }
-    SendInput(1, &input, sizeof(INPUT));
+
+    if (*state) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = flag;
+    if (send_input(input)) *state = true;
 }
 
 void MouseController::release(MouseButton button) {
-    INPUT input = {};
-    input.type = INPUT_MOUSE;
+    DWORD flag = 0;
+    bool* state = nullptr;
     switch (button) {
-        case MouseButton::LEFT:   input.mi.dwFlags = MOUSEEVENTF_LEFTUP;   break;
-        case MouseButton::RIGHT:  input.mi.dwFlags = MOUSEEVENTF_RIGHTUP;  break;
-        case MouseButton::MIDDLE: input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
+        case MouseButton::LEFT:   flag = MOUSEEVENTF_LEFTUP;   state = &m_left_down; break;
+        case MouseButton::RIGHT:  flag = MOUSEEVENTF_RIGHTUP;  state = &m_right_down; break;
+        case MouseButton::MIDDLE: flag = MOUSEEVENTF_MIDDLEUP; state = &m_middle_down; break;
+        default: return;
     }
-    SendInput(1, &input, sizeof(INPUT));
+
+    if (!*state) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = flag;
+    if (send_input(input)) *state = false;
+}
+
+void MouseController::release_all() {
+    // Retry only buttons this instance successfully pressed; never interfere
+    // with unrelated physical mouse-button state.
+    release(MouseButton::LEFT);
+    release(MouseButton::RIGHT);
+    release(MouseButton::MIDDLE);
 }
 
 void MouseController::scroll(int delta) {
-    INPUT input = {};
-    input.type           = INPUT_MOUSE;
-    input.mi.dwFlags     = MOUSEEVENTF_WHEEL;
-    input.mi.mouseData   = static_cast<DWORD>(delta);
-    SendInput(1, &input, sizeof(INPUT));
+    if (delta == 0) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    input.mi.mouseData = static_cast<DWORD>(delta);
+    send_input(input);
 }
 
 void MouseController::scroll_horizontal(int delta) {
-    INPUT input = {};
-    input.type           = INPUT_MOUSE;
-    input.mi.dwFlags     = MOUSEEVENTF_HWHEEL;
-    input.mi.mouseData   = static_cast<DWORD>(delta);
-    SendInput(1, &input, sizeof(INPUT));
+    if (delta == 0) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+    input.mi.mouseData = static_cast<DWORD>(delta);
+    send_input(input);
 }
 
 POINT MouseController::get_position() const {
-    POINT p;
-    GetCursorPos(&p);
-    return p;
+    POINT point{};
+    if (!GetCursorPos(&point)) {
+        std::cerr << "[MouseController] GetCursorPos failed. GetLastError="
+                  << GetLastError() << "\n";
+    }
+    return point;
 }
 
 POINT MouseController::normalized_to_screen(float nx, float ny) const {
-    // Map normalised [0,1] coordinates to virtual desktop pixel space.
-    // Offset by virtual desktop origin (m_screen_ox, m_screen_oy) so the result
-    // is correct even when the virtual desktop does not start at (0,0).
+    const float safe_x = std::clamp(nx, 0.0f, 1.0f);
+    const float safe_y = std::clamp(ny, 0.0f, 1.0f);
     return {
-        static_cast<LONG>(m_screen_ox + nx * m_screen_w),
-        static_cast<LONG>(m_screen_oy + ny * m_screen_h)
+        static_cast<LONG>(m_screen_ox + safe_x * static_cast<float>(m_screen_w - 1)),
+        static_cast<LONG>(m_screen_oy + safe_y * static_cast<float>(m_screen_h - 1))
     };
 }
 
