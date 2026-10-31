@@ -298,6 +298,12 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             } else if (m_is_dragging) {
                 m_state = RouterState::CLICKING;
             }
+        } else if (stable == GestureType::INDEX_CLICK) {
+            if (can_click_now()) m_mouse->click(input::MouseButton::LEFT);
+        } else if (stable == GestureType::MIDDLE_CLICK) {
+            if (can_click_now()) m_mouse->click(input::MouseButton::MIDDLE);
+        } else if (stable == GestureType::TWO_FINGER_TAP) {
+            if (can_click_now()) m_mouse->click(input::MouseButton::RIGHT);
         } else if (stable == GestureType::TWO_FINGER_SWIPE) {
             m_last_y = -1.0f;  // Reset scroll sentinel
             m_state  = RouterState::SCROLLING;
@@ -453,8 +459,10 @@ void InputRouter::handle_scroll(const GestureEvent& event) {
     // Dead zone: ignore sub-threshold jitter
     if (std::fabs(dy) > 0.005f) {
         // Velocity-based scrolling: larger delta → bigger scroll
-        int scroll_amount = static_cast<int>(-dy * 1200.0f);
-        m_mouse->scroll(scroll_amount);
+        const int scroll_amount = static_cast<int>(
+            std::clamp(-dy * 1200.0f, -120.0f, 120.0f)
+        );
+        if (scroll_amount != 0) m_mouse->scroll(scroll_amount);
     }
 
     m_last_x = event.cursor_x;
