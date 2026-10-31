@@ -1,0 +1,34 @@
+name: C++ Engine Windows Build
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "core/**"
+      - ".github/workflows/cpp-engine-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build-and-test:
+    name: Build and test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DBUILD_TESTING=ON
+
+      - name: Build engine and test executables
+        run: cmake --build build --config Debug --parallel
+
+      - name: Run C++ regression tests
+        run: ctest --test-dir build -C Debug --output-on-failure
