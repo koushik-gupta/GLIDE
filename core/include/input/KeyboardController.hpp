@@ -10,17 +10,25 @@
 #include <windows.h>
 #include <string>
 #include <vector>
+#include <unordered_set>
 
 namespace gestureflow {
 namespace input {
 
 class KeyboardController {
 public:
+    KeyboardController() = default;
+    ~KeyboardController();
+
+    KeyboardController(const KeyboardController&) = delete;
+    KeyboardController& operator=(const KeyboardController&) = delete;
+
     bool press_key(WORD vk);
     bool key_down(WORD vk);
     bool key_up(WORD vk);
     bool shortcut(const std::vector<WORD>& modifiers, WORD key);
     bool type_text(const std::wstring& text);
+    bool release_all();
 
     void volume_up();
     void volume_down();
@@ -35,7 +43,8 @@ public:
     void screenshot();
 
 private:
-    bool send_input(INPUT* inputs, UINT count);
+    UINT send_input(INPUT* inputs, UINT count);
+    std::unordered_set<WORD> m_pressed_keys;
 };
 
 } // namespace input
