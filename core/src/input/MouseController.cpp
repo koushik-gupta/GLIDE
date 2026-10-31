@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
-#include <limits>
 
 namespace gestureflow {
 namespace input {
@@ -31,8 +30,6 @@ void MouseController::refresh_metrics() {
     m_screen_ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
     m_screen_oy = GetSystemMetrics(SM_YVIRTUALSCREEN);
 
-    // Defensive fallback for unusual display-driver states. Keep dimensions
-    // non-zero so absolute coordinate conversion can never divide by zero.
     if (m_screen_w <= 0 || m_screen_h <= 0) {
         m_screen_ox = 0;
         m_screen_oy = 0;
@@ -52,7 +49,7 @@ bool MouseController::send_input(INPUT& input, UINT count) {
     return true;
 }
 
-void MouseController::move_to(int x, int y) {
+bool MouseController::move_to(int x, int y) {
     const int64_t min_x = m_screen_ox;
     const int64_t min_y = m_screen_oy;
     const int64_t max_x = min_x + static_cast<int64_t>(m_screen_w) - 1;
@@ -68,81 +65,84 @@ void MouseController::move_to(int x, int y) {
     input.mi.dx = static_cast<LONG>(((clamped_x - min_x) * 65535LL + denom_x / 2) / denom_x);
     input.mi.dy = static_cast<LONG>(((clamped_y - min_y) * 65535LL + denom_y / 2) / denom_y);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    send_input(input);
+    return send_input(input);
 }
 
-void MouseController::move_by(int dx, int dy) {
+bool MouseController::move_by(int dx, int dy) {
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dx = static_cast<LONG>(dx);
     input.mi.dy = static_cast<LONG>(dy);
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    send_input(input);
+    return send_input(input);
 }
 
-void MouseController::click(MouseButton button) {
-    press(button);
-    release(button);
+bool MouseController::click(MouseButton button) {
+    if (!press(button)) return false;
+    return release(button);
 }
 
-void MouseController::press(MouseButton button) {
+bool MouseController::press(MouseButton button) {
     DWORD flag = 0;
     bool* state = nullptr;
     switch (button) {
         case MouseButton::LEFT:   flag = MOUSEEVENTF_LEFTDOWN;   state = &m_left_down; break;
         case MouseButton::RIGHT:  flag = MOUSEEVENTF_RIGHTDOWN;  state = &m_right_down; break;
         case MouseButton::MIDDLE: flag = MOUSEEVENTF_MIDDLEDOWN; state = &m_middle_down; break;
-        default: return;
+        default: return false;
     }
 
-    if (*state) return;
+    if (*state) return true;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = flag;
-    if (send_input(input)) *state = true;
+    if (!send_input(input)) return false;
+    *state = true;
+    return true;
 }
 
-void MouseController::release(MouseButton button) {
+bool MouseController::release(MouseButton button) {
     DWORD flag = 0;
     bool* state = nullptr;
     switch (button) {
         case MouseButton::LEFT:   flag = MOUSEEVENTF_LEFTUP;   state = &m_left_down; break;
         case MouseButton::RIGHT:  flag = MOUSEEVENTF_RIGHTUP;  state = &m_right_down; break;
         case MouseButton::MIDDLE: flag = MOUSEEVENTF_MIDDLEUP; state = &m_middle_down; break;
-        default: return;
+        default: return false;
     }
 
-    if (!*state) return;
+    if (!*state) return true;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = flag;
-    if (send_input(input)) *state = false;
+    if (!send_input(input)) return false;
+    *state = false;
+    return true;
 }
 
-void MouseController::release_all() {
-    // Retry only buttons this instance successfully pressed; never interfere
-    // with unrelated physical mouse-button state.
-    release(MouseButton::LEFT);
-    release(MouseButton::RIGHT);
-    release(MouseButton::MIDDLE);
+bool MouseController::release_all() {
+    const bool left_ok = release(MouseButton::LEFT);
+    const bool right_ok = release(MouseButton::RIGHT);
+    const bool middle_ok = release(MouseButton::MIDDLE);
+    return left_ok && right_ok && middle_ok;
 }
 
-void MouseController::scroll(int delta) {
-    if (delta == 0) return;
+bool MouseController::scroll(int delta) {
+    if (delta == 0) return true;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = MOUSEEVENTF_WHEEL;
     input.mi.mouseData = static_cast<DWORD>(delta);
-    send_input(input);
+    return send_input(input);
 }
 
-void MouseController::scroll_horizontal(int delta) {
-    if (delta == 0) return;
+bool MouseController::scroll_horizontal(int delta) {
+    if (delta == 0) return true;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
     input.mi.mouseData = static_cast<DWORD>(delta);
-    send_input(input);
+    return send_input(input);
 }
 
 POINT MouseController::get_position() const {
