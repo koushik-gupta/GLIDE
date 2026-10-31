@@ -16,11 +16,11 @@ namespace input {
 
 class KeyboardController {
 public:
-    void press_key(WORD vk);
-    void key_down(WORD vk);
-    void key_up(WORD vk);
-    void shortcut(const std::vector<WORD>& modifiers, WORD key);
-    void type_text(const std::wstring& text);
+    bool press_key(WORD vk);
+    bool key_down(WORD vk);
+    bool key_up(WORD vk);
+    bool shortcut(const std::vector<WORD>& modifiers, WORD key);
+    bool type_text(const std::wstring& text);
 
     void volume_up();
     void volume_down();
