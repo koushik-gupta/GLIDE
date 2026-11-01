@@ -1,22 +1,19 @@
 /**
  * @file pipeline/IpcServer.cpp
- * @brief Platform-conditional IPC server — synchronous duplex transport.
+ * @brief Secure cross-platform IPC server implementation.
  *
- * Windows: synchronous duplex named pipe with user-scoped SDDL security descriptor.
- * macOS/Linux: Unix-domain socket using XDG_RUNTIME_DIR (Linux) or /tmp (macOS).
- *
- * NO TCP fallback. The application must report an IPC error if the preferred
- * transport is unavailable.
- *
- * Session lifecycle:
- *   1. Client connects.
- *   2. Client sends session.hello.
- *   3. Server validates, sends session.ready (+ display.info).
- *   4. Client sends input commands.
- *   5. Server acks each command.
- *   6. Client sends health.heartbeat every ~1s.
- *   7. Server watchdog fires release_all() if heartbeat absent for >5s.
- *   8. Client disconnects → server sends release_all().
+ * Implements:
+ *   - Windows synchronous duplex Named Pipe with current-user SID DACL
+ *     and PIPE_REJECT_REMOTE_CLIENTS (no permissive fallback).
+ *   - Linux & macOS private Unix-domain socket (0600) in a verified private
+ *     per-user directory (0700) with lstat symlink rejection and active-server
+ *     connect probe before unlinking stale sockets.
+ *   - Strict framing: multiple messages per read, partial reads, UTF-8 check,
+ *     accumulator overflow disconnect policy.
+ *   - Sequence monotonicity and single-session enforcement.
+ *   - Correlated truthful responses (session.ready, session.reject, display.info,
+ *     cursor.info, health.status, ack, error).
+ *   - Heartbeat watchdog timer that releases held input on timeout.
  */
 
 #include "pipeline/IpcServer.hpp"
@@ -25,20 +22,24 @@
 
 #include <algorithm>
 #include <chrono>
-#include <iostream>
 #include <cstring>
+#include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <utility>
+#include <vector>
 
-// Platform-specific transport includes
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
     #define NOMINMAX
     #include <windows.h>
-    #include <sddl.h>        // ConvertStringSecurityDescriptorToSecurityDescriptor
+    #include <accctrl.h>
+    #include <aclapi.h>
+    #include <sddl.h>
 #elif defined(__unix__) || defined(__APPLE__)
     #include <sys/socket.h>
     #include <sys/stat.h>
+    #include <sys/types.h>
     #include <sys/un.h>
     #include <unistd.h>
     #include <fcntl.h>
@@ -50,77 +51,494 @@
 namespace gestureflow {
 namespace pipeline {
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Time helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-static int64_t now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Platform helper: derive per-user socket/pipe path
-// ─────────────────────────────────────────────────────────────────────────────
-
 namespace {
 
-std::string get_user_ipc_endpoint() {
-#if defined(_WIN32)
-    char username[256] = "user";
-    DWORD len = sizeof(username);
-    GetUserNameA(username, &len);
-    return std::string(IpcServer::PIPE_NAME_PREFIX) + username;
-#elif defined(__linux__)
-    // Prefer XDG_RUNTIME_DIR for Linux (proper per-user runtime directory)
-    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-    if (xdg && xdg[0] != '\0') {
-        return std::string(xdg) + "/gestureflow-input.sock";
-    }
-    // Fallback: private directory under /tmp
-    uid_t uid = getuid();
-    return "/tmp/gestureflow-input-" + std::to_string(uid) + ".sock";
-#else
-    // macOS / other POSIX
-    uid_t uid = getuid();
-    return "/tmp/gestureflow-input-" + std::to_string(uid) + ".sock";
-#endif
+std::string build_capabilities_json(const platform::BackendCapabilities& caps) {
+    auto has_cap = [&](platform::BackendCapability c) {
+        return std::find(caps.begin(), caps.end(), c) != caps.end();
+    };
+    std::ostringstream oss;
+    oss << "{"
+        << "\"pointer_move\":"                << (has_cap(platform::BackendCapability::PointerMove) ? "true" : "false") << ","
+        << "\"left_button\":"                 << (has_cap(platform::BackendCapability::LeftButton) ? "true" : "false") << ","
+        << "\"right_button\":"                << (has_cap(platform::BackendCapability::RightButton) ? "true" : "false") << ","
+        << "\"middle_button\":"               << (has_cap(platform::BackendCapability::MiddleButton) ? "true" : "false") << ","
+        << "\"vertical_scroll\":"             << (has_cap(platform::BackendCapability::VerticalScroll) ? "true" : "false") << ","
+        << "\"horizontal_scroll\":"           << (has_cap(platform::BackendCapability::HorizontalScroll) ? "true" : "false") << ","
+        << "\"keyboard_input\":"              << (has_cap(platform::BackendCapability::KeyboardInput) ? "true" : "false") << ","
+        << "\"cursor_position_readback\":"    << (has_cap(platform::BackendCapability::CursorPositionReadback) ? "true" : "false") << ","
+        << "\"global_physical_input_monitor\":" << (has_cap(platform::BackendCapability::GlobalPhysicalInputMonitor) ? "true" : "false") << ","
+        << "\"emergency_hotkey\":"            << (has_cap(platform::BackendCapability::EmergencyHotkey) ? "true" : "false") << ","
+        << "\"multi_display_geometry\":"      << (has_cap(platform::BackendCapability::MultiDisplayGeometry) ? "true" : "false")
+        << "}";
+    return oss.str();
 }
+
+std::string build_displays_payload_json(InputRouter& router) {
+    auto disp_res = router.displays();
+    std::ostringstream oss;
+    if (disp_res.is_error()) {
+        oss << "{\"ok\":false"
+            << ",\"status\":\"" << platform::result_status_str(disp_res.status()) << "\""
+            << ",\"error\":\"" << protocol::json_escape(disp_res.error().message) << "\""
+            << ",\"displays\":[]}";
+        return oss.str();
+    }
+
+    oss << "{\"ok\":true,\"status\":\"SUCCESS\",\"displays\":[";
+    const auto& list = disp_res.value();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (i > 0) oss << ",";
+        const auto& d = list[i];
+        oss << "{\"id\":\"" << protocol::json_escape(d.id) << "\""
+            << ",\"origin_x\":" << d.origin_x
+            << ",\"origin_y\":" << d.origin_y
+            << ",\"width\":" << d.width
+            << ",\"height\":" << d.height
+            << ",\"scale_factor\":" << d.scale_factor
+            << ",\"primary\":" << (d.primary ? "true" : "false")
+            << "}";
+    }
+    oss << "]}";
+    return oss.str();
+}
+
+std::string build_cursor_payload_json(InputRouter& router) {
+    auto cur_res = router.query_cursor();
+    std::ostringstream oss;
+    if (cur_res.is_error()) {
+        oss << "{\"ok\":false"
+            << ",\"status\":\"" << platform::result_status_str(cur_res.status()) << "\""
+            << ",\"error\":\"" << protocol::json_escape(cur_res.error().message) << "\""
+            << ",\"fresh\":false}";
+        return oss.str();
+    }
+    const auto& c = cur_res.value();
+    oss << "{\"ok\":true"
+        << ",\"status\":\"SUCCESS\""
+        << ",\"display_id\":\"" << protocol::json_escape(c.display_id) << "\""
+        << ",\"x\":" << c.normalized_x
+        << ",\"y\":" << c.normalized_y
+        << ",\"pixel_x\":" << c.pixel_x
+        << ",\"pixel_y\":" << c.pixel_y
+        << ",\"timestamp_ms\":" << c.timestamp_ms
+        << ",\"coordinate_space\":\"" << protocol::json_escape(c.coordinate_space) << "\""
+        << ",\"fresh\":" << (c.fresh ? "true" : "false")
+        << ",\"age_ms\":" << c.age_ms
+        << "}";
+    return oss.str();
+}
+
+#if !defined(_WIN32)
+// Verify that a directory exists (or create it with 0700), is NOT a symlink,
+// is owned by the current effective UID, and has private 0700 permissions.
+bool ensure_secure_runtime_dir(const std::string& dir_path, bool create_if_missing) {
+    struct stat st{};
+    if (::lstat(dir_path.c_str(), &st) != 0) {
+        if (!create_if_missing || errno != ENOENT) {
+            return false;
+        }
+        if (::mkdir(dir_path.c_str(), 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+        if (::lstat(dir_path.c_str(), &st) != 0) {
+            return false;
+        }
+    }
+
+    // Reject symlinks unconditionally
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        std::cerr << "[IpcServer] Runtime directory is a symlink or not a directory: " << dir_path << "\n";
+        return false;
+    }
+
+    // Must be owned by the current effective user
+    if (st.st_uid != ::geteuid()) {
+        std::cerr << "[IpcServer] Runtime directory is not owned by current user: " << dir_path << "\n";
+        return false;
+    }
+
+    // Ensure no group/other permissions (0700)
+    if ((st.st_mode & 0077) != 0) {
+        if (::chmod(dir_path.c_str(), 0700) != 0) {
+            std::cerr << "[IpcServer] Could not restrict permissions on runtime directory: " << dir_path << "\n";
+            return false;
+        }
+        if (::lstat(dir_path.c_str(), &st) != 0 || (st.st_mode & 0077) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Verify parent directory of an explicit socket path is owned by current user and not a symlink
+bool validate_socket_parent_dir(const std::string& socket_path) {
+    auto slash = socket_path.find_last_of('/');
+    std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : socket_path.substr(0, slash));
+    struct stat st{};
+    if (::lstat(dir.c_str(), &st) != 0) {
+        return false;
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        std::cerr << "[IpcServer] Socket parent directory is a symlink or not a directory: " << dir << "\n";
+        return false;
+    }
+    // Allow /tmp only if sticky bit is set or owned by current user; prefer private subdirs
+    if (st.st_uid != ::geteuid() && dir != "/tmp" && dir != "/private/tmp") {
+        std::cerr << "[IpcServer] Socket parent directory not owned by current user: " << dir << "\n";
+        return false;
+    }
+    return true;
+}
+
+// Safely check if an existing socket path is stale before unlinking.
+// Returns true if the path does not exist or was safely unlinked as stale.
+// Returns false if the path is not a socket, is owned by another user, or has an active server.
+bool cleanup_stale_socket_safely(const std::string& socket_path) {
+    struct stat st{};
+    if (::lstat(socket_path.c_str(), &st) != 0) {
+        return (errno == ENOENT);
+    }
+
+    // Never unlink a regular file, directory, or symlink
+    if (S_ISLNK(st.st_mode) || !S_ISSOCK(st.st_mode)) {
+        std::cerr << "[IpcServer] Refusing to unlink non-socket path: " << socket_path << "\n";
+        return false;
+    }
+
+    // Never unlink a socket owned by another user
+    if (st.st_uid != ::geteuid()) {
+        std::cerr << "[IpcServer] Refusing to unlink socket owned by another user: " << socket_path << "\n";
+        return false;
+    }
+
+    // Probe whether an active server is listening on this socket
+    int probe_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe_fd >= 0) {
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
+        int rc = ::connect(probe_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        int err = errno;
+        ::close(probe_fd);
+        if (rc == 0 || err == EAGAIN || err == EWOULDBLOCK || err == EINPROGRESS) {
+            std::cerr << "[IpcServer] Active IPC server is already listening at: " << socket_path << "\n";
+            return false;
+        }
+        if (err != ECONNREFUSED && err != ENOENT) {
+            std::cerr << "[IpcServer] Unexpected error probing existing socket (" << strerror(err) << "): "
+                      << socket_path << "\n";
+            return false;
+        }
+    }
+
+    // Confirmed user-owned stale socket — unlink safely
+    if (::unlink(socket_path.c_str()) != 0 && errno != ENOENT) {
+        std::cerr << "[IpcServer] Failed to unlink stale socket: " << strerror(errno) << "\n";
+        return false;
+    }
+    return true;
+}
+#endif
+
+#if defined(_WIN32)
+// Build a security descriptor granting pipe access ONLY to the current process token's user SID.
+struct ScopedPipeSecurity {
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR pSD = nullptr;
+    PACL pACL = nullptr;
+    PTOKEN_USER pTokenUser = nullptr;
+    bool valid = false;
+
+    ScopedPipeSecurity() {
+        HANDLE hToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+            return;
+        }
+        DWORD len = 0;
+        GetTokenInformation(hToken, TokenUser, nullptr, 0, &len);
+        if (len == 0) {
+            CloseHandle(hToken);
+            return;
+        }
+        pTokenUser = static_cast<PTOKEN_USER>(LocalAlloc(LPTR, len));
+        if (!pTokenUser || !GetTokenInformation(hToken, TokenUser, pTokenUser, len, &len)) {
+            CloseHandle(hToken);
+            return;
+        }
+        CloseHandle(hToken);
+
+        pSD = LocalAlloc(LPTR, SECURITY_DESCRIPTOR_MIN_LENGTH);
+        if (!pSD || !InitializeSecurityDescriptor(pSD, SECURITY_DESCRIPTOR_REVISION)) {
+            return;
+        }
+
+        EXPLICIT_ACCESSA ea{};
+        ea.grfAccessPermissions = GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES;
+        ea.grfAccessMode        = SET_ACCESS;
+        ea.grfInheritance       = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm  = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType  = TRUSTEE_IS_USER;
+        ea.Trustee.ptstrName    = reinterpret_cast<LPSTR>(pTokenUser->User.Sid);
+
+        if (SetEntriesInAclA(1, &ea, nullptr, &pACL) != ERROR_SUCCESS || !pACL) {
+            return;
+        }
+        if (!SetSecurityDescriptorDacl(pSD, TRUE, pACL, FALSE)) {
+            return;
+        }
+
+        sa.nLength              = sizeof(SECURITY_ATTRIBUTES);
+        sa.lpSecurityDescriptor = pSD;
+        sa.bInheritHandle       = FALSE;
+        valid = true;
+    }
+
+    ~ScopedPipeSecurity() {
+        if (pACL)       LocalFree(pACL);
+        if (pSD)        LocalFree(pSD);
+        if (pTokenUser) LocalFree(pTokenUser);
+    }
+};
+#endif
 
 } // anonymous namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constructor / Destructor
+// Endpoint derivation
 // ─────────────────────────────────────────────────────────────────────────────
 
-IpcServer::IpcServer(IpcServerCallbacks callbacks, int /*unused*/)
-    : m_callbacks(std::move(callbacks))
-{
-    m_endpoint = get_user_ipc_endpoint();
+std::string IpcServer::default_endpoint() {
+    if (const char* env_ep = std::getenv("GLIDE_IPC_ENDPOINT")) {
+        if (*env_ep != '\0') {
+            return std::string(env_ep);
+        }
+    }
+
+#if defined(_WIN32)
+    char username[256] = "user";
+    DWORD len = sizeof(username);
+    if (!GetUserNameA(username, &len) || username[0] == '\0') {
+        std::strcpy(username, "user");
+    }
+    return std::string(IpcServer::PIPE_NAME_PREFIX) + username;
+#else
+    const uid_t uid = ::geteuid();
+
+    // 1. Prefer $XDG_RUNTIME_DIR when set and secure
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR")) {
+        if (*xdg != '\0' && ensure_secure_runtime_dir(xdg, false)) {
+            std::string sub = std::string(xdg) + "/glide";
+            if (ensure_secure_runtime_dir(sub, true)) {
+                std::string candidate = sub + "/" + UNIX_SOCKET_FILENAME;
+                if (candidate.size() < sizeof(sockaddr_un::sun_path)) {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    // 2. Private per-user directory in /tmp with 0700 permissions
+    std::string fallback_dir = "/tmp/glide-runtime-" + std::to_string(uid);
+    ensure_secure_runtime_dir(fallback_dir, true);
+    return fallback_dir + "/" + UNIX_SOCKET_FILENAME;
+#endif
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Standard InputRouter Callbacks
+// ─────────────────────────────────────────────────────────────────────────────
+
+IpcServerCallbacks IpcServer::make_router_callbacks(
+    InputRouter&          router,
+    std::function<void()> on_shutdown_requested
+) {
+    IpcServerCallbacks cbs;
+
+    cbs.on_gesture_event = [&router](gesture::GestureEvent event) {
+        router.route(event);
+    };
+
+    cbs.on_session_hello = [&router](const protocol::MessageEnvelope& env) -> DispatchOutcome {
+        DispatchOutcome out;
+        auto res = router.begin_session(env.session_id);
+        if (res.is_error()) {
+            out.status        = res.status();
+            out.message       = res.error().message;
+            out.response_type = "session.reject";
+            out.close_session = true;
+            return out;
+        }
+
+        const bool ready = router.backend_ready();
+        const auto caps  = router.capabilities();
+        std::ostringstream payload;
+        payload << "{"
+                << "\"ok\":true"
+                << ",\"status\":\"SUCCESS\""
+                << ",\"protocol_version\":" << protocol::PROTOCOL_VERSION
+                << ",\"session_id\":\"" << protocol::json_escape(env.session_id) << "\""
+                << ",\"backend\":\"" << protocol::json_escape(router.backend_name()) << "\""
+                << ",\"backend_ready\":" << (ready ? "true" : "false")
+                << ",\"session_state\":\"" << session_state_str(router.session_state()) << "\""
+                << ",\"paused\":true"
+                << ",\"capabilities\":" << build_capabilities_json(caps)
+                << ",\"permissions\":{\"input_control\":\"" << (ready ? "granted" : "denied_or_unavailable") << "\"}"
+                << ",\"error\":\"" << protocol::json_escape(ready ? "" : router.backend_reason()) << "\""
+                << "}";
+
+        out.status              = platform::ResultStatus::SUCCESS;
+        out.response_type       = "session.ready";
+        out.custom_payload_json = payload.str();
+        return out;
+    };
+
+    cbs.on_message = [&router](const protocol::MessageEnvelope& env) -> DispatchOutcome {
+        using Type = protocol::MessageType;
+        DispatchOutcome out;
+
+        switch (env.type) {
+            case Type::PointerMove: {
+                auto r = router.route_move(
+                    {env.pointer_move.display_id, env.pointer_move.x, env.pointer_move.y},
+                    env.session_id
+                );
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::ButtonSet: {
+                auto r = router.route_button(
+                    env.button_set.parsed_button,
+                    env.button_set.down,
+                    env.session_id
+                );
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::Scroll: {
+                auto r = router.route_scroll(
+                    env.scroll.horizontal,
+                    env.scroll.vertical,
+                    env.session_id
+                );
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::KeyChord:
+            case Type::KeySet: {
+                platform::KeyAction ka;
+                ka.key          = env.key_chord.parsed_key;
+                ka.modifiers    = env.key_chord.parsed_modifiers;
+                ka.down         = env.key_chord.down;
+                ka.atomic_chord = env.key_chord.atomic;
+                auto r = router.route_key(ka, env.session_id);
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::InputReleaseAll: {
+                auto r = router.route_release_all(env.session_id);
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::ControlPause: {
+                auto r = router.pause_session(env.session_id);
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::ControlResume: {
+                auto r = router.resume_session(env.session_id);
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : "";
+                break;
+            }
+            case Type::Heartbeat: {
+                out.status = platform::ResultStatus::SUCCESS;
+                break;
+            }
+            case Type::HealthStatus: {
+                std::ostringstream payload;
+                payload << "{"
+                        << "\"ok\":true"
+                        << ",\"status\":\"SUCCESS\""
+                        << ",\"backend\":\"" << protocol::json_escape(router.backend_name()) << "\""
+                        << ",\"backend_ready\":" << (router.backend_ready() ? "true" : "false")
+                        << ",\"session_state\":\"" << session_state_str(router.session_state()) << "\""
+                        << ",\"enabled\":" << (router.is_enabled() ? "true" : "false")
+                        << ",\"held_buttons\":" << router.held_buttons_count()
+                        << ",\"held_keys\":" << router.held_keys_count()
+                        << "}";
+                out.status              = platform::ResultStatus::SUCCESS;
+                out.response_type       = "health.status";
+                out.custom_payload_json = payload.str();
+                break;
+            }
+            case Type::DisplayQuery: {
+                out.status              = platform::ResultStatus::SUCCESS;
+                out.response_type       = "display.info";
+                out.custom_payload_json = build_displays_payload_json(router);
+                break;
+            }
+            case Type::CursorQuery: {
+                out.status              = platform::ResultStatus::SUCCESS;
+                out.response_type       = "cursor.info";
+                out.custom_payload_json = build_cursor_payload_json(router);
+                break;
+            }
+            case Type::SessionShutdown: {
+                router.on_disconnect(env.session_id);
+                out.status        = platform::ResultStatus::SUCCESS;
+                out.message       = "Session shutdown acknowledged";
+                out.close_session = true;
+                break;
+            }
+            default: {
+                out.status  = platform::ResultStatus::INVALID_REQUEST;
+                out.message = "Unsupported message type for dispatch";
+                break;
+            }
+        }
+        return out;
+    };
+
+    cbs.on_disconnect = [&router](const std::string& session_id) {
+        router.on_disconnect(session_id);
+    };
+
+    cbs.on_watchdog_timeout = [&router](const std::string& session_id) {
+        router.on_watchdog_timeout(session_id);
+    };
+
+    cbs.on_shutdown_requested = std::move(on_shutdown_requested);
+    return cbs;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Constructors / Destructor
+// ─────────────────────────────────────────────────────────────────────────────
+
+IpcServer::IpcServer(IpcServerCallbacks callbacks, std::string custom_endpoint)
+    : m_callbacks(std::move(callbacks))
+    , m_endpoint(custom_endpoint.empty() ? default_endpoint() : std::move(custom_endpoint))
+{}
+
+IpcServer::IpcServer(
+    InputRouter&          router,
+    std::string           custom_endpoint,
+    std::function<void()> on_shutdown_requested
+)
+    : m_callbacks(make_router_callbacks(router, std::move(on_shutdown_requested)))
+    , m_bound_router(&router)
+    , m_endpoint(custom_endpoint.empty() ? default_endpoint() : std::move(custom_endpoint))
+{}
 
 IpcServer::~IpcServer() {
     stop();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// send_response() — write a newline-delimited JSON line to the connected client
-// ─────────────────────────────────────────────────────────────────────────────
-
-void IpcServer::send_response(const std::string& json_line) {
-    std::string msg = json_line + "\n";
-    std::lock_guard<std::mutex> lk(m_write_mutex);
-
-#if defined(_WIN32)
-    HANDLE pipe = static_cast<HANDLE>(m_client_write_handle.load());
-    if (!pipe || pipe == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(pipe, msg.data(), static_cast<DWORD>(msg.size()), &written, nullptr);
-#elif defined(__unix__) || defined(__APPLE__)
-    int fd = static_cast<int>(reinterpret_cast<intptr_t>(m_client_write_handle.load()));
-    if (fd < 0) return;
-    ::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL);
-#endif
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -134,115 +552,102 @@ bool IpcServer::start() {
     }
 
 #if defined(_WIN32)
-    // Build a security descriptor: allow only the current user (creator/owner).
-    // SDDL: D:(A;;GRGW;;;OW) — Owner: generic-read + generic-write.
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
-    sa.bInheritHandle = FALSE;
-    PSECURITY_DESCRIPTOR psd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            "D:(A;;GRGW;;;OW)", SDDL_REVISION_1, &psd, nullptr)) {
-        std::cerr << "[IpcServer] Warning: could not create security descriptor ("
-                  << GetLastError() << "); using default.\n";
-        sa.lpSecurityDescriptor = nullptr;
-    } else {
-        sa.lpSecurityDescriptor = psd;
+    ScopedPipeSecurity security;
+    if (!security.valid) {
+        std::cerr << "[IpcServer] Security descriptor construction failed; refusing permissive pipe creation.\n";
+        return false;
     }
 
-    // Synchronous duplex named pipe — one instance (one active session).
+    DWORD pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+    #ifdef PIPE_REJECT_REMOTE_CLIENTS
+    pipe_mode |= PIPE_REJECT_REMOTE_CLIENTS;
+    #endif
+
     HANDLE pipe = CreateNamedPipeA(
         m_endpoint.c_str(),
-        PIPE_ACCESS_DUPLEX,              // Duplex: server can write responses
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-        1,            // max 1 instance — one active session
-        4096, 4096,   // out/in buffer sizes
-        0,            // default timeout (50ms)
-        &sa
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        pipe_mode,
+        1,            // max 1 active control session
+        65536, 65536, // out/in buffer sizes
+        POLL_INTERVAL_MS,
+        &security.sa
     );
-    if (psd) LocalFree(psd);
-
     if (pipe == INVALID_HANDLE_VALUE) {
-        std::cerr << "[IpcServer] CreateNamedPipe failed: " << GetLastError()
-                  << " endpoint=" << m_endpoint << "\n";
+        DWORD err = GetLastError();
+        std::cerr << "[IpcServer] CreateNamedPipeA failed (error=" << err << ") for " << m_endpoint << "\n";
         return false;
     }
     m_listen_handle = pipe;
-    std::cout << "[IpcServer] Named pipe listening (synchronous duplex): "
-              << m_endpoint << "\n";
+    m_owns_endpoint = true;
+    std::cout << "[IpcServer] Secure duplex named pipe listening: " << m_endpoint << "\n";
 
-#else // POSIX Unix domain socket
+#else // ── macOS / Linux: Private Unix-domain socket ───────────────────────────
+    sockaddr_un addr{};
+    if (m_endpoint.empty() || m_endpoint.size() >= sizeof(addr.sun_path)) {
+        std::cerr << "[IpcServer] Unix socket path is empty or exceeds maximum length ("
+                  << (sizeof(addr.sun_path) - 1) << "): " << m_endpoint << "\n";
+        return false;
+    }
+
+    // Ensure parent directory exists (if using default runtime dir) and is safe
+    auto slash = m_endpoint.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        std::string parent = m_endpoint.substr(0, slash);
+        if (parent.find("/glide-runtime-") != std::string::npos ||
+            parent.find("/glide") != std::string::npos) {
+            if (!ensure_secure_runtime_dir(parent, true)) {
+                return false;
+            }
+        }
+    }
+    if (!validate_socket_parent_dir(m_endpoint)) {
+        return false;
+    }
+
+    if (!cleanup_stale_socket_safely(m_endpoint)) {
+        return false;
+    }
+
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         std::cerr << "[IpcServer] socket(AF_UNIX) failed: " << strerror(errno) << "\n";
         return false;
     }
 
-    // Safely remove a stale socket file (verify it's actually a socket first)
-    struct stat st{};
-    if (::stat(m_endpoint.c_str(), &st) == 0) {
-        if (S_ISSOCK(st.st_mode)) {
-            ::unlink(m_endpoint.c_str());
-        } else {
-            std::cerr << "[IpcServer] " << m_endpoint
-                      << " exists but is not a socket — refusing to remove.\n";
-            ::close(fd);
-            return false;
-        }
-    }
-
-    sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, m_endpoint.c_str(), sizeof(addr.sun_path) - 1);
 
-    // Bind and restrict permissions before listen
-    ::fchmod(fd, 0600);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        std::cerr << "[IpcServer] Unix socket bind failed: " << strerror(errno) << "\n";
+    mode_t old_umask = ::umask(0077);
+    int bind_rc = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    int bind_err = errno;
+    ::umask(old_umask);
+
+    if (bind_rc < 0) {
+        std::cerr << "[IpcServer] Unix socket bind failed: " << strerror(bind_err) << "\n";
         ::close(fd);
         return false;
     }
-    ::chmod(m_endpoint.c_str(), 0600); // owner-only
-    if (::listen(fd, 1) < 0) {
-        std::cerr << "[IpcServer] listen() failed: " << strerror(errno) << "\n";
+
+    if (::chmod(m_endpoint.c_str(), 0600) != 0) {
+        std::cerr << "[IpcServer] chmod(0600) failed: " << strerror(errno) << "\n";
         ::close(fd);
         ::unlink(m_endpoint.c_str());
         return false;
     }
+
+    if (::listen(fd, 4) < 0) {
+        std::cerr << "[IpcServer] Unix socket listen failed: " << strerror(errno) << "\n";
+        ::close(fd);
+        ::unlink(m_endpoint.c_str());
+        return false;
+    }
+
     m_listen_handle = reinterpret_cast<void*>(static_cast<intptr_t>(fd));
+    m_owns_endpoint = true;
     std::cout << "[IpcServer] Unix socket listening: " << m_endpoint << "\n";
 #endif
 
     m_running.store(true);
-    m_last_heartbeat_ms.store(now_ms());
-
-    // Start watchdog thread
-    m_watchdog_thread = std::thread([this]() {
-        while (m_running.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            if (!m_session_active.load()) continue;
-            int64_t elapsed = now_ms() - m_last_heartbeat_ms.load();
-            if (elapsed > HEARTBEAT_TIMEOUT_MS) {
-                std::cerr << "[IpcServer] Heartbeat timeout (" << elapsed
-                          << "ms). Calling release_all().\n";
-                m_session_active.store(false);
-                if (m_callbacks.on_release_all) {
-                    try { m_callbacks.on_release_all(); } catch (...) {}
-                }
-                // Disconnect client
-#if defined(_WIN32)
-                HANDLE pipe = static_cast<HANDLE>(m_listen_handle);
-                if (pipe && pipe != INVALID_HANDLE_VALUE) DisconnectNamedPipe(pipe);
-#else
-                void* ch = m_client_write_handle.load();
-                if (ch) {
-                    int cfd = static_cast<int>(reinterpret_cast<intptr_t>(ch));
-                    ::shutdown(cfd, SHUT_RDWR);
-                }
-#endif
-            }
-        }
-    });
-
     try {
         m_thread = std::thread(&IpcServer::listen_loop, this);
     } catch (const std::exception& e) {
@@ -259,14 +664,27 @@ bool IpcServer::start() {
 
 void IpcServer::stop() {
     m_running.store(false);
-    m_session_active.store(false);
 
 #if defined(_WIN32)
     if (m_listen_handle) {
-        HANDLE h = static_cast<HANDLE>(m_listen_handle);
-        DisconnectNamedPipe(h);
-        CloseHandle(h);
+        HANDLE pipe = static_cast<HANDLE>(m_listen_handle);
+        // Wake ConnectNamedPipe if blocked waiting for a client
+        HANDLE wake = CreateFileA(
+            m_endpoint.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr
+        );
+        if (wake != INVALID_HANDLE_VALUE) {
+            CloseHandle(wake);
+        }
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+        CloseHandle(pipe);
         m_listen_handle = nullptr;
+        m_owns_endpoint = false;
+    } else if (m_thread.joinable()) {
+        m_thread.join();
     }
 #else
     if (m_listen_handle) {
@@ -275,11 +693,71 @@ void IpcServer::stop() {
         ::close(fd);
         m_listen_handle = nullptr;
     }
-    ::unlink(m_endpoint.c_str());
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
+    if (m_owns_endpoint && !m_endpoint.empty()) {
+        struct stat st{};
+        if (::lstat(m_endpoint.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == ::geteuid()) {
+            ::unlink(m_endpoint.c_str());
+        }
+        m_owns_endpoint = false;
+    }
 #endif
+}
 
-    if (m_watchdog_thread.joinable()) m_watchdog_thread.join();
-    if (m_thread.joinable()) m_thread.join();
+// ─────────────────────────────────────────────────────────────────────────────
+// Write helper (handles partial writes, EINTR, broken pipes, thread safety)
+// ─────────────────────────────────────────────────────────────────────────────
+
+bool IpcServer::send_raw(void* client_handle, const std::string& data) {
+    if (!client_handle || data.empty()) return false;
+    std::lock_guard<std::mutex> lock(m_write_mutex);
+
+#if defined(_WIN32)
+    HANDLE pipe = static_cast<HANDLE>(client_handle);
+    const char* ptr = data.data();
+    std::size_t remaining = data.size();
+    while (remaining > 0) {
+        DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 65536));
+        DWORD written = 0;
+        if (!WriteFile(pipe, ptr, chunk, &written, nullptr) || written == 0) {
+            return false;
+        }
+        ptr       += written;
+        remaining -= written;
+    }
+    return true;
+#else
+    int fd = static_cast<int>(reinterpret_cast<intptr_t>(client_handle));
+    const char* ptr = data.data();
+    std::size_t remaining = data.size();
+    int flags = 0;
+    #ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+    #endif
+    while (remaining > 0) {
+        ssize_t n = ::send(fd, ptr, remaining, flags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(fd, &wfds);
+                timeval tv{1, 0};
+                if (::select(fd + 1, nullptr, &wfds, nullptr, &tv) <= 0) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) return false;
+        ptr       += static_cast<std::size_t>(n);
+        remaining -= static_cast<std::size_t>(n);
+    }
+    return true;
+#endif
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -288,56 +766,75 @@ void IpcServer::stop() {
 
 void IpcServer::listen_loop() {
     while (m_running.load()) {
-
 #if defined(_WIN32)
         HANDLE pipe = static_cast<HANDLE>(m_listen_handle);
-        // ConnectNamedPipe blocks until a client connects (synchronous pipe)
-        if (!ConnectNamedPipe(pipe, nullptr)) {
+        if (!pipe || pipe == INVALID_HANDLE_VALUE) break;
+
+        BOOL connected = ConnectNamedPipe(pipe, nullptr);
+        if (!connected) {
             DWORD err = GetLastError();
-            if (err == ERROR_PIPE_CONNECTED) {
-                // Client already connected before we called ConnectNamedPipe — OK
-            } else if (err == ERROR_NO_DATA || err == ERROR_BROKEN_PIPE) {
-                // Stale state — disconnect and retry
-                DisconnectNamedPipe(pipe);
-                continue;
-            } else {
-                if (m_running.load()) {
-                    std::cerr << "[IpcServer] ConnectNamedPipe error: " << err << "\n";
-                }
+            if (err != ERROR_PIPE_CONNECTED) {
+                if (!m_running.load()) break;
+                Sleep(20);
                 continue;
             }
         }
-        std::cout << "[IpcServer] Pipe client connected.\n";
+        if (!m_running.load()) {
+            DisconnectNamedPipe(pipe);
+            break;
+        }
 
-        // Set client write handle for send_response()
-        m_client_write_handle.store(pipe);
-        m_last_heartbeat_ms.store(now_ms());
-
-        // Read loop
         char buf[4096];
         std::string acc;
+        bool handshake_done = false;
         std::string session_id;
         int64_t last_seq = -1;
-        DWORD bytes_read = 0;
+        int64_t last_hb_ms = now_ms();
+        bool watchdog_fired = false;
+
         while (m_running.load()) {
-            BOOL ok = ReadFile(pipe, buf, sizeof(buf) - 1, &bytes_read, nullptr);
-            if (!ok || bytes_read == 0) break;
-            handle_client_data(buf, bytes_read, acc, session_id, last_seq);
+            DWORD avail = 0;
+            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
+                break; // Client disconnected or broken pipe
+            }
+            if (avail > 0) {
+                DWORD to_read = std::min<DWORD>(sizeof(buf), avail);
+                DWORD bytes_read = 0;
+                if (!ReadFile(pipe, buf, to_read, &bytes_read, nullptr) || bytes_read == 0) {
+                    break;
+                }
+                if (!handle_client_data(buf, bytes_read, acc, handshake_done, session_id, last_seq, last_hb_ms, pipe)) {
+                    break;
+                }
+            } else {
+                const int64_t wd_ms = m_watchdog_timeout_ms.load();
+                if (handshake_done && wd_ms > 0 && (now_ms() - last_hb_ms) > wd_ms) {
+                    watchdog_fired = true;
+                    if (m_callbacks.on_watchdog_timeout) {
+                        m_callbacks.on_watchdog_timeout(session_id);
+                    }
+                    send_raw(pipe, protocol::build_status_response_json(
+                        session_id, last_seq, "health.heartbeat",
+                        platform::ResultStatus::TIMEOUT,
+                        "Heartbeat watchdog timeout; held inputs released and session terminated"
+                    ));
+                    break;
+                }
+                Sleep(10);
+            }
         }
 
-        // Client disconnected
-        std::cout << "[IpcServer] Pipe client disconnected.\n";
-        m_session_active.store(false);
-        m_client_write_handle.store(nullptr);
-        if (m_callbacks.on_release_all) {
-            try { m_callbacks.on_release_all(); } catch (...) {}
+        if (!watchdog_fired && m_callbacks.on_disconnect) {
+            m_callbacks.on_disconnect(session_id);
         }
+        FlushFileBuffers(pipe);
         DisconnectNamedPipe(pipe);
 
-#else // POSIX
+#else // ── POSIX (Unix-domain socket) ─────────────────────────────────────────
+        if (!m_listen_handle) break;
         int listen_fd = static_cast<int>(reinterpret_cast<intptr_t>(m_listen_handle));
+        if (listen_fd < 0) break;
 
-        // Use select() to poll so we can exit when m_running = false
         fd_set rd;
         FD_ZERO(&rd);
         FD_SET(listen_fd, &rd);
@@ -345,173 +842,337 @@ void IpcServer::listen_loop() {
         tv.tv_sec  = 0;
         tv.tv_usec = POLL_INTERVAL_MS * 1000;
         int ready = ::select(listen_fd + 1, &rd, nullptr, nullptr, &tv);
-        if (ready <= 0) continue;
-        if (!m_running.load()) break;
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0 || !m_running.load()) continue;
 
         int client_fd = ::accept(listen_fd, nullptr, nullptr);
         if (client_fd < 0) {
-            if (m_running.load()) {
-                std::cerr << "[IpcServer] accept() failed: " << strerror(errno) << "\n";
-            }
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (!m_running.load()) break;
             continue;
         }
 
-        // Set receive timeout
+        #ifdef SO_NOSIGPIPE
+        int one = 1;
+        ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        #endif
+
         timeval rcv_tv{};
         rcv_tv.tv_sec  = 0;
         rcv_tv.tv_usec = POLL_INTERVAL_MS * 1000;
         ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
-        m_client_write_handle.store(reinterpret_cast<void*>(static_cast<intptr_t>(client_fd)));
-        m_last_heartbeat_ms.store(now_ms());
-        std::cout << "[IpcServer] Client connected.\n";
+        void* client_handle = reinterpret_cast<void*>(static_cast<intptr_t>(client_fd));
 
         char buf[4096];
         std::string acc;
+        bool handshake_done = false;
         std::string session_id;
         int64_t last_seq = -1;
+        int64_t last_hb_ms = now_ms();
+        bool watchdog_fired = false;
+
         while (m_running.load()) {
-            ssize_t n = ::recv(client_fd, buf, sizeof(buf) - 1, 0);
-            if (n == 0) break;  // Client disconnected
+            // Also check if a second client tried to connect while this session is active,
+            // and reject it immediately so one active input session is strictly enforced.
+            fd_set lrd;
+            FD_ZERO(&lrd);
+            FD_SET(listen_fd, &lrd);
+            timeval zero_tv{0, 0};
+            if (::select(listen_fd + 1, &lrd, nullptr, nullptr, &zero_tv) > 0) {
+                int extra_fd = ::accept(listen_fd, nullptr, nullptr);
+                if (extra_fd >= 0) {
+                    void* extra_handle = reinterpret_cast<void*>(static_cast<intptr_t>(extra_fd));
+                    std::string reject_msg = protocol::build_response_json(
+                        "", 0, "session.reject",
+                        "{\"ok\":false,\"status\":\"INVALID_SESSION\",\"error\":\"Another active input session is already connected\"}"
+                    );
+                    send_raw(extra_handle, reject_msg);
+                    ::shutdown(extra_fd, SHUT_RDWR);
+                    ::close(extra_fd);
+                }
+            }
+
+            ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+            if (n == 0) {
+                break; // Peer closed connection cleanly
+            }
             if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    const int64_t wd_ms = m_watchdog_timeout_ms.load();
+                    if (handshake_done && wd_ms > 0 && (now_ms() - last_hb_ms) > wd_ms) {
+                        watchdog_fired = true;
+                        if (m_callbacks.on_watchdog_timeout) {
+                            m_callbacks.on_watchdog_timeout(session_id);
+                        }
+                        send_raw(client_handle, protocol::build_status_response_json(
+                            session_id, last_seq, "health.heartbeat",
+                            platform::ResultStatus::TIMEOUT,
+                            "Heartbeat watchdog timeout; held inputs released and session terminated"
+                        ));
+                        break;
+                    }
+                    continue;
+                }
                 break;
             }
-            handle_client_data(buf, static_cast<std::size_t>(n), acc, session_id, last_seq);
+
+            if (!handle_client_data(
+                    buf, static_cast<std::size_t>(n), acc,
+                    handshake_done, session_id, last_seq, last_hb_ms, client_handle)) {
+                break;
+            }
+
+            const int64_t wd_ms = m_watchdog_timeout_ms.load();
+            if (handshake_done && wd_ms > 0 && (now_ms() - last_hb_ms) > wd_ms) {
+                watchdog_fired = true;
+                if (m_callbacks.on_watchdog_timeout) {
+                    m_callbacks.on_watchdog_timeout(session_id);
+                }
+                send_raw(client_handle, protocol::build_status_response_json(
+                    session_id, last_seq, "health.heartbeat",
+                    platform::ResultStatus::TIMEOUT,
+                    "Heartbeat watchdog timeout; held inputs released and session terminated"
+                ));
+                break;
+            }
         }
 
-        m_session_active.store(false);
-        m_client_write_handle.store(nullptr);
-        if (m_callbacks.on_release_all) {
-            try { m_callbacks.on_release_all(); } catch (...) {}
+        if (!watchdog_fired && m_callbacks.on_disconnect) {
+            m_callbacks.on_disconnect(session_id);
         }
+        ::shutdown(client_fd, SHUT_RDWR);
         ::close(client_fd);
-        std::cout << "[IpcServer] Client disconnected.\n";
 #endif
     }
     m_running.store(false);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// handle_client_data()
+// Framing & Message Dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
-void IpcServer::handle_client_data(const char* buf, std::size_t len, std::string& accumulator,
-                                   std::string& session_id, int64_t& last_seq) {
+bool IpcServer::handle_client_data(
+    const char*  buf,
+    std::size_t  len,
+    std::string& accumulator,
+    bool&        handshake_done,
+    std::string& session_id,
+    int64_t&     last_seq,
+    int64_t&     last_heartbeat_ms,
+    void*        client_handle
+) {
     accumulator.append(buf, len);
-
-    if (accumulator.size() > MAX_MESSAGE_BYTES * 2) {
-        std::cerr << "[IpcServer] Client accumulator overflow — dropping connection.\n";
-        accumulator.clear();
-        // Signal disconnect by clearing (caller will see empty acc next iteration)
-        return;
-    }
 
     std::size_t newline = std::string::npos;
     while ((newline = accumulator.find('\n')) != std::string::npos) {
-        std::string message = accumulator.substr(0, newline);
+        std::string line = accumulator.substr(0, newline);
         accumulator.erase(0, newline + 1);
 
-        if (!message.empty() && message.back() == '\r') message.pop_back();
-        if (message.empty()) continue;
-        if (message.size() > MAX_MESSAGE_BYTES) {
-            std::cerr << "[IpcServer] Dropped oversized message (" << message.size() << " bytes).\n";
-            send_response(R"({"type":"error","error":"message_too_large"})");
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
             continue;
         }
-
-        auto result = protocol::parse_message(message);
-        if (!result.ok) {
-            std::cerr << "[IpcServer] Parse error: " << result.error << "\n";
-            send_response(R"({"type":"error","error":"parse_error","detail":")" + result.error + "\"}");
-            continue;
+        if (line.size() > MAX_MESSAGE_BYTES) {
+            send_raw(client_handle, protocol::build_status_response_json(
+                session_id, last_seq >= 0 ? last_seq : 0, "unknown",
+                platform::ResultStatus::INVALID_REQUEST,
+                "Message exceeds MAX_MESSAGE_BYTES limit; terminating connection"
+            ));
+            accumulator.clear();
+            return false; // Disconnect peer on oversized message
         }
 
-        auto& env = result.envelope;
-
-        // Session.hello — register this session
-        if (env.type == protocol::MessageType::SessionHello) {
-            if (session_id.empty()) {
-                session_id = env.session_id;
-                last_seq   = env.sequence;
-                m_session_active.store(true);
-                m_last_heartbeat_ms.store(now_ms());
-                std::cout << "[IpcServer] Session registered: " << session_id << "\n";
-                // Send session.ready
-                std::ostringstream ready;
-                ready << R"({"type":"session.ready","protocol_version":1,"session_id":")"
-                      << session_id
-                      << R"(","backend_ready":true})";
-                send_response(ready.str());
-            } else {
-                // Reject second session attempt
-                send_response(R"({"type":"session.reject","reason":"session_already_active"})");
-            }
-            continue;
+        if (!process_single_line(line, handshake_done, session_id, last_seq, last_heartbeat_ms, client_handle)) {
+            return false;
         }
-
-        // All other messages require an active session
-        if (env.protocol_version >= 1) {
-            if (session_id.empty() || !m_session_active.load()) {
-                send_response(R"({"type":"error","error":"no_session","seq":)" +
-                              std::to_string(env.sequence) + "}");
-                continue;
-            }
-            if (session_id != env.session_id) {
-                std::cerr << "[IpcServer] Rejected message from unknown session '"
-                          << env.session_id << "'\n";
-                send_response(R"({"type":"error","error":"invalid_session","seq":)" +
-                              std::to_string(env.sequence) + "}");
-                continue;
-            }
-            if (!protocol::check_sequence(env.sequence, last_seq)) {
-                std::cerr << "[IpcServer] Dropped replayed/stale seq=" << env.sequence
-                          << " (last=" << last_seq << ")\n";
-                send_response(R"({"type":"error","error":"stale_sequence","seq":)" +
-                              std::to_string(env.sequence) + "}");
-                continue;
-            }
-            last_seq = env.sequence;
-        }
-
-        // Heartbeat — reset watchdog
-        if (env.type == protocol::MessageType::Heartbeat) {
-            m_last_heartbeat_ms.store(now_ms());
-            send_response(R"({"type":"health.status","status":"ok","seq":)" +
-                          std::to_string(env.sequence) + "}");
-            continue;
-        }
-
-        dispatch_message(env);
-
-        // Send ack for every processed command
-        send_response(R"({"type":"ack","seq":)" + std::to_string(env.sequence) + "}");
     }
+
+    // Policy: if unframed data in accumulator exceeds MAX_MESSAGE_BYTES without a newline,
+    // reject and disconnect the client immediately instead of clearing and continuing silently.
+    if (accumulator.size() > MAX_MESSAGE_BYTES) {
+        std::cerr << "[IpcServer] Client exceeded accumulator limit without newline — disconnecting.\n";
+        send_raw(client_handle, protocol::build_status_response_json(
+            session_id, last_seq >= 0 ? last_seq : 0, "unknown",
+            platform::ResultStatus::INVALID_REQUEST,
+            "Accumulator overflow (missing newline or oversized frame); disconnecting"
+        ));
+        accumulator.clear();
+        return false;
+    }
+
+    return true;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// dispatch_message()
-// ─────────────────────────────────────────────────────────────────────────────
+bool IpcServer::process_single_line(
+    const std::string& line,
+    bool&              handshake_done,
+    std::string&       session_id,
+    int64_t&           last_seq,
+    int64_t&           last_heartbeat_ms,
+    void*              client_handle
+) {
+    auto parsed = protocol::parse_message(line);
+    if (!parsed.ok) {
+        std::cerr << "[IpcServer] Rejected malformed/invalid message: " << parsed.error << "\n";
+        send_raw(client_handle, protocol::build_status_response_json(
+            session_id,
+            parsed.envelope.sequence >= 0 ? parsed.envelope.sequence : 0,
+            protocol::message_type_str(parsed.envelope.type),
+            parsed.status,
+            parsed.error
+        ));
+        return true; // Do NOT advance last_seq on invalid message
+    }
 
-void IpcServer::dispatch_message(const protocol::MessageEnvelope& env) {
-    if (env.type == protocol::MessageType::GestureEvent && m_callbacks.on_gesture_event) {
-        gesture::GestureEvent ev{};
-        std::string err;
-        if (parse_gesture_event_json(env.raw_json, ev, &err)) {
-            try { m_callbacks.on_gesture_event(std::move(ev)); }
-            catch (const std::exception& e) {
-                std::cerr << "[IpcServer] on_gesture_event threw: " << e.what() << "\n";
+    const auto& env = parsed.envelope;
+
+    // Legacy v0 GestureEvent path
+    if (env.type == protocol::MessageType::GestureEvent) {
+        if (m_callbacks.on_gesture_event) {
+            gesture::GestureEvent ev{};
+            std::string err;
+            if (parse_gesture_event_json(env.raw_json, ev, &err)) {
+                last_heartbeat_ms = now_ms();
+                m_callbacks.on_gesture_event(std::move(ev));
             }
         }
-        return;
+        return true;
     }
 
+    // 1. Handshake gate: session.hello must be the first versioned command
+    if (!handshake_done) {
+        if (env.type != protocol::MessageType::SessionHello) {
+            send_raw(client_handle, protocol::build_response_json(
+                env.session_id,
+                env.sequence,
+                "session.reject",
+                "{\"ok\":false,\"status\":\"INVALID_SESSION\",\"error\":\"Handshake (session.hello) required before commands\"}"
+            ));
+            return true; // Do NOT advance last_seq
+        }
+
+        DispatchOutcome hello_out;
+        if (m_callbacks.on_session_hello) {
+            hello_out = m_callbacks.on_session_hello(env);
+        } else {
+            hello_out.status        = platform::ResultStatus::SUCCESS;
+            hello_out.response_type = "session.ready";
+            hello_out.custom_payload_json =
+                "{\"ok\":true,\"status\":\"SUCCESS\",\"protocol_version\":1,\"session_id\":\""
+                + protocol::json_escape(env.session_id)
+                + "\",\"backend\":\"Custom\",\"backend_ready\":true,\"session_state\":\"SESSION_READY_PAUSED\",\"paused\":true}";
+        }
+
+        if (hello_out.status != platform::ResultStatus::SUCCESS) {
+            std::string reject_payload = hello_out.custom_payload_json.empty()
+                ? ("{\"ok\":false,\"status\":\"" + std::string(platform::result_status_str(hello_out.status))
+                   + "\",\"error\":\"" + protocol::json_escape(hello_out.message) + "\"}")
+                : hello_out.custom_payload_json;
+            send_raw(client_handle, protocol::build_response_json(
+                env.session_id, env.sequence, "session.reject", reject_payload
+            ));
+            return false;
+        }
+
+        handshake_done    = true;
+        session_id        = env.session_id;
+        last_seq          = env.sequence;
+        last_heartbeat_ms = now_ms();
+
+        // Send session.ready
+        send_raw(client_handle, protocol::build_response_json(
+            session_id, env.sequence, "session.ready", hello_out.custom_payload_json
+        ));
+
+        // Immediately send display.info if bound to a router
+        if (m_bound_router) {
+            send_raw(client_handle, protocol::build_response_json(
+                session_id, env.sequence, "display.info", build_displays_payload_json(*m_bound_router)
+            ));
+        }
+
+        return !hello_out.close_session;
+    }
+
+    // 2. Reject duplicate session.hello on an already-established connection
+    if (env.type == protocol::MessageType::SessionHello) {
+        send_raw(client_handle, protocol::build_status_response_json(
+            session_id, env.sequence, "session.hello",
+            platform::ResultStatus::INVALID_SESSION,
+            "Session already established on this connection"
+        ));
+        return true; // Do not advance last_seq
+    }
+
+    // 3. Validate session_id ownership BEFORE checking/advancing sequence
+    if (env.session_id != session_id) {
+        send_raw(client_handle, protocol::build_status_response_json(
+            session_id, env.sequence, protocol::message_type_str(env.type),
+            platform::ResultStatus::INVALID_SESSION,
+            "Session ID mismatch"
+        ));
+        return true; // Do not advance last_seq
+    }
+
+    // 4. Validate strict sequence monotonicity
+    if (!protocol::check_sequence(env.sequence, last_seq)) {
+        send_raw(client_handle, protocol::build_status_response_json(
+            session_id, env.sequence, protocol::message_type_str(env.type),
+            platform::ResultStatus::INVALID_REQUEST,
+            "Duplicate or stale sequence number"
+        ));
+        return true;
+    }
+
+    last_heartbeat_ms = now_ms();
+
+    // 5. Dispatch message and propagate structured outcome
+    DispatchOutcome outcome;
     if (m_callbacks.on_message) {
-        try { m_callbacks.on_message(env); }
-        catch (const std::exception& e) {
-            std::cerr << "[IpcServer] on_message threw: " << e.what() << "\n";
+        try {
+            outcome = m_callbacks.on_message(env);
+        } catch (const std::exception& e) {
+            outcome.status  = platform::ResultStatus::INTERNAL_ERROR;
+            outcome.message = std::string("Exception during dispatch: ") + e.what();
         }
     }
+
+    if (!outcome.custom_payload_json.empty() && !outcome.response_type.empty()) {
+        send_raw(client_handle, protocol::build_response_json(
+            session_id, env.sequence, outcome.response_type, outcome.custom_payload_json
+        ));
+    } else {
+        std::string extra;
+        if (m_bound_router) {
+            extra = "\"session_state\":\"" + std::string(session_state_str(m_bound_router->session_state())) + "\"";
+        }
+        send_raw(client_handle, protocol::build_status_response_json(
+            session_id,
+            env.sequence,
+            protocol::message_type_str(env.type),
+            outcome.status,
+            outcome.message,
+            extra
+        ));
+    }
+
+    if (env.type == protocol::MessageType::SessionShutdown && m_callbacks.on_shutdown_requested) {
+        m_callbacks.on_shutdown_requested();
+    }
+
+    return !outcome.close_session;
+}
+
+int64_t IpcServer::now_ms() noexcept {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
 } // namespace pipeline

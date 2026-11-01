@@ -11,22 +11,18 @@
 
 #include "platform/macos/QuartzBackend.hpp"
 
-// macOS system headers — confined to this .cpp only
 #include <ApplicationServices/ApplicationServices.h>
-#include <Carbon/Carbon.h>  // for kVK_ constants
+#include <Carbon/Carbon.h>
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <unordered_set>
 #include <vector>
 
 namespace gestureflow {
 namespace platform {
 namespace macos {
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 static CGEventType mouse_event_type(uint8_t button, bool down) {
     switch (button) {
@@ -44,7 +40,6 @@ static CGMouseButton cg_mouse_button(uint8_t button) {
     }
 }
 
-// SemanticKey → macOS virtual key code (Carbon kVK_ constants)
 static uint16_t semantic_to_keycode(SemanticKey key) {
     switch (key) {
         case SemanticKey::Left:         return kVK_LeftArrow;
@@ -55,32 +50,54 @@ static uint16_t semantic_to_keycode(SemanticKey key) {
         case SemanticKey::Enter:        return kVK_Return;
         case SemanticKey::Escape:       return kVK_Escape;
         case SemanticKey::Space:        return kVK_Space;
-        case SemanticKey::Delete:       return kVK_Delete;       // Forward delete
-        case SemanticKey::Backspace:    return kVK_Delete;       // Backspace = kVK_Delete on macOS
+        case SemanticKey::Delete:       return kVK_ForwardDelete;
+        case SemanticKey::Backspace:    return kVK_Delete;
         case SemanticKey::LeftControl:  return kVK_Control;
+        case SemanticKey::RightControl: return kVK_RightControl;
         case SemanticKey::LeftShift:    return kVK_Shift;
+        case SemanticKey::RightShift:   return kVK_RightShift;
         case SemanticKey::LeftAlt:      return kVK_Option;
+        case SemanticKey::RightAlt:     return kVK_RightOption;
         case SemanticKey::LeftMeta:     return kVK_Command;
+        case SemanticKey::RightMeta:    return kVK_RightCommand;
         case SemanticKey::F1:           return kVK_F1;
         case SemanticKey::F2:           return kVK_F2;
         case SemanticKey::F3:           return kVK_F3;
         case SemanticKey::F4:           return kVK_F4;
+        case SemanticKey::F5:           return kVK_F5;
+        case SemanticKey::F6:           return kVK_F6;
+        case SemanticKey::F7:           return kVK_F7;
+        case SemanticKey::F8:           return kVK_F8;
+        case SemanticKey::F9:           return kVK_F9;
+        case SemanticKey::F10:          return kVK_F10;
+        case SemanticKey::F11:          return kVK_F11;
+        case SemanticKey::F12:          return kVK_F12;
         case SemanticKey::VolumeUp:     return kVK_VolumeUp;
         case SemanticKey::VolumeDown:   return kVK_VolumeDown;
         case SemanticKey::VolumeMute:   return kVK_Mute;
-        default: return 0xFFFF; // invalid
+        default: return 0xFFFF;
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constructor / Destructor
-// ─────────────────────────────────────────────────────────────────────────────
+static CGEventFlags modifier_to_cg_flag(SemanticKey mod) {
+    switch (mod) {
+        case SemanticKey::LeftControl:
+        case SemanticKey::RightControl: return kCGEventFlagMaskControl;
+        case SemanticKey::LeftShift:
+        case SemanticKey::RightShift:   return kCGEventFlagMaskShift;
+        case SemanticKey::LeftAlt:
+        case SemanticKey::RightAlt:     return kCGEventFlagMaskAlternate;
+        case SemanticKey::LeftMeta:
+        case SemanticKey::RightMeta:    return kCGEventFlagMaskCommand;
+        default:                        return 0;
+    }
+}
 
 QuartzBackend::QuartzBackend() {
     m_accessibility_ok = has_accessibility_permission();
     if (!m_accessibility_ok) {
         std::cerr << "[QuartzBackend] Accessibility permission is NOT granted. "
-                     "Open System Settings → Privacy & Security → Accessibility "
+                     "Open System Settings -> Privacy & Security -> Accessibility "
                      "and enable this application.\n";
     }
 }
@@ -90,18 +107,11 @@ QuartzBackend::~QuartzBackend() {
 }
 
 bool QuartzBackend::has_accessibility_permission() const {
-    // Use the C API so this translation unit remains portable standard C++.
-    // Permission prompts are initiated by the desktop shell, not by the backend.
     return AXIsProcessTrusted();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Capabilities
-// ─────────────────────────────────────────────────────────────────────────────
-
 BackendCapabilities QuartzBackend::capabilities() const {
     if (!const_cast<QuartzBackend*>(this)->has_accessibility_permission()) {
-        // Without Accessibility, we cannot inject input
         return {};
     }
     return {
@@ -112,111 +122,143 @@ BackendCapabilities QuartzBackend::capabilities() const {
         BackendCapability::VerticalScroll,
         BackendCapability::HorizontalScroll,
         BackendCapability::KeyboardInput,
+        BackendCapability::CursorPositionReadback,
         BackendCapability::MultiDisplayGeometry,
     };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Displays
-// ─────────────────────────────────────────────────────────────────────────────
-
 Result<std::vector<DisplayInfo>> QuartzBackend::displays() {
     uint32_t display_count = 0;
     if (CGGetActiveDisplayList(0, nullptr, &display_count) != kCGErrorSuccess || display_count == 0) {
-        return Result<std::vector<DisplayInfo>>::fail("[QuartzBackend] Cannot enumerate displays");
+        return Result<std::vector<DisplayInfo>>::fail(
+            "[QuartzBackend] Cannot enumerate displays", ResultStatus::BACKEND_FAILURE
+        );
     }
 
     std::vector<CGDirectDisplayID> ids(display_count);
-    CGGetActiveDisplayList(display_count, ids.data(), &display_count);
+    if (CGGetActiveDisplayList(display_count, ids.data(), &display_count) != kCGErrorSuccess) {
+        return Result<std::vector<DisplayInfo>>::fail(
+            "[QuartzBackend] CGGetActiveDisplayList failed", ResultStatus::BACKEND_FAILURE
+        );
+    }
 
     std::vector<DisplayInfo> result;
+    result.reserve(display_count);
     for (uint32_t i = 0; i < display_count; ++i) {
         CGRect bounds = CGDisplayBounds(ids[i]);
+        const bool is_main = (CGDisplayIsMain(ids[i]) != 0);
+
+        double scale = 1.0;
+        if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i])) {
+            const double pixel_w = static_cast<double>(CGDisplayModeGetPixelWidth(mode));
+            const double point_w = static_cast<double>(std::max(1.0, bounds.size.width));
+            if (pixel_w > 0.0) {
+                scale = pixel_w / point_w;
+            }
+            CGDisplayModeRelease(mode);
+        } else {
+            scale = static_cast<double>(CGDisplayPixelsWide(ids[i]))
+                    / static_cast<double>(std::max(1.0, bounds.size.width));
+        }
+
         DisplayInfo info;
-        info.id           = (CGDisplayIsMain(ids[i]) ? "primary" : "display_" + std::to_string(i));
+        // Stable hardware CGDirectDisplayID for non-primary monitors
+        info.id           = is_main ? "primary" : ("display_" + std::to_string(ids[i]));
         info.origin_x     = bounds.origin.x;
         info.origin_y     = bounds.origin.y;
         info.width        = bounds.size.width;
         info.height       = bounds.size.height;
-        info.scale_factor = static_cast<double>(CGDisplayPixelsWide(ids[i]))
-                            / static_cast<double>(std::max(1.0, bounds.size.width));
-        info.primary      = (CGDisplayIsMain(ids[i]) != 0);
-        result.push_back(info);
+        info.scale_factor = scale;
+        info.primary      = is_main;
+        result.push_back(std::move(info));
     }
+
+    std::sort(result.begin(), result.end(), [](const DisplayInfo& a, const DisplayInfo& b) {
+        if (a.primary != b.primary) return a.primary > b.primary;
+        return a.id < b.id;
+    });
+
     return Result<std::vector<DisplayInfo>>::ok(std::move(result));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Pointer movement
-// ─────────────────────────────────────────────────────────────────────────────
-
 Result<void> QuartzBackend::move_to(const PointerTarget& target) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) return Result<void>::fail("[QuartzBackend] No Accessibility permission");
+    if (!m_accessibility_ok) {
+        return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
+    }
+    if (!std::isfinite(target.normalized_x) || !std::isfinite(target.normalized_y) ||
+        target.normalized_x < 0.0 || target.normalized_x > 1.0 ||
+        target.normalized_y < 0.0 || target.normalized_y > 1.0) {
+        return Result<void>::fail("[QuartzBackend] Coordinates out of [0,1] bounds", ResultStatus::INVALID_REQUEST);
+    }
 
     auto disp_res = displays();
-    if (disp_res.is_error()) return Result<void>::fail(disp_res.error().message);
+    if (disp_res.is_error()) return Result<void>::fail(disp_res.error().message, disp_res.status());
 
-    // Find the requested display
-    double ox = 0, oy = 0, w = 1920, h = 1080;
+    const std::string req_id = target.display_id.empty() ? "primary" : target.display_id;
+    const DisplayInfo* matched = nullptr;
     for (const auto& d : disp_res.value()) {
-        if (d.id == target.display_id || target.display_id.empty()) {
-            ox = d.origin_x; oy = d.origin_y;
-            w  = d.width;    h  = d.height;
+        if (d.id == req_id || (req_id == "primary" && d.primary)) {
+            matched = &d;
             break;
         }
     }
+    if (!matched) {
+        return Result<void>::fail("[QuartzBackend] Unknown display_id: " + req_id, ResultStatus::INVALID_REQUEST);
+    }
 
-    double px = ox + std::clamp(target.normalized_x, 0.0, 1.0) * w;
-    double py = oy + std::clamp(target.normalized_y, 0.0, 1.0) * h;
+    double px = matched->origin_x + std::clamp(target.normalized_x, 0.0, 1.0) * std::max(0.0, matched->width - 1.0);
+    double py = matched->origin_y + std::clamp(target.normalized_y, 0.0, 1.0) * std::max(0.0, matched->height - 1.0);
     CGPoint pt = CGPointMake(px, py);
 
-    // Determine current held mouse button for move event type
     CGEventType etype = kCGEventMouseMoved;
-    if (m_buttons_down.count(0)) etype = kCGEventLeftMouseDragged;
+    if (m_buttons_down.count(0))      etype = kCGEventLeftMouseDragged;
     else if (m_buttons_down.count(1)) etype = kCGEventRightMouseDragged;
 
     CGEventRef ev = CGEventCreateMouseEvent(nullptr, etype, pt, kCGMouseButtonLeft);
-    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateMouseEvent failed");
+    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateMouseEvent failed", ResultStatus::BACKEND_FAILURE);
     CGEventPost(kCGSessionEventTap, ev);
     CFRelease(ev);
     return Result<void>::ok();
 }
 
 Result<void> QuartzBackend::move_by(double dx, double dy) {
-    // Get current cursor, then move_to(current + delta)
     auto cur = get_cursor_position();
-    if (cur.is_error()) return Result<void>::fail(cur.error().message);
+    if (cur.is_error()) return Result<void>::fail(cur.error().message, cur.status());
     auto disp_res = displays();
-    if (disp_res.is_error()) return Result<void>::fail(disp_res.error().message);
+    if (disp_res.is_error()) return Result<void>::fail(disp_res.error().message, disp_res.status());
 
-    const auto& d = disp_res.value().front();
-    double nx = cur.value().normalized_x + dx / std::max(1.0, d.width);
-    double ny = cur.value().normalized_y + dy / std::max(1.0, d.height);
-    return move_to({"primary", std::clamp(nx, 0.0, 1.0), std::clamp(ny, 0.0, 1.0)});
+    const DisplayInfo* d = &disp_res.value().front();
+    for (const auto& item : disp_res.value()) {
+        if (item.id == cur.value().display_id) {
+            d = &item;
+            break;
+        }
+    }
+    double nx = cur.value().normalized_x + dx / std::max(1.0, d->width);
+    double ny = cur.value().normalized_y + dy / std::max(1.0, d->height);
+    return move_to({d->id, std::clamp(nx, 0.0, 1.0), std::clamp(ny, 0.0, 1.0)});
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Buttons
-// ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> QuartzBackend::set_button(MouseButton button, bool down) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) return Result<void>::fail("[QuartzBackend] No Accessibility permission");
+    if (!m_accessibility_ok) {
+        return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
+    }
 
     uint8_t btn = static_cast<uint8_t>(button);
     bool already = down ? (m_buttons_down.count(btn) > 0) : (m_buttons_down.count(btn) == 0);
     if (already) return Result<void>::ok();
 
-    // Get current cursor pos
     CGEventRef tmp = CGEventCreate(nullptr);
+    if (!tmp) return Result<void>::fail("[QuartzBackend] CGEventCreate failed", ResultStatus::BACKEND_FAILURE);
     CGPoint cur_pt = CGEventGetLocation(tmp);
     CFRelease(tmp);
 
     CGEventType etype = mouse_event_type(btn, down);
     CGMouseButton cg_btn = cg_mouse_button(btn);
     CGEventRef ev = CGEventCreateMouseEvent(nullptr, etype, cur_pt, cg_btn);
-    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateMouseEvent failed");
+    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateMouseEvent failed", ResultStatus::BACKEND_FAILURE);
     CGEventPost(kCGSessionEventTap, ev);
     CFRelease(ev);
 
@@ -225,57 +267,140 @@ Result<void> QuartzBackend::set_button(MouseButton button, bool down) {
     return Result<void>::ok();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Scroll
-// ─────────────────────────────────────────────────────────────────────────────
-
 Result<void> QuartzBackend::scroll(double horizontal, double vertical) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) return Result<void>::fail("[QuartzBackend] No Accessibility permission");
+    if (!m_accessibility_ok) {
+        return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
+    }
 
-    // CGEventCreateScrollWheelEvent: unit = kCGScrollEventUnitLine, + = up/right
-    int32_t vert  = static_cast<int32_t>(vertical  * 3.0);   // 3 lines per notch
+    int32_t vert  = static_cast<int32_t>(vertical   * 3.0);
     int32_t horiz = static_cast<int32_t>(horizontal * 3.0);
     CGEventRef ev = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 2, vert, horiz);
-    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateScrollWheelEvent failed");
+    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateScrollWheelEvent failed", ResultStatus::BACKEND_FAILURE);
     CGEventPost(kCGSessionEventTap, ev);
     CFRelease(ev);
     return Result<void>::ok();
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Keyboard
-// ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> QuartzBackend::key_action(const KeyAction& action) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) return Result<void>::fail("[QuartzBackend] No Accessibility permission");
+    if (!m_accessibility_ok) {
+        return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
+    }
 
-    uint16_t keycode = semantic_to_keycode(action.key);
-    if (keycode == 0xFFFF) return Result<void>::fail("[QuartzBackend] Unknown SemanticKey");
+    KeyAction resolved = action;
+    if (action.key == SemanticKey::VirtualDesktopNext) {
+        resolved.key = SemanticKey::Right;
+        resolved.modifiers = {SemanticKey::LeftControl};
+        resolved.atomic_chord = true;
+    } else if (action.key == SemanticKey::VirtualDesktopPrev) {
+        resolved.key = SemanticKey::Left;
+        resolved.modifiers = {SemanticKey::LeftControl};
+        resolved.atomic_chord = true;
+    } else if (action.key == SemanticKey::WindowSwitcher) {
+        resolved.key = SemanticKey::Tab;
+        resolved.modifiers = {SemanticKey::LeftMeta};
+        resolved.atomic_chord = true;
+    }
 
-    CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(keycode), action.down);
-    if (!ev) return Result<void>::fail("[QuartzBackend] CGEventCreateKeyboardEvent failed");
-    CGEventPost(kCGSessionEventTap, ev);
-    CFRelease(ev);
+    uint16_t main_kc = semantic_to_keycode(resolved.key);
+    if (main_kc == 0xFFFF) {
+        return Result<void>::fail("[QuartzBackend] Unknown SemanticKey", ResultStatus::INVALID_REQUEST);
+    }
 
-    if (action.down) m_keys_down.insert(keycode);
-    else             m_keys_down.erase(keycode);
+    std::vector<uint16_t> mod_kcs;
+    std::unordered_set<uint16_t> seen_mods;
+    CGEventFlags flags = 0;
+    for (SemanticKey mod : resolved.modifiers) {
+        if (!is_modifier_key(mod)) {
+            return Result<void>::fail("[QuartzBackend] Non-modifier in modifiers", ResultStatus::INVALID_REQUEST);
+        }
+        uint16_t mkc = semantic_to_keycode(mod);
+        if (mkc == 0xFFFF) {
+            return Result<void>::fail("[QuartzBackend] Unknown modifier key", ResultStatus::INVALID_REQUEST);
+        }
+        if (!seen_mods.insert(mkc).second) {
+            return Result<void>::fail("[QuartzBackend] Duplicate modifier key", ResultStatus::INVALID_REQUEST);
+        }
+        mod_kcs.push_back(mkc);
+        flags |= modifier_to_cg_flag(mod);
+    }
 
-    return Result<void>::ok();
+    auto post_key = [&](uint16_t kc, bool is_down, CGEventFlags ev_flags) -> Result<void> {
+        CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(kc), is_down);
+        if (!ev) {
+            return Result<void>::fail("[QuartzBackend] CGEventCreateKeyboardEvent failed", ResultStatus::BACKEND_FAILURE);
+        }
+        if (ev_flags != 0) {
+            CGEventSetFlags(ev, ev_flags);
+        }
+        CGEventPost(kCGSessionEventTap, ev);
+        CFRelease(ev);
+        return Result<void>::ok();
+    };
+
+    if (resolved.atomic_chord) {
+        std::vector<uint16_t> pressed_mods;
+        for (uint16_t mkc : mod_kcs) {
+            auto r = post_key(mkc, true, flags);
+            if (r.is_error()) {
+                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                    post_key(*it, false, 0);
+                    m_keys_down.erase(*it);
+                }
+                return r;
+            }
+            m_keys_down.insert(mkc);
+            pressed_mods.push_back(mkc);
+        }
+
+        auto r_down = post_key(main_kc, true, flags);
+        if (r_down.is_error()) {
+            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                post_key(*it, false, 0);
+                m_keys_down.erase(*it);
+            }
+            return r_down;
+        }
+        m_keys_down.insert(main_kc);
+
+        auto r_up = post_key(main_kc, false, flags);
+        m_keys_down.erase(main_kc);
+
+        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+            post_key(*it, false, 0);
+            m_keys_down.erase(*it);
+        }
+        return r_up;
+    }
+
+    if (resolved.down) {
+        for (uint16_t mkc : mod_kcs) {
+            auto r = post_key(mkc, true, flags);
+            if (r.is_error()) return r;
+            m_keys_down.insert(mkc);
+        }
+        auto r = post_key(main_kc, true, flags);
+        if (r.is_error()) return r;
+        m_keys_down.insert(main_kc);
+        return Result<void>::ok();
+    } else {
+        auto r = post_key(main_kc, false, 0);
+        m_keys_down.erase(main_kc);
+        for (auto it = mod_kcs.rbegin(); it != mod_kcs.rend(); ++it) {
+            post_key(*it, false, 0);
+            m_keys_down.erase(*it);
+        }
+        return r;
+    }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Safety
-// ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> QuartzBackend::release_all() noexcept {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Release mouse buttons
     CGEventRef tmp = CGEventCreate(nullptr);
-    CGPoint cur_pt = CGEventGetLocation(tmp);
-    CFRelease(tmp);
+    CGPoint cur_pt = tmp ? CGEventGetLocation(tmp) : CGPointMake(0, 0);
+    if (tmp) CFRelease(tmp);
 
     for (uint8_t btn : m_buttons_down) {
         CGEventType etype = mouse_event_type(btn, false);
@@ -285,7 +410,6 @@ Result<void> QuartzBackend::release_all() noexcept {
     }
     m_buttons_down.clear();
 
-    // Release held keys
     for (uint16_t kc : m_keys_down) {
         CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(kc), false);
         if (ev) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); }
@@ -299,34 +423,29 @@ Result<void> QuartzBackend::shutdown() noexcept {
     return release_all();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Cursor query
-// ─────────────────────────────────────────────────────────────────────────────
-
 Result<PointerTarget> QuartzBackend::get_cursor_position() {
     CGEventRef ev = CGEventCreate(nullptr);
-    if (!ev) return Result<PointerTarget>::fail("[QuartzBackend] CGEventCreate failed");
+    if (!ev) return Result<PointerTarget>::fail("[QuartzBackend] CGEventCreate failed", ResultStatus::BACKEND_FAILURE);
     CGPoint pt = CGEventGetLocation(ev);
     CFRelease(ev);
 
     auto disp_res = displays();
-    if (disp_res.is_error()) return Result<PointerTarget>::fail(disp_res.error().message);
+    if (disp_res.is_error()) return Result<PointerTarget>::fail(disp_res.error().message, disp_res.status());
 
     for (const auto& d : disp_res.value()) {
         if (pt.x >= d.origin_x && pt.x < d.origin_x + d.width &&
             pt.y >= d.origin_y && pt.y < d.origin_y + d.height) {
-            double nx = (pt.x - d.origin_x) / std::max(1.0, d.width);
-            double ny = (pt.y - d.origin_y) / std::max(1.0, d.height);
+            double nx = (pt.x - d.origin_x) / std::max(1.0, d.width - 1.0);
+            double ny = (pt.y - d.origin_y) / std::max(1.0, d.height - 1.0);
             return Result<PointerTarget>::ok({d.id,
                 std::clamp(nx, 0.0, 1.0),
                 std::clamp(ny, 0.0, 1.0)});
         }
     }
-    // Fallback to primary
     const auto& primary = disp_res.value().front();
-    return Result<PointerTarget>::ok({"primary",
-        std::clamp((pt.x - primary.origin_x) / std::max(1.0, primary.width), 0.0, 1.0),
-        std::clamp((pt.y - primary.origin_y) / std::max(1.0, primary.height), 0.0, 1.0)});
+    return Result<PointerTarget>::ok({primary.id,
+        std::clamp((pt.x - primary.origin_x) / std::max(1.0, primary.width - 1.0), 0.0, 1.0),
+        std::clamp((pt.y - primary.origin_y) / std::max(1.0, primary.height - 1.0), 0.0, 1.0)});
 }
 
 } // namespace macos

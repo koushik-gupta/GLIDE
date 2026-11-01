@@ -1,9 +1,8 @@
-# Core C++ unit tests.
+# Core C++ unit and integration tests.
 # Run: cmake --build build --config Debug
 #      ctest --test-dir build -C Debug --output-on-failure
-#
-# NOTE: Test executables compile individual .cpp files directly (not linking
-# against gestureflow_core) so they remain independently buildable.
+
+find_package(Threads REQUIRED)
 
 # ── Existing tests (platform-independent) ──────────────────────────────────
 
@@ -25,60 +24,82 @@ target_include_directories(test_gesture_event_parser PRIVATE
 )
 add_test(NAME gesture_event_parser COMMAND test_gesture_event_parser)
 
-# ── IInputBackend contract tests (use FakeBackend -- platform-independent) ──
+# ── Shared platform backend sources for test targets ───────────────────────
 
-set(INPUT_BACKEND_SOURCES
-    test_input_backend.cpp
-    ../src/pipeline/InputRouter.cpp
-    ../src/protocol/MessageParser.cpp
-    ../src/pipeline/GestureEventParser.cpp
-    ../src/utils/SmoothingFilter.cpp
-    ../src/platform/BackendFactory.cpp
-)
-
-# Each platform needs its native backend compiled in even for tests that only
-# use FakeBackend, because BackendFactory.cpp references backend headers.
+set(PLATFORM_BACKEND_SOURCES "")
 if(WIN32)
-    list(APPEND INPUT_BACKEND_SOURCES ../src/platform/windows/Win32Backend.cpp)
+    list(APPEND PLATFORM_BACKEND_SOURCES ../src/platform/windows/Win32Backend.cpp)
 elseif(APPLE)
-    list(APPEND INPUT_BACKEND_SOURCES ../src/platform/macos/QuartzBackend.cpp)
+    list(APPEND PLATFORM_BACKEND_SOURCES ../src/platform/macos/QuartzBackend.cpp)
 elseif(UNIX)
-    list(APPEND INPUT_BACKEND_SOURCES
+    list(APPEND PLATFORM_BACKEND_SOURCES
         ../src/platform/linux/X11Backend.cpp
         ../src/platform/linux/WaylandBackend.cpp
     )
 endif()
 
-add_executable(test_input_backend ${INPUT_BACKEND_SOURCES})
-target_include_directories(test_input_backend PRIVATE
-    ${CMAKE_SOURCE_DIR}/core/include
-)
-target_compile_definitions(test_input_backend PRIVATE GESTUREFLOW_TESTING)
+function(configure_glide_test_target target_name)
+    target_include_directories(${target_name} PRIVATE
+        ${CMAKE_SOURCE_DIR}/core/include
+    )
+    target_compile_definitions(${target_name} PRIVATE GESTUREFLOW_TESTING)
+    target_link_libraries(${target_name} PRIVATE Threads::Threads)
 
-if(MSVC)
-    target_compile_options(test_input_backend PRIVATE
-        /EHsc /wd4005 /wd4100 /wd4189
-    )
-endif()
-
-# Platform link libraries for tests
-if(WIN32)
-    target_link_libraries(test_input_backend PRIVATE
-        user32 kernel32 gdi32 ws2_32 winmm
-    )
-elseif(APPLE)
-    target_link_libraries(test_input_backend PRIVATE
-        "-framework ApplicationServices"
-        "-framework Carbon"
-    )
-elseif(UNIX)
-    find_package(X11 QUIET)
-    if(X11_FOUND AND X11_Xtst_FOUND)
-        target_compile_definitions(test_input_backend PRIVATE GESTUREFLOW_HAS_X11)
-        target_link_libraries(test_input_backend PRIVATE
-            ${X11_LIBRARIES} ${X11_Xtst_LIB}
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE
+            /EHsc /wd4005 /wd4100 /wd4189
         )
     endif()
-endif()
 
+    if(WIN32)
+        target_link_libraries(${target_name} PRIVATE
+            user32 kernel32 advapi32 gdi32 ws2_32 winmm
+        )
+    elseif(APPLE)
+        target_link_libraries(${target_name} PRIVATE
+            "-framework ApplicationServices"
+            "-framework Carbon"
+        )
+    elseif(UNIX)
+        find_package(X11 QUIET)
+        if(X11_FOUND AND X11_Xtst_FOUND)
+            target_compile_definitions(${target_name} PRIVATE GESTUREFLOW_HAS_X11)
+            target_link_libraries(${target_name} PRIVATE
+                ${X11_LIBRARIES} ${X11_Xtst_LIB}
+            )
+            if(X11_Xrandr_FOUND)
+                target_compile_definitions(${target_name} PRIVATE GESTUREFLOW_HAS_XRANDR)
+                target_link_libraries(${target_name} PRIVATE ${X11_Xrandr_LIB})
+            endif()
+        endif()
+    endif()
+endfunction()
+
+# ── IInputBackend + InputRouter + MessageParser + IpcServer contract tests ─
+
+add_executable(test_input_backend
+    test_input_backend.cpp
+    ../src/pipeline/InputRouter.cpp
+    ../src/pipeline/IpcServer.cpp
+    ../src/protocol/MessageParser.cpp
+    ../src/pipeline/GestureEventParser.cpp
+    ../src/utils/SmoothingFilter.cpp
+    ../src/platform/BackendFactory.cpp
+    ${PLATFORM_BACKEND_SOURCES}
+)
+configure_glide_test_target(test_input_backend)
 add_test(NAME input_backend COMMAND test_input_backend)
+
+# ── Production C++ IPC Test Host (links production IpcServer + InputRouter + FakeBackend) ─
+
+add_executable(gestureflow_test_host
+    test_ipc_host.cpp
+    ../src/pipeline/InputRouter.cpp
+    ../src/pipeline/IpcServer.cpp
+    ../src/protocol/MessageParser.cpp
+    ../src/pipeline/GestureEventParser.cpp
+    ../src/utils/SmoothingFilter.cpp
+    ../src/platform/BackendFactory.cpp
+    ${PLATFORM_BACKEND_SOURCES}
+)
+configure_glide_test_target(gestureflow_test_host)

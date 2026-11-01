@@ -1,17 +1,14 @@
 /**
  * @file main.cpp
- * @brief GestureFlow C++ Engine entry point — platform-neutral.
+ * @brief GLIDE / GestureFlow C++ Native Input Engine entry point.
  *
- * The main function:
- *  1. Creates the appropriate IInputBackend via BackendFactory.
- *  2. Creates the InputRouter (owns the backend).
- *  3. Starts the IpcServer (named pipe on Windows, Unix socket elsewhere).
- *  4. Dispatches incoming messages to the router.
- *  5. Registers platform-specific emergency controls where available.
- *  6. Shuts down in a defined order on SIGINT, SIGTERM, or emergency stop.
- *
- * Platform-specific code is kept minimal here; hotkey registration is
- * Win32-specific and guarded accordingly.
+ * Production responsibilities (§2, §3, §5, §9):
+ *   1. Creates the appropriate IInputBackend via BackendFactory.
+ *   2. Creates the InputRouter (starts in WAITING_FOR_SESSION, non-injecting).
+ *   3. Starts the secure local IpcServer (Named Pipe on Windows, private Unix socket on macOS/Linux).
+ *   4. Never falls back to TCP.
+ *   5. Propagates truthful backend and router outcomes for every IPC request.
+ *   6. Releases all held input on pause, disconnect, watchdog timeout, emergency stop, or shutdown.
  */
 
 #include "pipeline/IpcServer.hpp"
@@ -22,15 +19,17 @@
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
-#include <string>
 #include <memory>
+#include <string>
 
-// Win32 hotkey registration
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
     #define NOMINMAX
     #include <windows.h>
+#else
+    #include <time.h>
 #endif
 
 static std::atomic<bool> g_running{true};
@@ -46,140 +45,71 @@ namespace {
 }
 #endif
 
-int main() {
+int main(int argc, char* argv[]) {
+    std::string custom_endpoint;
+    bool allow_xwayland = false;
+    int64_t watchdog_ms = gestureflow::pipeline::IpcServer::DEFAULT_WATCHDOG_MS;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
+            custom_endpoint = argv[++i];
+        } else if (std::strcmp(argv[i], "--allow-xwayland") == 0) {
+            allow_xwayland = true;
+        } else if (std::strcmp(argv[i], "--watchdog-ms") == 0 && i + 1 < argc) {
+            watchdog_ms = std::atoll(argv[++i]);
+        }
+    }
+
     std::cout << "[GestureFlow Engine] Starting up...\n";
     std::signal(SIGINT,  signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // ── 1. Create backend and router ─────────────────────────────────────────
-    auto sel = gestureflow::platform::create_backend();
+    // ── 1. Create backend and router (starts in WAITING_FOR_SESSION, paused) ──
+    gestureflow::platform::BackendOptions bopts;
+    bopts.allow_xwayland = allow_xwayland;
+    auto sel = gestureflow::platform::create_backend(bopts);
     if (sel.kind == gestureflow::platform::BackendKind::Unknown) {
-        std::cerr << "[GestureFlow Engine] No usable input backend. "
-                  << "Engine cannot start in full mode.\n"
+        std::cerr << "[GestureFlow Engine] No usable input backend.\n"
                   << "Reason: " << sel.reason << "\n"
-                  << "Engine will accept connections but reject all input commands.\n";
+                  << "Engine will accept status/handshake connections and report backend_ready=false.\n";
     }
 
-    // InputRouter takes ownership of the backend.
-    gestureflow::pipeline::InputRouter router(std::move(sel.backend));
+    gestureflow::pipeline::InputRouter router(
+        std::move(sel.backend),
+        gestureflow::platform::backend_kind_name(sel.kind),
+        sel.reason
+    );
 
     // ── 2. Register Win32 hotkeys (if available) ──────────────────────────────
+#if defined(_WIN32)
     bool pause_hotkey_registered = false;
     bool stop_hotkey_registered  = false;
-
-#if defined(_WIN32)
     if (router.backend_ready()) {
         pause_hotkey_registered =
             RegisterHotKey(nullptr, HOTKEY_PAUSE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'G') != 0;
         stop_hotkey_registered =
             RegisterHotKey(nullptr, HOTKEY_STOP,  MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'Q') != 0;
     }
-    if (!pause_hotkey_registered) {
-        std::cerr << "[GestureFlow Engine] Warning: Ctrl+Shift+G could not be registered.\n";
-    }
-    if (!stop_hotkey_registered) {
-        std::cerr << "[GestureFlow Engine] Warning: Ctrl+Shift+Q could not be registered. "
-                     "Use Ctrl+C to stop.\n";
-    }
-#else
-    std::cout << "[GestureFlow Engine] Note: global hotkeys are Win32-only. "
-                 "Use Ctrl+C or the UI stop control.\n";
 #endif
 
-    // ── 3. Start IPC server ───────────────────────────────────────────────────
-    // Primary: named pipe (Windows) or Unix socket.
-    // Fallback: legacy TCP on port 7878 for the old Python client.
-    gestureflow::pipeline::IpcServerCallbacks cbs;
+    // ── 3. Start secure local IPC server (no TCP fallback) ────────────────────
+    gestureflow::pipeline::IpcServer ipc_server(
+        router,
+        custom_endpoint,
+        []() { g_running.store(false); }
+    );
+    ipc_server.set_watchdog_timeout_ms(watchdog_ms);
 
-    // Legacy path: flat GestureEvent JSON from old Python client
-    cbs.on_gesture_event = [&router](gestureflow::gesture::GestureEvent event) {
-        router.route(event);
-    };
-
-    // Release-all path: triggered on client disconnect or heartbeat timeout
-    cbs.on_release_all = [&router]() {
-        router.set_enabled(false);
-        router.set_enabled(true);
-    };
-
-    // New versioned message path
-    cbs.on_message = [&router](const gestureflow::protocol::MessageEnvelope& env) {
-        using Type = gestureflow::protocol::MessageType;
-        using namespace gestureflow::platform;
-
-        if (!router.backend_ready()) return;
-
-        switch (env.type) {
-            case Type::PointerMove:
-                router.route_move({env.pointer_move.display_id,
-                                   env.pointer_move.x,
-                                   env.pointer_move.y});
-                break;
-            case Type::ButtonSet: {
-                MouseButton btn = MouseButton::Left;
-                if (env.button_set.button == "right")  btn = MouseButton::Right;
-                if (env.button_set.button == "middle") btn = MouseButton::Middle;
-                router.route_button(btn, env.button_set.down);
-                break;
-            }
-            case Type::Scroll:
-                router.route_scroll(env.scroll.horizontal, env.scroll.vertical);
-                break;
-            case Type::KeyChord: {
-                using namespace gestureflow::platform;
-                // Map string key names to SemanticKey
-                auto parse_key = [](const std::string& s) -> SemanticKey {
-                    if (s == "VirtualDesktopNext") return SemanticKey::VirtualDesktopNext;
-                    if (s == "VirtualDesktopPrev") return SemanticKey::VirtualDesktopPrev;
-                    if (s == "WindowSwitcher")     return SemanticKey::WindowSwitcher;
-                    if (s == "ShowDesktop")        return SemanticKey::ShowDesktop;
-                    if (s == "TaskView")           return SemanticKey::TaskView;
-                    if (s == "WindowClose")        return SemanticKey::WindowClose;
-                    if (s == "Screenshot")         return SemanticKey::Screenshot;
-                    if (s == "VolumeUp")           return SemanticKey::VolumeUp;
-                    if (s == "VolumeDown")         return SemanticKey::VolumeDown;
-                    if (s == "VolumeMute")         return SemanticKey::VolumeMute;
-                    if (s == "MediaPlayPause")     return SemanticKey::MediaPlayPause;
-                    if (s == "MediaNext")          return SemanticKey::MediaNext;
-                    if (s == "MediaPrev")          return SemanticKey::MediaPrev;
-                    return SemanticKey::Escape; // safe fallback
-                };
-                KeyAction ka{};
-                ka.key  = parse_key(env.key_chord.key);
-                ka.down = true;
-                // Modifiers
-                for (const auto& ms : env.key_chord.modifiers) {
-                    ka.modifiers.push_back(parse_key(ms));
-                }
-                router.route_key(ka);
-                break;
-            }
-            case Type::InputReleaseAll:
-                router.set_enabled(false);
-                router.set_enabled(true);
-                break;
-            case Type::ControlPause:
-                router.set_enabled(false);
-                break;
-            case Type::ControlResume:
-                router.set_enabled(true);
-                break;
-            case Type::Heartbeat:
-                break;  // watchdog resets in the listener
-            default:
-                break;
-        }
-    };
-
-    gestureflow::pipeline::IpcServer ipc_server(cbs);
     if (!ipc_server.start()) {
-        std::cerr << "[GestureFlow Engine] Failed to start IPC server.\n";
-        router.set_enabled(false);
+        std::cerr << "[GestureFlow Engine] Failed to start secure local IPC server.\n";
+        router.shutdown();
         return 1;
     }
 
     std::cout << "[GestureFlow Engine] IPC endpoint: " << ipc_server.endpoint() << "\n";
-    std::cout << "[GestureFlow Engine] Ready.\n";
+    std::cout << "[GestureFlow Engine] Ready (state="
+              << gestureflow::pipeline::session_state_str(router.session_state()) << ").\n";
+    std::cout.flush();
 
     // ── 4. Main event loop ────────────────────────────────────────────────────
     while (g_running.load()) {
@@ -196,12 +126,16 @@ int main() {
                 continue;
             }
             if (message.wParam == HOTKEY_PAUSE) {
-                const bool was_enabled = router.is_enabled();
-                router.set_enabled(!was_enabled);
+                if (router.is_enabled()) {
+                    router.pause_session();
+                } else {
+                    router.resume_session();
+                }
                 std::cout << "[GestureFlow Engine] "
                           << (router.is_enabled() ? "RESUMED" : "PAUSED") << "\n";
             } else if (message.wParam == HOTKEY_STOP) {
                 std::cout << "[GestureFlow Engine] Emergency stop triggered.\n";
+                router.emergency_stop();
                 g_running.store(false);
                 break;
             }
@@ -213,9 +147,9 @@ int main() {
 #endif
     }
 
-    // ── 5. Shutdown ───────────────────────────────────────────────────────────
+    // ── 5. Orderly Shutdown ───────────────────────────────────────────────────
     std::cout << "[GestureFlow Engine] Shutting down...\n";
-    router.set_enabled(false);
+    router.shutdown();
     ipc_server.stop();
 
 #if defined(_WIN32)

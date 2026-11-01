@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "platform/Types.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -19,25 +20,34 @@
 namespace gestureflow {
 namespace protocol {
 
-/// Supported message types (§7.2 table)
+/// Supported message types (§7.2 table + bidirectional response/telemetry types)
 enum class MessageType : uint8_t {
     Unknown         = 0,
     SessionHello    = 1,   // "session.hello"
     SessionReady    = 2,   // "session.ready"
-    PointerMove     = 3,   // "pointer.move"
-    ButtonSet       = 4,   // "button.set"
-    Scroll          = 5,   // "scroll"
-    KeyChord        = 6,   // "key.chord"
-    InputReleaseAll = 7,   // "input.release_all"
-    ControlPause    = 8,   // "control.pause"
-    ControlResume   = 9,   // "control.resume"
-    Heartbeat       = 10,  // "health.heartbeat"
-    HealthStatus    = 11,  // "health.status"
+    SessionReject   = 3,   // "session.reject"
+    PointerMove     = 4,   // "pointer.move"
+    ButtonSet       = 5,   // "button.set"
+    Scroll          = 6,   // "scroll"
+    KeyChord        = 7,   // "key.chord"
+    KeySet          = 8,   // "key.set"
+    InputReleaseAll = 9,   // "input.release_all"
+    ControlPause    = 10,  // "control.pause"
+    ControlResume   = 11,  // "control.resume"
+    Heartbeat       = 12,  // "health.heartbeat"
+    HealthStatus    = 13,  // "health.status"
+    DisplayQuery    = 14,  // "display.query"
+    DisplayInfo     = 15,  // "display.info"
+    CursorQuery     = 16,  // "cursor.query"
+    CursorInfo      = 17,  // "cursor.info"
+    SessionShutdown = 18,  // "session.shutdown"
+    Ack             = 19,  // "ack"
+    Error           = 20,  // "error"
     // Legacy gesture event (backwards compat with old Python IPC client)
-    GestureEvent    = 100, // "gesture_event" (v0 flat JSON — to be deprecated)
+    GestureEvent    = 100, // "gesture_event" (v0 flat JSON)
 };
 
-static constexpr int PROTOCOL_VERSION = 1;
+static constexpr int    PROTOCOL_VERSION  = 1;
 static constexpr size_t MAX_MESSAGE_BYTES = 8192;
 
 /// Parse a "type" string from JSON into a MessageType enum.
@@ -48,16 +58,22 @@ const char* message_type_str(MessageType t) noexcept;
 
 // ─── Payload structs (populated after parsing the outer envelope) ─────────────
 
+struct SessionHelloPayload {
+    std::string client           = "python-interaction-layer";
+    int         protocol_version = PROTOCOL_VERSION;
+};
+
 struct PointerMovePayload {
-    std::string display_id  = "primary";
-    double      x           = 0.0;   // normalized [0,1]
-    double      y           = 0.0;
-    std::string source;              // "hand", "gaze", etc.
+    std::string display_id = "primary";
+    double      x          = 0.0;   // normalized [0,1]
+    double      y          = 0.0;
+    std::string source;             // "hand", "gaze", etc.
 };
 
 struct ButtonSetPayload {
-    std::string button;  // "left", "right", "middle"
-    bool        down    = false;
+    std::string           button;   // "left", "right", "middle"
+    platform::MouseButton parsed_button = platform::MouseButton::Left;
+    bool                  down          = false;
 };
 
 struct ScrollPayload {
@@ -66,8 +82,12 @@ struct ScrollPayload {
 };
 
 struct KeyChordPayload {
-    std::string key;                   // semantic key name
-    std::vector<std::string> modifiers; // modifier semantic names
+    std::string                        key;                   // semantic key name
+    std::vector<std::string>           modifiers;             // modifier semantic names
+    platform::SemanticKey              parsed_key = platform::SemanticKey::Escape;
+    std::vector<platform::SemanticKey> parsed_modifiers;
+    bool                               down       = true;     // used by key.set
+    bool                               atomic     = true;     // true for key.chord, false for key.set
 };
 
 /// The fully-parsed envelope. 'type' tells which payload field is valid.
@@ -77,13 +97,14 @@ struct MessageEnvelope {
     int64_t     sequence         = 0;
     MessageType type             = MessageType::Unknown;
 
-    // At most one payload is populated depending on type:
-    PointerMovePayload pointer_move;
-    ButtonSetPayload   button_set;
-    ScrollPayload      scroll;
-    KeyChordPayload    key_chord;
+    // Populated depending on type:
+    SessionHelloPayload session_hello;
+    PointerMovePayload  pointer_move;
+    ButtonSetPayload    button_set;
+    ScrollPayload       scroll;
+    KeyChordPayload     key_chord;
 
-    // Raw JSON (for legacy gesture_event type)
+    // Raw JSON (for legacy gesture_event type or inspection)
     std::string raw_json;
 };
 

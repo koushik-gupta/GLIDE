@@ -1,28 +1,21 @@
 /**
  * @file InputRouter.cpp
- * @brief Routes gesture events to OS actions with full safety engine.
+ * @brief Routes gesture events and versioned IPC commands to OS actions with full safety engine.
  *
- * Now uses IInputBackend for all native input — no OS-specific code here.
- *
- * The 5-layer safety pipeline is preserved:
- *    1. CONFIDENCE GUARD  — drop if confidence < 0.70
- *    2. DWELL TIMER       — require ≥3 consecutive frames of same gesture
- *    3. HYSTERESIS        — A→B requires A→NONE→B
- *    4. STATE MACHINE     — dispatch based on current RouterState
- *    5. CLICK COOLDOWN    — suppress click for 400ms after last click
- *
- * Coordinate system: the router now works in normalized [0.0, 1.0] space.
- * Platform pixels are only used inside the backend implementations.
- * The baseline cursor is stored as normalized coordinates; delta is applied
- * in normalized space and sent to the backend as a PointerTarget.
+ * Implements:
+ *   - Authoritative SessionState safety state machine (starts non-injecting)
+ *   - Common validation boundary for all versioned IPC operations
+ *   - Central tracking of held buttons and keys with deterministic release_all
+ *   - Structured Result<void> propagation from native backend to IPC caller
+ *   - Preserved 5-layer gesture safety pipeline for legacy GestureEvent routing
  */
 
 #include "pipeline/InputRouter.hpp"
 #include "platform/BackendFactory.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <utility>
 
@@ -34,40 +27,538 @@ using GestureEvent = gesture::GestureEvent;
 using namespace platform;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Constructors
+// Constructors / Destructor
 // ─────────────────────────────────────────────────────────────────────────────
 
-InputRouter::InputRouter(std::unique_ptr<IInputBackend> backend)
+InputRouter::InputRouter(
+    std::unique_ptr<IInputBackend> backend,
+    std::string backend_name,
+    std::string backend_reason
+)
     : m_backend(std::move(backend))
+    , m_backend_name(std::move(backend_name))
+    , m_backend_reason(std::move(backend_reason))
     , m_smoother(std::make_unique<utils::SmoothingFilter>(30.0, 1.0, 0.007))
+    , m_enabled(false)
+    , m_session_state(SessionState::WAITING_FOR_SESSION)
 {
     if (m_backend) {
-        // Fetch initial screen dimensions from the backend
         auto disp = m_backend->displays();
         if (disp.is_ok() && !disp.value().empty()) {
             m_screen_w = disp.value().front().width;
             m_screen_h = disp.value().front().height;
         }
+    } else {
+        m_session_state = SessionState::ERROR;
+        if (m_backend_reason.empty()) {
+            m_backend_reason = "No input backend provided";
+        }
     }
 }
 
 InputRouter::InputRouter()
-    : InputRouter([]() -> std::unique_ptr<IInputBackend> {
-        auto sel = platform::create_backend();
-        return std::move(sel.backend);
-    }())
-{}
-
-InputRouter::~InputRouter() {
-    // NOTE: Cannot hold m_mutex here — release_all itself is mutex-free
-    // since it copies state under the mutex then releases without holding it.
+    : m_smoother(std::make_unique<utils::SmoothingFilter>(30.0, 1.0, 0.007))
+    , m_enabled(false)
+    , m_session_state(SessionState::WAITING_FOR_SESSION)
+{
+    auto sel = platform::create_backend();
+    m_backend        = std::move(sel.backend);
+    m_backend_name   = platform::backend_kind_name(sel.kind);
+    m_backend_reason = sel.reason;
     if (m_backend) {
-        m_backend->release_all();
+        auto disp = m_backend->displays();
+        if (disp.is_ok() && !disp.value().empty()) {
+            m_screen_w = disp.value().front().width;
+            m_screen_h = disp.value().front().height;
+        }
+    } else {
+        m_session_state = SessionState::ERROR;
     }
 }
 
+InputRouter::~InputRouter() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    release_all_locked();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Public Interface
+// Session & Safety State Machine (§3)
+// ─────────────────────────────────────────────────────────────────────────────
+
+SessionState InputRouter::session_state() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_session_state;
+}
+
+std::string InputRouter::active_session_id() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_active_session_id;
+}
+
+Result<void> InputRouter::begin_session(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (m_emergency_stopped || m_session_state == SessionState::STOPPED) {
+        return Result<void>::fail("Engine has been stopped", ResultStatus::EMERGENCY_STOPPED);
+    }
+    if (session_id.empty() || session_id.size() > 128) {
+        return Result<void>::fail("Invalid session_id", ResultStatus::INVALID_SESSION);
+    }
+    if (m_invalidated_sessions.count(session_id) > 0) {
+        return Result<void>::fail(
+            "Session ID '" + session_id + "' was previously invalidated; reconnect requires a new session_id",
+            ResultStatus::INVALID_SESSION
+        );
+    }
+
+    // If replacing an existing session, mark the old one invalidated and release all held state
+    if (!m_active_session_id.empty() && m_active_session_id != session_id) {
+        m_invalidated_sessions.insert(m_active_session_id);
+    }
+
+    release_all_locked();
+    reset_safety_state();
+    m_command_timestamps.clear();
+
+    m_active_session_id = session_id;
+    m_enabled           = false;
+    m_session_state     = SessionState::SESSION_READY_PAUSED;
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::resume_session(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (m_emergency_stopped || m_session_state == SessionState::STOPPED) {
+        return Result<void>::fail("Engine is stopped; cannot resume", ResultStatus::EMERGENCY_STOPPED);
+    }
+    if (m_session_state == SessionState::WAITING_FOR_SESSION ||
+        m_session_state == SessionState::DISCONNECTED ||
+        m_session_state == SessionState::WATCHDOG_TRIGGERED) {
+        return Result<void>::fail(
+            std::string("Cannot resume from state ") + session_state_str(m_session_state)
+            + "; an active session handshake is required first",
+            ResultStatus::INVALID_SESSION
+        );
+    }
+    if (!session_id.empty() && session_id != m_active_session_id) {
+        return Result<void>::fail(
+            "Session ID mismatch on resume",
+            ResultStatus::INVALID_SESSION
+        );
+    }
+    if (!m_backend || m_backend->capabilities().empty() || !m_backend->has(BackendCapability::PointerMove)) {
+        m_enabled = false;
+        return Result<void>::fail(
+            "Backend is not ready or lacks required permissions",
+            ResultStatus::PERMISSION_DENIED
+        );
+    }
+
+    auto rel = release_all_locked();
+    if (rel.is_error()) {
+        m_enabled = false;
+        return Result<void>::fail(
+            "Cannot resume because release_all failed: " + rel.error().message,
+            ResultStatus::BACKEND_FAILURE
+        );
+    }
+
+    m_is_dragging   = false;
+    reset_safety_state();
+    m_enabled       = true;
+    m_session_state = SessionState::SESSION_ACTIVE;
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::pause_session(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!session_id.empty() && !m_active_session_id.empty() && session_id != m_active_session_id) {
+        return Result<void>::fail("Session ID mismatch on pause", ResultStatus::INVALID_SESSION);
+    }
+
+    auto rel = release_all_locked();
+    m_is_dragging = false;
+    m_enabled     = false;
+    reset_safety_state();
+
+    if (m_session_state == SessionState::SESSION_ACTIVE) {
+        m_session_state = SessionState::SESSION_READY_PAUSED;
+    }
+    return rel;
+}
+
+Result<void> InputRouter::on_disconnect(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!session_id.empty()) {
+        m_invalidated_sessions.insert(session_id);
+    }
+    if (!m_active_session_id.empty()) {
+        m_invalidated_sessions.insert(m_active_session_id);
+        m_active_session_id.clear();
+    }
+
+    auto rel = release_all_locked();
+    m_is_dragging = false;
+    m_enabled     = false;
+    reset_safety_state();
+    m_command_timestamps.clear();
+
+    if (!m_emergency_stopped && m_session_state != SessionState::STOPPED) {
+        m_session_state = SessionState::DISCONNECTED;
+    }
+    return rel;
+}
+
+Result<void> InputRouter::on_watchdog_timeout(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!session_id.empty()) {
+        m_invalidated_sessions.insert(session_id);
+    }
+    if (!m_active_session_id.empty()) {
+        m_invalidated_sessions.insert(m_active_session_id);
+        m_active_session_id.clear();
+    }
+
+    auto rel = release_all_locked();
+    m_is_dragging = false;
+    m_enabled     = false;
+    reset_safety_state();
+    m_command_timestamps.clear();
+
+    if (!m_emergency_stopped && m_session_state != SessionState::STOPPED) {
+        m_session_state = SessionState::WATCHDOG_TRIGGERED;
+    }
+    return rel;
+}
+
+Result<void> InputRouter::emergency_stop() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!m_active_session_id.empty()) {
+        m_invalidated_sessions.insert(m_active_session_id);
+        m_active_session_id.clear();
+    }
+    m_emergency_stopped = true;
+    m_enabled           = false;
+    m_is_dragging       = false;
+    m_session_state     = SessionState::STOPPED;
+    reset_safety_state();
+    return release_all_locked();
+}
+
+Result<void> InputRouter::shutdown() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!m_active_session_id.empty()) {
+        m_invalidated_sessions.insert(m_active_session_id);
+        m_active_session_id.clear();
+    }
+    m_enabled       = false;
+    m_is_dragging   = false;
+    m_session_state = SessionState::STOPPED;
+    reset_safety_state();
+
+    auto rel = release_all_locked();
+    if (m_backend) {
+        auto sh = m_backend->shutdown();
+        if (sh.is_error() && rel.is_ok()) {
+            return sh;
+        }
+    }
+    return rel;
+}
+
+Result<void> InputRouter::release_all() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return release_all_locked();
+}
+
+Result<void> InputRouter::release_all_locked() noexcept {
+    if (!m_backend) {
+        m_held_buttons.clear();
+        m_held_keys.clear();
+        m_is_dragging = false;
+        return Result<void>::ok();
+    }
+
+    // Release router-tracked buttons in deterministic order
+    for (MouseButton btn : m_held_buttons) {
+        m_backend->set_button(btn, false);
+    }
+    m_held_buttons.clear();
+
+    // Release router-tracked keys in reverse press order
+    for (auto it = m_held_keys.rbegin(); it != m_held_keys.rend(); ++it) {
+        m_backend->key_action({*it, {}, false, false});
+    }
+    m_held_keys.clear();
+    m_is_dragging = false;
+
+    return m_backend->release_all();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Common Native Validation Boundary (§6)
+// ─────────────────────────────────────────────────────────────────────────────
+
+bool InputRouter::is_valid_display_locked(const std::string& display_id) {
+    if (display_id == "primary" || display_id == "virtual") {
+        return true;
+    }
+    if (display_id.empty() || !m_backend) {
+        return false;
+    }
+    auto disp = m_backend->displays();
+    if (disp.is_error()) {
+        return false;
+    }
+    for (const auto& d : disp.value()) {
+        if (d.id == display_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Result<void> InputRouter::validate_common_locked(
+    const std::string& session_id,
+    BackendCapability required_cap,
+    bool count_rate_limit
+) {
+    if (m_emergency_stopped || m_session_state == SessionState::STOPPED) {
+        return Result<void>::fail("Engine is stopped", ResultStatus::EMERGENCY_STOPPED);
+    }
+
+    if (!session_id.empty()) {
+        if (m_invalidated_sessions.count(session_id) > 0) {
+            return Result<void>::fail("Session ID has been invalidated", ResultStatus::INVALID_SESSION);
+        }
+        if (m_active_session_id.empty() || session_id != m_active_session_id) {
+            return Result<void>::fail("Session ID does not match active session", ResultStatus::INVALID_SESSION);
+        }
+    } else if (m_session_state == SessionState::DISCONNECTED ||
+               m_session_state == SessionState::WATCHDOG_TRIGGERED) {
+        return Result<void>::fail("Session is disconnected or timed out", ResultStatus::INVALID_SESSION);
+    }
+
+    if (!m_enabled || m_session_state != SessionState::SESSION_ACTIVE) {
+        return Result<void>::fail(
+            std::string("Input is paused (state=") + session_state_str(m_session_state) + ")",
+            ResultStatus::PAUSED
+        );
+    }
+
+    if (!m_backend) {
+        return Result<void>::fail("No input backend available", ResultStatus::PERMISSION_DENIED);
+    }
+
+    auto caps = m_backend->capabilities();
+    if (caps.empty()) {
+        return Result<void>::fail("Backend has no granted capabilities (permission denied)", ResultStatus::PERMISSION_DENIED);
+    }
+
+    bool has_cap = false;
+    for (BackendCapability c : caps) {
+        if (c == required_cap) {
+            has_cap = true;
+            break;
+        }
+    }
+    if (!has_cap) {
+        return Result<void>::fail(
+            std::string("Unsupported capability: ") + capability_name(required_cap),
+            ResultStatus::UNSUPPORTED_CAPABILITY
+        );
+    }
+
+    if (count_rate_limit && m_max_events_per_sec > 0) {
+        const int64_t now = current_time_ms();
+        while (!m_command_timestamps.empty() && (now - m_command_timestamps.front()) >= 1000) {
+            m_command_timestamps.pop_front();
+        }
+        if (m_command_timestamps.size() >= m_max_events_per_sec) {
+            return Result<void>::fail("Input command rate limit exceeded", ResultStatus::RATE_LIMITED);
+        }
+        m_command_timestamps.push_back(now);
+    }
+
+    return Result<void>::ok();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Versioned IPC Routing (§5, §6)
+// ─────────────────────────────────────────────────────────────────────────────
+
+Result<void> InputRouter::route_move(const PointerTarget& target, const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto valid = validate_common_locked(session_id, BackendCapability::PointerMove);
+    if (valid.is_error()) return valid;
+
+    if (!std::isfinite(target.normalized_x) || !std::isfinite(target.normalized_y) ||
+        target.normalized_x < 0.0 || target.normalized_x > 1.0 ||
+        target.normalized_y < 0.0 || target.normalized_y > 1.0) {
+        return Result<void>::fail(
+            "Pointer coordinates must be finite numbers in [0.0, 1.0]",
+            ResultStatus::INVALID_REQUEST
+        );
+    }
+
+    const std::string disp_id = target.display_id.empty() ? "primary" : target.display_id;
+    if (!is_valid_display_locked(disp_id)) {
+        return Result<void>::fail(
+            "Unknown display_id '" + disp_id + "'",
+            ResultStatus::INVALID_REQUEST
+        );
+    }
+
+    auto res = m_backend->move_to({disp_id, target.normalized_x, target.normalized_y});
+    if (res.is_error()) {
+        return Result<void>::fail(res.error().message, res.status());
+    }
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::route_move_by(double dx, double dy, const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto valid = validate_common_locked(session_id, BackendCapability::PointerMove);
+    if (valid.is_error()) return valid;
+
+    if (!std::isfinite(dx) || !std::isfinite(dy)) {
+        return Result<void>::fail("Relative movement deltas must be finite", ResultStatus::INVALID_REQUEST);
+    }
+
+    auto res = m_backend->move_by(dx, dy);
+    if (res.is_error()) {
+        return Result<void>::fail(res.error().message, res.status());
+    }
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::route_button(MouseButton btn, bool down, const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    BackendCapability cap = BackendCapability::LeftButton;
+    switch (btn) {
+        case MouseButton::Left:   cap = BackendCapability::LeftButton;   break;
+        case MouseButton::Right:  cap = BackendCapability::RightButton;  break;
+        case MouseButton::Middle: cap = BackendCapability::MiddleButton; break;
+        default:
+            return Result<void>::fail("Unsupported mouse button", ResultStatus::INVALID_REQUEST);
+    }
+
+    auto valid = validate_common_locked(session_id, cap);
+    if (valid.is_error()) return valid;
+
+    auto res = m_backend->set_button(btn, down);
+    if (res.is_error()) {
+        return Result<void>::fail(res.error().message, res.status());
+    }
+
+    auto it = std::find(m_held_buttons.begin(), m_held_buttons.end(), btn);
+    if (down) {
+        if (it == m_held_buttons.end()) {
+            m_held_buttons.push_back(btn);
+        }
+    } else {
+        if (it != m_held_buttons.end()) {
+            m_held_buttons.erase(it);
+        }
+    }
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::route_scroll(double horizontal, double vertical, const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!std::isfinite(horizontal) || !std::isfinite(vertical)) {
+        return Result<void>::fail("Scroll values must be finite numbers", ResultStatus::INVALID_REQUEST);
+    }
+    if (std::abs(horizontal) > MAX_SCROLL_MAGNITUDE || std::abs(vertical) > MAX_SCROLL_MAGNITUDE) {
+        return Result<void>::fail("Scroll magnitude exceeds [-10.0, 10.0] bounds", ResultStatus::INVALID_REQUEST);
+    }
+
+    BackendCapability cap = (horizontal != 0.0 && vertical == 0.0)
+        ? BackendCapability::HorizontalScroll
+        : BackendCapability::VerticalScroll;
+
+    auto valid = validate_common_locked(session_id, cap);
+    if (valid.is_error()) return valid;
+
+    if (horizontal != 0.0 && !m_backend->has(BackendCapability::HorizontalScroll)) {
+        return Result<void>::fail("HorizontalScroll capability not supported", ResultStatus::UNSUPPORTED_CAPABILITY);
+    }
+    if (vertical != 0.0 && !m_backend->has(BackendCapability::VerticalScroll)) {
+        return Result<void>::fail("VerticalScroll capability not supported", ResultStatus::UNSUPPORTED_CAPABILITY);
+    }
+
+    auto res = m_backend->scroll(horizontal, vertical);
+    if (res.is_error()) {
+        return Result<void>::fail(res.error().message, res.status());
+    }
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::route_key(const KeyAction& action, const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto valid = validate_common_locked(session_id, BackendCapability::KeyboardInput);
+    if (valid.is_error()) return valid;
+
+    if (!is_valid_semantic_key(action.key)) {
+        return Result<void>::fail("Invalid semantic key", ResultStatus::INVALID_REQUEST);
+    }
+
+    std::unordered_set<uint16_t> seen_mods;
+    for (SemanticKey mod : action.modifiers) {
+        if (!is_modifier_key(mod)) {
+            return Result<void>::fail("Non-modifier key inside modifiers list", ResultStatus::INVALID_REQUEST);
+        }
+        if (!seen_mods.insert(static_cast<uint16_t>(mod)).second) {
+            return Result<void>::fail("Duplicate modifier key in chord", ResultStatus::INVALID_REQUEST);
+        }
+    }
+
+    auto res = m_backend->key_action(action);
+    if (res.is_error()) {
+        return Result<void>::fail(res.error().message, res.status());
+    }
+
+    if (!action.atomic_chord) {
+        auto track_key = [&](SemanticKey k, bool is_down) {
+            auto it = std::find(m_held_keys.begin(), m_held_keys.end(), k);
+            if (is_down) {
+                if (it == m_held_keys.end()) m_held_keys.push_back(k);
+            } else {
+                if (it != m_held_keys.end()) m_held_keys.erase(it);
+            }
+        };
+        for (SemanticKey mod : action.modifiers) {
+            track_key(mod, action.down);
+        }
+        track_key(action.key, action.down);
+    }
+
+    return Result<void>::ok();
+}
+
+Result<void> InputRouter::route_release_all(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!session_id.empty() && !m_active_session_id.empty() && session_id != m_active_session_id) {
+        return Result<void>::fail("Session ID mismatch on release_all", ResultStatus::INVALID_SESSION);
+    }
+
+    return release_all_locked();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Queries & Telemetry
 // ─────────────────────────────────────────────────────────────────────────────
 
 bool InputRouter::backend_ready() const {
@@ -76,56 +567,51 @@ bool InputRouter::backend_ready() const {
     return m_backend->has(BackendCapability::PointerMove);
 }
 
-void InputRouter::route(const GestureEvent& event) {
+std::string InputRouter::backend_name() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_enabled || !m_backend) return;
+    return m_backend_name;
+}
 
-    if (m_state != RouterState::INACTIVE) {
-        if (m_session_start_ms == 0) {
-            m_session_start_ms = current_time_ms();
-        } else if (!m_session_warned
-                   && current_time_ms() - m_session_start_ms >= SESSION_WARN_MS) {
-            m_session_warned = true;
-            std::cout << "[InputRouter] WARNING: 10 minutes of active use. "
-                      << "Consider resting your arm.\n";
-        }
+std::string InputRouter::backend_reason() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_backend_reason;
+}
+
+BackendCapabilities InputRouter::capabilities() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_backend) return {};
+    return m_backend->capabilities();
+}
+
+Result<std::vector<DisplayInfo>> InputRouter::displays() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_backend) {
+        return Result<std::vector<DisplayInfo>>::fail("No input backend", ResultStatus::PERMISSION_DENIED);
     }
+    return m_backend->displays();
+}
 
-    GestureType after_confidence = apply_confidence_guard(event);
-    if (!std::isfinite(event.cursor_x) || !std::isfinite(event.cursor_y)
-        || event.cursor_x < 0.0f || event.cursor_x > 1.0f
-        || event.cursor_y < 0.0f || event.cursor_y > 1.0f
-        || event.timestamp_ms <= 0) {
-        after_confidence = GestureType::NONE;
+Result<CursorTelemetry> InputRouter::query_cursor() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_backend) {
+        return Result<CursorTelemetry>::fail("No input backend", ResultStatus::PERMISSION_DENIED);
     }
-
-    const GestureType after_dwell = apply_dwell(after_confidence);
-    const GestureType stable      = apply_hysteresis(after_dwell);
-    if (stable != GestureType::PEACE_SIGN) {
-        m_peace_hold_start     = 0;
-        m_peace_rearm_required = false;
-    }
-    process_state_machine(stable, event);
+    return m_backend->query_cursor_telemetry();
 }
 
-// route_move / route_button / route_scroll — direct dispatch from versioned IPC
-void InputRouter::route_move(const platform::PointerTarget& target) {
+std::size_t InputRouter::held_buttons_count() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_enabled || !m_backend) return;
-    m_backend->move_to(target);
+    return m_held_buttons.size();
 }
 
-void InputRouter::route_button(platform::MouseButton btn, bool down) {
+std::size_t InputRouter::held_keys_count() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_enabled || !m_backend) return;
-    m_backend->set_button(btn, down);
+    return m_held_keys.size();
 }
 
-void InputRouter::route_scroll(double horizontal, double vertical) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_enabled || !m_backend) return;
-    m_backend->scroll(horizontal, vertical);
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// Legacy / Direct Enable Interface
+// ─────────────────────────────────────────────────────────────────────────────
 
 void InputRouter::route_key(const platform::KeyAction& action) {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -135,7 +621,7 @@ void InputRouter::route_key(const platform::KeyAction& action) {
 
 bool InputRouter::is_enabled() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_enabled;
+    return m_enabled && m_session_state == SessionState::SESSION_ACTIVE;
 }
 
 RouterState InputRouter::get_state() const {
@@ -149,28 +635,51 @@ void InputRouter::set_sensitivity(float sensitivity) {
     m_sensitivity = std::clamp(sensitivity, 0.1f, 5.0f);
 }
 
+void InputRouter::set_rate_limit(std::size_t max_events_per_second) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_max_events_per_sec = max_events_per_second;
+}
+
 void InputRouter::set_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    if (!m_backend) { m_enabled = false; return; }
+    if (!m_backend) {
+        m_enabled = false;
+        return;
+    }
 
     if (enabled) {
-        auto r1 = m_backend->release_all();
+        if (m_emergency_stopped || m_session_state == SessionState::STOPPED ||
+            m_session_state == SessionState::DISCONNECTED ||
+            m_session_state == SessionState::WATCHDOG_TRIGGERED) {
+            std::cerr << "[InputRouter] Refusing set_enabled(true) in state "
+                      << session_state_str(m_session_state) << "\n";
+            m_enabled = false;
+            return;
+        }
+        if (!m_backend->has(BackendCapability::PointerMove)) {
+            m_enabled = false;
+            return;
+        }
+        auto r1 = release_all_locked();
         if (r1.is_error()) {
             std::cerr << "[InputRouter] Cannot resume: " << r1.error().message << "\n";
             m_enabled = false;
             return;
         }
-        m_is_dragging = false;
+        m_is_dragging   = false;
         reset_safety_state();
-        m_enabled = true;
+        m_enabled       = true;
+        m_session_state = SessionState::SESSION_ACTIVE;
         return;
     }
 
-    m_backend->set_button(MouseButton::Left, false);
-    m_backend->release_all();
+    release_all_locked();
     m_is_dragging = false;
     m_enabled     = false;
+    if (m_session_state == SessionState::SESSION_ACTIVE) {
+        m_session_state = SessionState::SESSION_READY_PAUSED;
+    }
     reset_safety_state();
 }
 
@@ -198,6 +707,42 @@ void InputRouter::set_custom_gesture_handler(
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_custom_handler = std::move(handler);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Legacy GestureEvent Route
+// ─────────────────────────────────────────────────────────────────────────────
+
+void InputRouter::route(const GestureEvent& event) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_enabled || m_session_state != SessionState::SESSION_ACTIVE || !m_backend) return;
+
+    if (m_state != RouterState::INACTIVE) {
+        if (m_session_start_ms == 0) {
+            m_session_start_ms = current_time_ms();
+        } else if (!m_session_warned
+                   && current_time_ms() - m_session_start_ms >= SESSION_WARN_MS) {
+            m_session_warned = true;
+            std::cout << "[InputRouter] WARNING: 10 minutes of active use. "
+                      << "Consider resting your arm.\n";
+        }
+    }
+
+    GestureType after_confidence = apply_confidence_guard(event);
+    if (!std::isfinite(event.cursor_x) || !std::isfinite(event.cursor_y)
+        || event.cursor_x < 0.0f || event.cursor_x > 1.0f
+        || event.cursor_y < 0.0f || event.cursor_y > 1.0f
+        || event.timestamp_ms <= 0) {
+        after_confidence = GestureType::NONE;
+    }
+
+    const GestureType after_dwell = apply_dwell(after_confidence);
+    const GestureType stable      = apply_hysteresis(after_dwell);
+    if (stable != GestureType::PEACE_SIGN) {
+        m_peace_hold_start     = 0;
+        m_peace_rearm_required = false;
+    }
+    process_state_machine(stable, event);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -325,6 +870,9 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             if (!m_is_dragging && can_click_now()) {
                 auto r = m_backend->set_button(MouseButton::Left, true);
                 if (r.is_ok()) {
+                    if (std::find(m_held_buttons.begin(), m_held_buttons.end(), MouseButton::Left) == m_held_buttons.end()) {
+                        m_held_buttons.push_back(MouseButton::Left);
+                    }
                     m_is_dragging = true;
                     m_state       = RouterState::CLICKING;
                     std::cout << "[InputRouter] State: CLICKING (drag start)\n";
@@ -356,16 +904,16 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             m_state = RouterState::CLUTCH_RELEASED;
         } else if (stable == GestureType::THUMBS_UP) {
             if (can_click_now())
-                m_backend->key_action({SemanticKey::VolumeUp, {}, true});
+                m_backend->key_action({SemanticKey::VolumeUp, {}, true, true});
         } else if (stable == GestureType::THUMBS_DOWN) {
             if (can_click_now())
-                m_backend->key_action({SemanticKey::VolumeDown, {}, true});
+                m_backend->key_action({SemanticKey::VolumeDown, {}, true, true});
         } else if (stable == GestureType::THREE_FINGER_SWIPE) {
             if (can_click_now()) {
                 SemanticKey action = (raw.cursor_x > 0.5f)
                     ? SemanticKey::VirtualDesktopNext
                     : SemanticKey::VirtualDesktopPrev;
-                m_backend->key_action({action, {}, true});
+                m_backend->key_action({action, {}, true, true});
             }
         } else if (stable == GestureType::NONE) {
             m_is_tracking = false;
@@ -380,6 +928,7 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             if (m_is_dragging) {
                 auto r = m_backend->set_button(MouseButton::Left, false);
                 if (r.is_error()) break;
+                m_held_buttons.erase(std::remove(m_held_buttons.begin(), m_held_buttons.end(), MouseButton::Left), m_held_buttons.end());
                 m_is_dragging = false;
             }
             handle_peace_sign(raw);
@@ -389,6 +938,7 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             if (m_is_dragging) {
                 auto r = m_backend->set_button(MouseButton::Left, false);
                 if (r.is_error()) break;
+                m_held_buttons.erase(std::remove(m_held_buttons.begin(), m_held_buttons.end(), MouseButton::Left), m_held_buttons.end());
                 m_is_dragging = false;
                 std::cout << "[InputRouter] Drag released.\n";
             }
@@ -400,6 +950,7 @@ void InputRouter::process_state_machine(GestureType stable, const GestureEvent& 
             if (m_is_dragging) {
                 auto r = m_backend->set_button(MouseButton::Left, false);
                 if (r.is_error()) break;
+                m_held_buttons.erase(std::remove(m_held_buttons.begin(), m_held_buttons.end(), MouseButton::Left), m_held_buttons.end());
                 m_is_dragging = false;
             }
             handle_fist();
@@ -448,20 +999,16 @@ void InputRouter::handle_cursor_move(const GestureEvent& event) {
                        smooth_x, smooth_y, event.timestamp_ms);
 
     if (!m_is_tracking) {
-        // Clutch engaged: record baseline hand position and current cursor
         m_baseline_hand_x = smooth_x;
         m_baseline_hand_y = smooth_y;
 
-        // Get current cursor in normalized coordinates from the backend
         auto cur = m_backend->get_cursor_position();
         if (cur.is_error()) {
-            // Cannot establish baseline — retry next frame
             return;
         }
         m_baseline_cursor_nx = cur.value().normalized_x;
         m_baseline_cursor_ny = cur.value().normalized_y;
 
-        // Refresh screen dimensions
         auto disp = m_backend->displays();
         if (disp.is_ok() && !disp.value().empty()) {
             m_screen_w = disp.value().front().width;
@@ -469,19 +1016,15 @@ void InputRouter::handle_cursor_move(const GestureEvent& event) {
         }
 
         m_is_tracking = true;
-        return;  // Skip first frame to avoid micro-jump
+        return;
     }
 
-    // Clutch model: relative delta from re-entry baseline
     double delta_x = smooth_x - m_baseline_hand_x;
     double delta_y = smooth_y - m_baseline_hand_y;
 
-    // Scale delta to screen: hand moves in [0,1] normalized space,
-    // sensitivity × 2 gives reasonable screen coverage.
     double target_nx = m_baseline_cursor_nx + delta_x * m_sensitivity * 2.0;
     double target_ny = m_baseline_cursor_ny + delta_y * m_sensitivity * 2.0;
 
-    // Clamp to [0,1] — backend will also clamp, but belt-and-suspenders.
     target_nx = std::clamp(target_nx, 0.0, 1.0);
     target_ny = std::clamp(target_ny, 0.0, 1.0);
 
@@ -497,8 +1040,6 @@ void InputRouter::handle_scroll(const GestureEvent& event) {
 
     float dy = event.cursor_y - m_last_y;
     if (std::fabs(dy) > 0.005f) {
-        // Velocity-based: larger delta → bigger scroll
-        // The backend expects notch units; 1 notch = 1.0
         double scroll_v = std::clamp(-static_cast<double>(dy) * 10.0, -3.0, 3.0);
         if (scroll_v != 0.0) m_backend->scroll(0.0, scroll_v);
     }
@@ -530,6 +1071,7 @@ void InputRouter::handle_peace_sign(const GestureEvent& event) {
         if (m_is_dragging) {
             auto r = m_backend->set_button(MouseButton::Left, false);
             if (r.is_error()) return;
+            m_held_buttons.erase(std::remove(m_held_buttons.begin(), m_held_buttons.end(), MouseButton::Left), m_held_buttons.end());
             m_is_dragging = false;
         }
         m_state                = RouterState::INACTIVE;
@@ -547,6 +1089,7 @@ void InputRouter::handle_fist() {
     if (m_is_dragging) {
         auto r = m_backend->set_button(MouseButton::Left, false);
         if (r.is_error()) return;
+        m_held_buttons.erase(std::remove(m_held_buttons.begin(), m_held_buttons.end(), MouseButton::Left), m_held_buttons.end());
         m_is_dragging = false;
     }
     m_is_tracking = false;

@@ -1,31 +1,19 @@
 /**
  * @file tests/test_input_backend.cpp
- * @brief Contract tests for the IInputBackend abstraction using FakeBackend.
- *
- * These tests run on ALL platforms (Windows, macOS, Linux) using the
- * FakeBackend — they never move the physical mouse or require a desktop session.
- *
- * Covers:
- *   - Pointer movement and bounds validation
- *   - Button press/release accounting
- *   - Drag cancellation
- *   - Scroll validation
- *   - Key press/release accounting
- *   - Low-confidence and invalid events through InputRouter
- *   - IPC disconnect simulation (release_all)
- *   - Application shutdown
- *   - Backend initialization failure (permission_denied)
- *   - Emergency stop
- *   - Release-all clears all tracked state
- *   - Multi-display coordinate mapping
- *   - Unsupported backend and capability reporting
+ * @brief Comprehensive C++ unit & contract tests for FakeBackend, InputRouter,
+ *        SessionState safety machine, MessageParser, keyboard chords,
+ *        multi-display validation, and Linux Wayland/XWayland selection.
  */
 
 #include "platform/FakeBackend.hpp"
+#include "platform/BackendFactory.hpp"
 #include "pipeline/InputRouter.hpp"
+#include "pipeline/IpcServer.hpp"
+#include "protocol/MessageParser.hpp"
 #include "gesture/GestureEvent.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -34,6 +22,7 @@
 using namespace gestureflow;
 using namespace gestureflow::platform;
 using namespace gestureflow::pipeline;
+using namespace gestureflow::protocol;
 using namespace gestureflow::gesture;
 
 static int g_pass = 0;
@@ -60,30 +49,26 @@ static int g_fail = 0;
 static GestureEvent make_event(GestureType type, float x = 0.5f, float y = 0.5f,
                                float conf = 0.9f, int64_t ts = 1000) {
     GestureEvent ev{};
-    ev.type         = type;
-    ev.cursor_x     = x;
-    ev.cursor_y     = y;
-    ev.confidence   = conf;
-    ev.timestamp_ms = ts;
+    ev.type          = type;
+    ev.cursor_x      = x;
+    ev.cursor_y      = y;
+    ev.confidence    = conf;
+    ev.timestamp_ms  = ts;
     ev.is_right_hand = true;
     return ev;
 }
 
-// Activate the router from INACTIVE → ACTIVE using a PEACE_SIGN hold
 static void activate_router(InputRouter& router, FakeBackend& /*backend*/) {
-    // Peace sign must be held for ACTIVATE_HOLD_MS = 1000ms (3 dwell frames minimum)
-    // We feed 10 frames with increasing timestamps over 1100ms
+    router.begin_session("legacy-test-session");
+    router.resume_session("legacy-test-session");
     for (int i = 0; i < 10; ++i) {
         router.route(make_event(GestureType::PEACE_SIGN, 0.5f, 0.5f, 0.9f, 100 + i * 120));
     }
-    // After 1080ms, activation should have fired
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Test Groups
+// 1. FakeBackend direct API tests
 // ─────────────────────────────────────────────────────────────────────────────
-
-// ── 1. FakeBackend direct API tests ───────────────────────────────────────────
 
 void test_fake_backend_capabilities() {
     FakeBackend b;
@@ -92,6 +77,7 @@ void test_fake_backend_capabilities() {
     ASSERT_TRUE(b.has(BackendCapability::PointerMove), "FakeBackend: PointerMove capability");
     ASSERT_TRUE(b.has(BackendCapability::LeftButton),  "FakeBackend: LeftButton capability");
     ASSERT_TRUE(b.has(BackendCapability::KeyboardInput), "FakeBackend: KeyboardInput capability");
+    ASSERT_TRUE(b.has(BackendCapability::CursorPositionReadback), "FakeBackend: CursorPositionReadback capability");
 }
 
 void test_fake_backend_move_to_valid() {
@@ -152,12 +138,12 @@ void test_fake_backend_scroll() {
 
 void test_fake_backend_key_press_release() {
     FakeBackend b;
-    KeyAction act{SemanticKey::Left, {}, true};
+    KeyAction act{SemanticKey::Left, {}, true, false};
     ASSERT_TRUE(b.key_action(act).is_ok(), "FakeBackend: key_action press ok");
     ASSERT_TRUE(b.is_key_down(SemanticKey::Left), "FakeBackend: Left key is down");
     ASSERT_EQ(b.key_down_count(), 1, "FakeBackend: key_down_count=1");
 
-    KeyAction rel{SemanticKey::Left, {}, false};
+    KeyAction rel{SemanticKey::Left, {}, false, false};
     b.key_action(rel);
     ASSERT_FALSE(b.is_key_down(SemanticKey::Left), "FakeBackend: Left key released");
 }
@@ -166,8 +152,8 @@ void test_fake_backend_release_all_clears_keys_and_buttons() {
     FakeBackend b;
     b.set_button(MouseButton::Left, true);
     b.set_button(MouseButton::Right, true);
-    b.key_action({SemanticKey::LeftControl, {}, true});
-    b.key_action({SemanticKey::Left,        {}, true});
+    b.key_action({SemanticKey::LeftControl, {}, true, false});
+    b.key_action({SemanticKey::Left,        {}, true, false});
 
     ASSERT_EQ(b.buttons_down_count(), 2u, "FakeBackend: 2 buttons before release_all");
     ASSERT_EQ(b.keys_down_count(),    2u, "FakeBackend: 2 keys before release_all");
@@ -181,7 +167,7 @@ void test_fake_backend_permission_denied() {
     FakeBackend::Config cfg;
     cfg.permission_denied = true;
     FakeBackend b(cfg);
-    ASSERT_TRUE(b.capabilities().empty(), "FakeBackend: permission_denied → empty capabilities");
+    ASSERT_TRUE(b.capabilities().empty(), "FakeBackend: permission_denied -> empty capabilities");
 }
 
 void test_fake_backend_fail_move_to() {
@@ -189,7 +175,7 @@ void test_fake_backend_fail_move_to() {
     cfg.fail_move_to = true;
     FakeBackend b(cfg);
     auto r = b.move_to({"primary", 0.5, 0.5});
-    ASSERT_TRUE(r.is_error(), "FakeBackend: fail_move_to → error");
+    ASSERT_TRUE(r.is_error(), "FakeBackend: fail_move_to -> error");
 }
 
 void test_fake_backend_fail_set_button() {
@@ -197,7 +183,7 @@ void test_fake_backend_fail_set_button() {
     cfg.fail_set_button = true;
     FakeBackend b(cfg);
     auto r = b.set_button(MouseButton::Left, true);
-    ASSERT_TRUE(r.is_error(), "FakeBackend: fail_set_button → error");
+    ASSERT_TRUE(r.is_error(), "FakeBackend: fail_set_button -> error");
     ASSERT_EQ(b.buttons_down_count(), 0u, "FakeBackend: no button recorded on failed press");
 }
 
@@ -209,16 +195,150 @@ void test_fake_backend_displays() {
     ASSERT_EQ(r.value().front().id, std::string("primary"), "FakeBackend: display id=primary");
 }
 
-// ── 2. InputRouter with FakeBackend ──────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Stage 1 & Stage 3: Safety State Machine & InputRouter Validation Tests
+// ─────────────────────────────────────────────────────────────────────────────
 
 void test_router_initially_disabled_backend_controls_input() {
     auto backend_ptr = std::make_unique<FakeBackend>();
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
-    // Router is INACTIVE at start — routing events should not inject input
+    // Engine startup begins in WAITING_FOR_SESSION and non-injecting state
+    ASSERT_EQ(router.session_state(), SessionState::WAITING_FOR_SESSION,
+              "Router: starts in WAITING_FOR_SESSION");
+    ASSERT_FALSE(router.is_enabled(), "Router: starts disabled (non-injecting)");
+
     router.route(make_event(GestureType::POINT, 0.5f, 0.5f, 0.9f, 1000));
-    ASSERT_EQ(backend->move_count(), 0, "Router: POINT in INACTIVE state causes no movement");
+    ASSERT_EQ(backend->move_count(), 0, "Router: POINT in WAITING_FOR_SESSION causes no movement");
+
+    auto mv = router.route_move({"primary", 0.5, 0.5});
+    ASSERT_TRUE(mv.is_error(), "Router: route_move rejected before session resume");
+    ASSERT_EQ(mv.status(), ResultStatus::PAUSED, "Router: route_move returns PAUSED status");
+    ASSERT_EQ(backend->move_count(), 0, "Router: no backend move before resume");
+}
+
+void test_router_session_state_machine_full_lifecycle() {
+    auto backend_ptr = std::make_unique<FakeBackend>();
+    FakeBackend* backend = backend_ptr.get();
+    InputRouter router(std::move(backend_ptr));
+
+    // 1. Startup without client: WAITING_FOR_SESSION
+    ASSERT_EQ(router.session_state(), SessionState::WAITING_FOR_SESSION,
+              "StateMachine: starts in WAITING_FOR_SESSION");
+    ASSERT_TRUE(router.resume_session().is_error(),
+                "StateMachine: cannot resume before session handshake");
+
+    // 2. Initial session handshake -> SESSION_READY_PAUSED
+    auto hs = router.begin_session("sess-1");
+    ASSERT_TRUE(hs.is_ok(), "StateMachine: begin_session('sess-1') succeeds");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "StateMachine: handshake enters SESSION_READY_PAUSED");
+    ASSERT_FALSE(router.is_enabled(), "StateMachine: remains paused after handshake");
+
+    // 3. Input commands rejected while in SESSION_READY_PAUSED
+    auto paused_move = router.route_move({"primary", 0.4, 0.4}, "sess-1");
+    ASSERT_TRUE(paused_move.is_error(), "StateMachine: move rejected while paused");
+    ASSERT_EQ(paused_move.status(), ResultStatus::PAUSED, "StateMachine: status is PAUSED");
+    ASSERT_EQ(backend->move_count(), 0, "StateMachine: 0 moves reached backend while paused");
+
+    // 4. Explicit resume -> SESSION_ACTIVE
+    auto res = router.resume_session("sess-1");
+    ASSERT_TRUE(res.is_ok(), "StateMachine: explicit resume_session('sess-1') succeeds");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_ACTIVE,
+              "StateMachine: state is SESSION_ACTIVE after resume");
+    ASSERT_TRUE(router.is_enabled(), "StateMachine: router is enabled after resume");
+
+    // 5. Commands with wrong session_id rejected even when active
+    auto bad_sess = router.route_move({"primary", 0.4, 0.4}, "wrong-session");
+    ASSERT_TRUE(bad_sess.is_error(), "StateMachine: wrong session_id rejected");
+    ASSERT_EQ(bad_sess.status(), ResultStatus::INVALID_SESSION,
+              "StateMachine: wrong session_id returns INVALID_SESSION");
+    ASSERT_EQ(backend->move_count(), 0, "StateMachine: wrong session_id did not move cursor");
+
+    // 6. Valid command in SESSION_ACTIVE succeeds
+    auto ok_move = router.route_move({"primary", 0.4, 0.4}, "sess-1");
+    ASSERT_TRUE(ok_move.is_ok(), "StateMachine: valid move in SESSION_ACTIVE succeeds");
+    ASSERT_EQ(backend->move_count(), 1, "StateMachine: move reached backend");
+
+    // 7. release_all() is idempotent and does NOT change pause/active state
+    router.route_button(MouseButton::Left, true, "sess-1");
+    ASSERT_TRUE(backend->is_button_down(MouseButton::Left), "StateMachine: button pressed");
+    ASSERT_TRUE(router.route_release_all("sess-1").is_ok(), "StateMachine: first release_all ok");
+    ASSERT_TRUE(router.route_release_all("sess-1").is_ok(), "StateMachine: second release_all idempotent");
+    ASSERT_FALSE(backend->is_button_down(MouseButton::Left), "StateMachine: button released");
+
+    // 8. Explicit pause -> SESSION_READY_PAUSED and releases held state
+    router.route_button(MouseButton::Right, true, "sess-1");
+    ASSERT_TRUE(router.pause_session("sess-1").is_ok(), "StateMachine: pause_session ok");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "StateMachine: pause transitions to SESSION_READY_PAUSED");
+    ASSERT_FALSE(backend->is_button_down(MouseButton::Right),
+                 "StateMachine: pause releases held right button");
+
+    // Calling release_all while paused must NEVER re-enable input!
+    router.route_release_all("sess-1");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "StateMachine: release_all while paused keeps state SESSION_READY_PAUSED");
+    ASSERT_FALSE(router.is_enabled(), "StateMachine: release_all does NOT re-enable router");
+    ASSERT_TRUE(router.route_move({"primary", 0.2, 0.2}, "sess-1").is_error(),
+                "StateMachine: move after release_all while paused is still blocked");
+
+    // 9. Disconnect while dragging and holding a key
+    router.resume_session("sess-1");
+    router.route_button(MouseButton::Left, true, "sess-1");
+    router.route_key({SemanticKey::LeftShift, {}, true, false}, "sess-1");
+    ASSERT_TRUE(backend->is_button_down(MouseButton::Left), "Disconnect setup: left button held");
+    ASSERT_TRUE(backend->is_key_down(SemanticKey::LeftShift), "Disconnect setup: shift key held");
+
+    router.on_disconnect("sess-1");
+    ASSERT_EQ(router.session_state(), SessionState::DISCONNECTED,
+              "StateMachine: on_disconnect enters DISCONNECTED");
+    ASSERT_FALSE(router.is_enabled(), "StateMachine: on_disconnect disables input");
+    ASSERT_EQ(backend->buttons_down_count(), 0u, "StateMachine: on_disconnect releases all buttons");
+    ASSERT_EQ(backend->keys_down_count(), 0u, "StateMachine: on_disconnect releases all keys");
+
+    // Cannot resume without a new session handshake, and cannot reuse old session_id
+    ASSERT_TRUE(router.resume_session("sess-1").is_error(),
+                "StateMachine: cannot resume after disconnect without new handshake");
+    ASSERT_TRUE(router.begin_session("sess-1").is_error(),
+                "StateMachine: reusing old invalidated session_id is rejected");
+    ASSERT_TRUE(router.route_move({"primary", 0.5, 0.5}, "sess-1").is_error(),
+                "StateMachine: old session commands rejected after disconnect");
+
+    // 10. Reconnection with new session_id starts paused
+    ASSERT_TRUE(router.begin_session("sess-2").is_ok(),
+                "StateMachine: new session 'sess-2' handshake succeeds");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "StateMachine: reconnect starts in SESSION_READY_PAUSED (not auto-resumed)");
+    ASSERT_TRUE(router.route_move({"primary", 0.5, 0.5}, "sess-2").is_error(),
+                "StateMachine: reconnect without explicit resume blocks input");
+    ASSERT_TRUE(router.route_move({"primary", 0.5, 0.5}, "sess-1").is_error(),
+                "StateMachine: old session 'sess-1' still rejected after 'sess-2' begins");
+
+    // 11. Watchdog timeout while active
+    ASSERT_TRUE(router.resume_session("sess-2").is_ok(), "StateMachine: resume 'sess-2' ok");
+    router.route_button(MouseButton::Left, true, "sess-2");
+    router.route_key({SemanticKey::LeftControl, {}, true, false}, "sess-2");
+    router.on_watchdog_timeout("sess-2");
+    ASSERT_EQ(router.session_state(), SessionState::WATCHDOG_TRIGGERED,
+              "StateMachine: watchdog timeout enters WATCHDOG_TRIGGERED");
+    ASSERT_EQ(backend->buttons_down_count(), 0u, "StateMachine: watchdog releases held buttons");
+    ASSERT_EQ(backend->keys_down_count(), 0u, "StateMachine: watchdog releases held keys");
+    ASSERT_TRUE(router.resume_session("sess-2").is_error(),
+                "StateMachine: cannot auto-resume after watchdog timeout");
+
+    // 12. Emergency stop -> STOPPED
+    router.begin_session("sess-3");
+    router.resume_session("sess-3");
+    router.route_button(MouseButton::Left, true, "sess-3");
+    router.emergency_stop();
+    ASSERT_EQ(router.session_state(), SessionState::STOPPED,
+              "StateMachine: emergency_stop enters STOPPED");
+    ASSERT_EQ(backend->buttons_down_count(), 0u,
+              "StateMachine: emergency_stop releases all buttons");
+    ASSERT_TRUE(router.begin_session("sess-4").is_error(),
+                "StateMachine: cannot start new session after emergency_stop");
 }
 
 void test_router_confidence_guard_rejects_low_confidence() {
@@ -227,7 +347,6 @@ void test_router_confidence_guard_rejects_low_confidence() {
     InputRouter router(std::move(backend_ptr));
 
     activate_router(router, *backend);
-    // Feed POINT with low confidence — should be rejected
     router.route(make_event(GestureType::POINT, 0.5f, 0.5f, 0.5f, 2000));
     ASSERT_EQ(backend->move_count(), 0, "Router: low-confidence POINT rejected");
 }
@@ -238,10 +357,10 @@ void test_router_invalid_coordinates_rejected() {
     InputRouter router(std::move(backend_ptr));
 
     activate_router(router, *backend);
-    router.route(make_event(GestureType::POINT, 1.5f, 0.5f, 0.9f, 2000));  // x > 1.0
+    router.route(make_event(GestureType::POINT, 1.5f, 0.5f, 0.9f, 2000));
     ASSERT_EQ(backend->move_count(), 0, "Router: invalid cursor_x rejected");
 
-    router.route(make_event(GestureType::POINT, 0.5f, -0.1f, 0.9f, 2001));  // y < 0.0
+    router.route(make_event(GestureType::POINT, 0.5f, -0.1f, 0.9f, 2001));
     ASSERT_EQ(backend->move_count(), 0, "Router: invalid cursor_y rejected");
 }
 
@@ -250,14 +369,14 @@ void test_router_release_all_on_set_enabled_false() {
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
-    // Directly press a button via the backend (simulating a drag)
+    router.set_enabled(true);
+    int rel_before = backend->release_all_count();
     backend->set_button(MouseButton::Left, true);
     ASSERT_TRUE(backend->is_button_down(MouseButton::Left), "Setup: left button is down");
 
-    // Disabling the router must release all held inputs
     router.set_enabled(false);
-    // release_all should have been called
-    ASSERT_EQ(backend->release_all_count(), 1, "Router: set_enabled(false) calls release_all");
+    ASSERT_EQ(backend->release_all_count(), rel_before + 1, "Router: set_enabled(false) calls release_all");
+    ASSERT_FALSE(backend->is_button_down(MouseButton::Left), "Router: left button released");
 }
 
 void test_router_release_all_on_shutdown() {
@@ -267,11 +386,11 @@ void test_router_release_all_on_shutdown() {
 
     auto backend_ptr = std::make_unique<FakeBackend>(std::move(config));
     backend_ptr->set_button(MouseButton::Left, true);
-    backend_ptr->key_action({SemanticKey::LeftControl, {}, true});
+    backend_ptr->key_action({SemanticKey::LeftControl, {}, true, false});
 
     {
         InputRouter router(std::move(backend_ptr));
-    }  // router releases input before destroying its owned backend
+    }
 
     ASSERT_EQ(observer->release_all_calls.load(std::memory_order_relaxed), 1u,
               "Router: destructor calls release_all exactly once");
@@ -286,9 +405,16 @@ void test_router_route_move_direct_dispatch() {
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
-    // route_move bypasses the gesture safety engine and sends directly
-    router.route_move({"primary", 0.6, 0.4});
+    router.begin_session("s1");
+    router.resume_session("s1");
+    auto r = router.route_move({"primary", 0.6, 0.4}, "s1");
+    ASSERT_TRUE(r.is_ok(), "Router: route_move returns ok when session is active");
     ASSERT_EQ(backend->move_count(), 1, "Router: route_move calls backend move_to");
+
+    // Unknown display must be rejected by InputRouter validation boundary
+    auto bad_disp = router.route_move({"nonexistent_display", 0.5, 0.5}, "s1");
+    ASSERT_TRUE(bad_disp.is_error(), "Router: route_move rejects unknown display_id");
+    ASSERT_EQ(bad_disp.status(), ResultStatus::INVALID_REQUEST, "Router: unknown display status=INVALID_REQUEST");
 }
 
 void test_router_route_button_direct_dispatch() {
@@ -296,10 +422,14 @@ void test_router_route_button_direct_dispatch() {
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
-    router.route_button(MouseButton::Left, true);
+    router.begin_session("s1");
+    router.resume_session("s1");
+    ASSERT_TRUE(router.route_button(MouseButton::Left, true, "s1").is_ok(),
+                "Router: route_button(left, true) ok");
     ASSERT_TRUE(backend->is_button_down(MouseButton::Left),
                 "Router: route_button(left, true) presses button");
-    router.route_button(MouseButton::Left, false);
+    ASSERT_TRUE(router.route_button(MouseButton::Left, false, "s1").is_ok(),
+                "Router: route_button(left, false) ok");
     ASSERT_FALSE(backend->is_button_down(MouseButton::Left),
                  "Router: route_button(left, false) releases button");
 }
@@ -309,9 +439,45 @@ void test_router_route_scroll_direct_dispatch() {
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
-    router.route_scroll(0.0, 2.0);
+    router.begin_session("s1");
+    router.resume_session("s1");
+    ASSERT_TRUE(router.route_scroll(0.0, 2.0, "s1").is_ok(), "Router: route_scroll valid ok");
     ASSERT_EQ(backend->scroll_count(), 1, "Router: route_scroll calls backend scroll");
     ASSERT_EQ(backend->last_scroll_v(), 2.0, "Router: scroll vertical amount correct");
+
+    // Out-of-bounds scroll rejected
+    auto bad_scroll = router.route_scroll(0.0, 25.0, "s1");
+    ASSERT_TRUE(bad_scroll.is_error(), "Router: out-of-bounds scroll rejected");
+    ASSERT_EQ(bad_scroll.status(), ResultStatus::INVALID_REQUEST, "Router: scroll status=INVALID_REQUEST");
+}
+
+void test_router_backend_error_propagation() {
+    FakeBackend::Config cfg;
+    cfg.fail_move_to    = true;
+    cfg.fail_set_button = true;
+    cfg.fail_scroll     = true;
+    cfg.fail_key_action = true;
+    auto backend_ptr = std::make_unique<FakeBackend>(cfg);
+    InputRouter router(std::move(backend_ptr));
+
+    router.begin_session("s1");
+    router.resume_session("s1");
+
+    auto rm = router.route_move({"primary", 0.5, 0.5}, "s1");
+    ASSERT_TRUE(rm.is_error(), "ErrorProp: backend move failure propagated");
+    ASSERT_EQ(rm.status(), ResultStatus::BACKEND_FAILURE, "ErrorProp: move status=BACKEND_FAILURE");
+
+    auto rb = router.route_button(MouseButton::Left, true, "s1");
+    ASSERT_TRUE(rb.is_error(), "ErrorProp: backend button failure propagated");
+    ASSERT_EQ(rb.status(), ResultStatus::BACKEND_FAILURE, "ErrorProp: button status=BACKEND_FAILURE");
+
+    auto rs = router.route_scroll(0.0, 1.0, "s1");
+    ASSERT_TRUE(rs.is_error(), "ErrorProp: backend scroll failure propagated");
+    ASSERT_EQ(rs.status(), ResultStatus::BACKEND_FAILURE, "ErrorProp: scroll status=BACKEND_FAILURE");
+
+    auto rk = router.route_key({SemanticKey::Enter, {}, true, true}, "s1");
+    ASSERT_TRUE(rk.is_error(), "ErrorProp: backend key failure propagated");
+    ASSERT_EQ(rk.status(), ResultStatus::BACKEND_FAILURE, "ErrorProp: key status=BACKEND_FAILURE");
 }
 
 void test_router_disabled_blocks_direct_dispatch() {
@@ -319,12 +485,15 @@ void test_router_disabled_blocks_direct_dispatch() {
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
+    router.begin_session("s1");
     router.set_enabled(false);
-    router.route_move({"primary", 0.5, 0.5});
-    ASSERT_EQ(backend->move_count(), 0, "Router: disabled router blocks route_move");
+    ASSERT_TRUE(router.route_move({"primary", 0.5, 0.5}, "s1").is_error(),
+                "Router: disabled router blocks route_move");
+    ASSERT_EQ(backend->move_count(), 0, "Router: disabled router move_count=0");
 
-    router.route_button(MouseButton::Left, true);
-    ASSERT_EQ(backend->button_down_count(), 0, "Router: disabled router blocks route_button");
+    ASSERT_TRUE(router.route_button(MouseButton::Left, true, "s1").is_error(),
+                "Router: disabled router blocks route_button");
+    ASSERT_EQ(backend->button_down_count(), 0, "Router: disabled router button_down_count=0");
 }
 
 void test_router_backend_ready() {
@@ -340,33 +509,229 @@ void test_router_backend_not_ready_permission_denied() {
     InputRouter router(std::move(backend_ptr));
     ASSERT_FALSE(router.backend_ready(),
                  "Router: backend_ready() false when permission denied");
+    router.begin_session("s1");
+    auto res = router.resume_session("s1");
+    ASSERT_TRUE(res.is_error(), "Router: resume_session fails when permission denied");
+    ASSERT_EQ(res.status(), ResultStatus::PERMISSION_DENIED, "Router: resume status=PERMISSION_DENIED");
 }
 
-// ── 3. Multi-display coordinate mapping ──────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. Stage 5 & Stage 7: Strict MessageParser & Keyboard Chord Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+void test_message_parser_strict_validation() {
+    // 1. Valid pointer.move
+    auto pm = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":1,"type":"pointer.move","payload":{"display_id":"primary","x":0.25,"y":0.75,"source":"hand"}})");
+    ASSERT_TRUE(pm.ok, "Parser: valid pointer.move accepted");
+    ASSERT_EQ(pm.envelope.pointer_move.x, 0.25, "Parser: pointer.move x=0.25");
+    ASSERT_EQ(pm.envelope.pointer_move.y, 0.75, "Parser: pointer.move y=0.75");
+
+    // 2. Missing boolean in button.set must be rejected (never treated as release)
+    auto bs_missing = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":2,"type":"button.set","payload":{"button":"left"}})");
+    ASSERT_FALSE(bs_missing.ok, "Parser: button.set missing 'down' boolean is rejected");
+
+    auto bs_nonbool = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":2,"type":"button.set","payload":{"button":"left","down":0}})");
+    ASSERT_FALSE(bs_nonbool.ok, "Parser: button.set integer 'down':0 is rejected");
+
+    // 3. Malformed or out-of-range scroll must be rejected (never silently converted to 0)
+    auto sc_bad = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":3,"type":"scroll","payload":{"vertical":"not_a_number"}})");
+    ASSERT_FALSE(sc_bad.ok, "Parser: non-numeric scroll is rejected");
+
+    auto sc_empty = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":3,"type":"scroll","payload":{}})");
+    ASSERT_FALSE(sc_empty.ok, "Parser: empty scroll payload is rejected");
+
+    auto sc_oob = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":3,"type":"scroll","payload":{"vertical":15.0}})");
+    ASSERT_FALSE(sc_oob.ok, "Parser: out-of-bounds scroll (>10.0) is rejected");
+
+    // 4. Unknown key in key.chord must be rejected (never mapped to Escape)
+    auto kc_unknown = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":4,"type":"key.chord","payload":{"key":"NonExistentKeyXYZ","modifiers":[]}})");
+    ASSERT_FALSE(kc_unknown.ok, "Parser: unknown key in key.chord is rejected");
+
+    // 5. Valid key.chord with modifiers array parsed properly
+    auto kc_valid = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":5,"type":"key.chord","payload":{"key":"Left","modifiers":["Alt","Shift"]}})");
+    ASSERT_TRUE(kc_valid.ok, "Parser: valid key.chord Alt+Shift+Left accepted");
+    ASSERT_EQ(kc_valid.envelope.key_chord.parsed_key, SemanticKey::Left, "Parser: parsed_key=Left");
+    ASSERT_EQ(kc_valid.envelope.key_chord.parsed_modifiers.size(), 2u, "Parser: 2 modifiers parsed");
+    ASSERT_EQ(kc_valid.envelope.key_chord.parsed_modifiers[0], SemanticKey::LeftAlt, "Parser: mod[0]=LeftAlt");
+    ASSERT_EQ(kc_valid.envelope.key_chord.parsed_modifiers[1], SemanticKey::LeftShift, "Parser: mod[1]=LeftShift");
+
+    // 6. Duplicate modifiers or non-modifier key in modifiers array rejected
+    auto kc_dup = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":6,"type":"key.chord","payload":{"key":"Tab","modifiers":["Alt","LeftAlt"]}})");
+    ASSERT_FALSE(kc_dup.ok, "Parser: duplicate modifiers in key.chord rejected");
+
+    auto kc_nonmod = parse_message(R"({"protocol_version":1,"session_id":"s1","sequence":7,"type":"key.chord","payload":{"key":"Tab","modifiers":["Enter"]}})");
+    ASSERT_FALSE(kc_nonmod.ok, "Parser: non-modifier key in modifiers array rejected");
+
+    // 7. Invalid UTF-8 rejected
+    std::string bad_utf8 = "{\"protocol_version\":1,\"session_id\":\"s1\",\"sequence\":1,\"type\":\"control.pause\",\"payload\":{\"x\":\"\xFF\xFE\"}}";
+    auto utf8_res = parse_message(bad_utf8);
+    ASSERT_FALSE(utf8_res.ok, "Parser: invalid UTF-8 byte sequence rejected");
+
+    // 8. Safe JSON escaping of error responses
+    std::string resp = build_status_response_json(
+        "sess-\"quote\"", 42, "key.chord", ResultStatus::INVALID_REQUEST,
+        "Bad key: \"foo\\bar\"\nnewline"
+    );
+    auto resp_parsed = parse_message(resp.substr(0, resp.size() - 1));
+    ASSERT_TRUE(resp_parsed.ok, "Parser: escaped error response is valid parseable JSON");
+}
+
+void test_keyboard_chords_and_error_rollback() {
+    auto backend_ptr = std::make_unique<FakeBackend>();
+    FakeBackend* backend = backend_ptr.get();
+    InputRouter router(std::move(backend_ptr));
+
+    router.begin_session("kbd-sess");
+    router.resume_session("kbd-sess");
+
+    // Test Alt+Left, Alt+Right, Ctrl+Shift+Tab, Enter, Escape, Backspace vs Delete, F1-F12
+    const std::vector<KeyAction> chords = {
+        {SemanticKey::Left,      {SemanticKey::LeftAlt}, true, true},
+        {SemanticKey::Right,     {SemanticKey::LeftAlt}, true, true},
+        {SemanticKey::Tab,       {SemanticKey::LeftControl, SemanticKey::LeftShift}, true, true},
+        {SemanticKey::Enter,     {}, true, true},
+        {SemanticKey::Escape,    {}, true, true},
+        {SemanticKey::Backspace, {}, true, true},
+        {SemanticKey::Delete,    {}, true, true},
+        {SemanticKey::F1,        {}, true, true},
+        {SemanticKey::F12,       {}, true, true},
+    };
+
+    for (const auto& c : chords) {
+        auto r = router.route_key(c, "kbd-sess");
+        ASSERT_TRUE(r.is_ok(), "Chord: valid keyboard chord succeeds");
+        ASSERT_EQ(backend->keys_down_count(), 0u, "Chord: no keys left held after atomic chord");
+    }
+    ASSERT_EQ(backend->chord_count(), static_cast<int>(chords.size()), "Chord: all chords executed");
+
+    // Verify deterministic press/release order for Ctrl+Shift+Tab
+    backend->clear_calls();
+    router.route_key({SemanticKey::Tab, {SemanticKey::LeftControl, SemanticKey::LeftShift}, true, true}, "kbd-sess");
+    auto calls = backend->calls_snapshot();
+    // Expect: key_action, mod_down(Ctrl), mod_down(Shift), key_down(Tab), key_up(Tab), mod_up(Shift), mod_up(Ctrl)
+    ASSERT_EQ(calls.size(), 7u, "Chord order: 7 recorded steps for 2-modifier chord");
+    if (calls.size() == 7u) {
+        ASSERT_EQ(calls[1].method, std::string("mod_down"), "Chord order: step 1 mod_down Ctrl");
+        ASSERT_EQ(calls[2].method, std::string("mod_down"), "Chord order: step 2 mod_down Shift");
+        ASSERT_EQ(calls[3].method, std::string("key_down"), "Chord order: step 3 key_down Tab");
+        ASSERT_EQ(calls[4].method, std::string("key_up"),   "Chord order: step 4 key_up Tab");
+        ASSERT_EQ(calls[5].method, std::string("mod_up"),   "Chord order: step 5 mod_up Shift (reverse)");
+        ASSERT_EQ(calls[6].method, std::string("mod_up"),   "Chord order: step 6 mod_up Ctrl (reverse)");
+        ASSERT_EQ(calls[1].args, calls[6].args, "Chord order: first pressed modifier is last released");
+        ASSERT_EQ(calls[2].args, calls[5].args, "Chord order: second pressed modifier is first released");
+    }
+
+    // Failure while pressing main key must roll back already-pressed modifiers
+    backend->config().fail_key_action = true;
+    auto fail_main = router.route_key(
+        {SemanticKey::Left, {SemanticKey::LeftControl, SemanticKey::LeftAlt}, true, true},
+        "kbd-sess"
+    );
+    ASSERT_TRUE(fail_main.is_error(), "Chord rollback: failure pressing main key returns error");
+    ASSERT_EQ(backend->keys_down_count(), 0u, "Chord rollback: modifiers released after main key failure");
+    backend->config().fail_key_action = false;
+
+    // Failure while pressing a modifier must roll back earlier modifiers
+    backend->config().fail_modifier_press = true;
+    auto fail_mod = router.route_key(
+        {SemanticKey::Left, {SemanticKey::LeftControl, SemanticKey::LeftAlt}, true, true},
+        "kbd-sess"
+    );
+    ASSERT_TRUE(fail_mod.is_error(), "Chord rollback: failure pressing modifier returns error");
+    ASSERT_EQ(backend->keys_down_count(), 0u, "Chord rollback: no modifier stuck after modifier failure");
+    backend->config().fail_modifier_press = false;
+
+    // Failure while releasing main key must still release modifiers
+    backend->config().fail_key_release = true;
+    auto fail_rel = router.route_key(
+        {SemanticKey::Left, {SemanticKey::LeftAlt}, true, true},
+        "kbd-sess"
+    );
+    ASSERT_TRUE(fail_rel.is_error(), "Chord rollback: failure releasing main key returns error");
+    ASSERT_EQ(backend->keys_down_count(), 0u, "Chord rollback: all keys/modifiers released after key release failure");
+    backend->config().fail_key_release = false;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Multi-display & Cursor Telemetry Tests (§11, §12)
+// ─────────────────────────────────────────────────────────────────────────────
 
 void test_fake_backend_multi_display() {
-    FakeBackend b;
+    auto backend_ptr = std::make_unique<FakeBackend>();
+    FakeBackend* b = backend_ptr.get();
     std::vector<DisplayInfo> displays = {
-        {"primary",   0.0,  0.0, 1920.0, 1080.0, 1.0, true},
-        {"secondary", 1920.0, 0.0, 2560.0, 1440.0, 2.0, false},
+        {"primary",   0.0,    0.0,   1920.0, 1080.0, 1.0, true},
+        {"secondary", 1920.0, -120.0, 2560.0, 1440.0, 2.0, false},
     };
-    b.set_fake_displays(displays);
+    b->set_fake_displays(displays);
 
-    auto r = b.displays();
-    ASSERT_TRUE(r.is_ok(), "FakeBackend: multi-display displays() ok");
-    ASSERT_EQ(r.value().size(), 2u, "FakeBackend: multi-display has 2 entries");
-    ASSERT_EQ(r.value()[1].id, std::string("secondary"), "FakeBackend: second display id");
-    ASSERT_EQ(r.value()[1].scale_factor, 2.0, "FakeBackend: HiDPI scale factor");
+    InputRouter router(std::move(backend_ptr));
+    router.begin_session("disp-sess");
+    router.resume_session("disp-sess");
+
+    auto r = router.displays();
+    ASSERT_TRUE(r.is_ok(), "MultiDisplay: router.displays() ok");
+    ASSERT_EQ(r.value().size(), 2u, "MultiDisplay: has 2 entries");
+    ASSERT_EQ(r.value()[1].id, std::string("secondary"), "MultiDisplay: second display id");
+    ASSERT_EQ(r.value()[1].scale_factor, 2.0, "MultiDisplay: HiDPI scale factor");
+
+    ASSERT_TRUE(router.route_move({"secondary", 0.75, 0.25}, "disp-sess").is_ok(),
+                "MultiDisplay: route_move to secondary display succeeds");
+    auto tel = router.query_cursor();
+    ASSERT_TRUE(tel.is_ok(), "MultiDisplay: query_cursor succeeds");
+    ASSERT_EQ(tel.value().display_id, std::string("secondary"),
+              "MultiDisplay: cursor telemetry reports secondary display");
+    ASSERT_EQ(tel.value().normalized_x, 0.75, "MultiDisplay: cursor telemetry x=0.75");
+    ASSERT_EQ(tel.value().normalized_y, 0.25, "MultiDisplay: cursor telemetry y=0.25");
 }
 
 void test_fake_backend_move_to_secondary_display() {
     FakeBackend b;
     auto r = b.move_to({"secondary", 0.5, 0.5});
-    // FakeBackend accepts any display_id with valid coords
     ASSERT_TRUE(r.is_ok(), "FakeBackend: move_to secondary display ok");
 }
 
-// ── 4. Unsupported backend ────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. Linux Wayland / XWayland Selection Policy Tests (§14)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#if defined(__linux__)
+void test_linux_wayland_does_not_silently_fallback_to_xwayland() {
+    // Save existing env vars
+    const char* old_wl  = std::getenv("WAYLAND_DISPLAY");
+    const char* old_x11 = std::getenv("DISPLAY");
+    const char* old_xdg = std::getenv("XDG_SESSION_TYPE");
+    const char* old_axw = std::getenv("GLIDE_ALLOW_XWAYLAND");
+    std::string saved_wl  = old_wl  ? old_wl  : "";
+    std::string saved_x11 = old_x11 ? old_x11 : "";
+    std::string saved_xdg = old_xdg ? old_xdg : "";
+    std::string saved_axw = old_axw ? old_axw : "";
+
+    // Simulate a Wayland session where DISPLAY is also set (XWayland available)
+    ::setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    ::setenv("XDG_SESSION_TYPE", "wayland", 1);
+    ::setenv("DISPLAY", ":0", 1);
+    ::unsetenv("GLIDE_ALLOW_XWAYLAND");
+
+    auto sel = create_backend();
+    ASSERT_EQ(sel.session_type, std::string("wayland"),
+              "WaylandPolicy: detects wayland session even when DISPLAY is set");
+    ASSERT_FALSE(sel.kind == BackendKind::X11 || sel.kind == BackendKind::XWayland,
+                 "WaylandPolicy: does NOT silently select X11/XWayland under a Wayland session");
+    ASSERT_EQ(sel.kind, BackendKind::Unknown,
+              "WaylandPolicy: reports Unknown/unavailable when native Wayland portal/libei is unavailable");
+
+    // Restore env vars
+    if (old_wl)  ::setenv("WAYLAND_DISPLAY", saved_wl.c_str(), 1);  else ::unsetenv("WAYLAND_DISPLAY");
+    if (old_x11) ::setenv("DISPLAY", saved_x11.c_str(), 1);         else ::unsetenv("DISPLAY");
+    if (old_xdg) ::setenv("XDG_SESSION_TYPE", saved_xdg.c_str(), 1); else ::unsetenv("XDG_SESSION_TYPE");
+    if (old_axw) ::setenv("GLIDE_ALLOW_XWAYLAND", saved_axw.c_str(), 1); else ::unsetenv("GLIDE_ALLOW_XWAYLAND");
+}
+#endif
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6. Unsupported backend & Emergency stop tests
+// ─────────────────────────────────────────────────────────────────────────────
 
 void test_unsupported_backend_reports_empty_caps() {
     FakeBackend::Config cfg;
@@ -387,14 +752,11 @@ void test_unsupported_backend_move_fails() {
     ASSERT_FALSE(r.error().message.empty(), "Unsupported backend: error has message");
 }
 
-// ── 5. Emergency stop ─────────────────────────────────────────────────────────
-
 void test_release_all_after_exception_path() {
-    // Simulate: buttons held, then release_all called (e.g. on exception path)
     FakeBackend b;
     b.set_button(MouseButton::Left,  true);
     b.set_button(MouseButton::Right, true);
-    b.key_action({SemanticKey::LeftControl, {}, true});
+    b.key_action({SemanticKey::LeftControl, {}, true, false});
 
     ASSERT_EQ(b.buttons_down_count(), 2u, "Emergency: buttons held before stop");
     ASSERT_EQ(b.keys_down_count(),    1u, "Emergency: keys held before stop");
@@ -408,7 +770,6 @@ void test_shutdown_calls_release_all() {
     FakeBackend b;
     b.set_button(MouseButton::Left, true);
     b.shutdown();
-    // shutdown() must call release_all()
     ASSERT_EQ(b.release_all_count(), 1, "Shutdown: shutdown() calls release_all");
     ASSERT_EQ(b.buttons_down_count(), 0u, "Shutdown: buttons cleared after shutdown");
 }
@@ -418,7 +779,7 @@ void test_shutdown_calls_release_all() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 int main() {
-    std::cout << "=== GestureFlow Input Backend Contract Tests ===\n\n";
+    std::cout << "=== GestureFlow Input Backend & Safety Contract Tests ===\n\n";
 
     // FakeBackend direct API
     test_fake_backend_capabilities();
@@ -435,8 +796,9 @@ int main() {
     test_fake_backend_fail_set_button();
     test_fake_backend_displays();
 
-    // InputRouter + FakeBackend integration
+    // InputRouter + SessionState safety state machine + validation boundary
     test_router_initially_disabled_backend_controls_input();
+    test_router_session_state_machine_full_lifecycle();
     test_router_confidence_guard_rejects_low_confidence();
     test_router_invalid_coordinates_rejected();
     test_router_release_all_on_set_enabled_false();
@@ -444,19 +806,26 @@ int main() {
     test_router_route_move_direct_dispatch();
     test_router_route_button_direct_dispatch();
     test_router_route_scroll_direct_dispatch();
+    test_router_backend_error_propagation();
     test_router_disabled_blocks_direct_dispatch();
     test_router_backend_ready();
     test_router_backend_not_ready_permission_denied();
 
-    // Multi-display
+    // Strict MessageParser & Keyboard Chords
+    test_message_parser_strict_validation();
+    test_keyboard_chords_and_error_rollback();
+
+    // Multi-display & Cursor Telemetry
     test_fake_backend_multi_display();
     test_fake_backend_move_to_secondary_display();
 
-    // Unsupported backend
+#if defined(__linux__)
+    test_linux_wayland_does_not_silently_fallback_to_xwayland();
+#endif
+
+    // Unsupported backend & Emergency stop
     test_unsupported_backend_reports_empty_caps();
     test_unsupported_backend_move_fails();
-
-    // Emergency stop / shutdown
     test_release_all_after_exception_path();
     test_shutdown_calls_release_all();
 

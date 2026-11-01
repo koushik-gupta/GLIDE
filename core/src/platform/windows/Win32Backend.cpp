@@ -2,8 +2,11 @@
  * @file platform/windows/Win32Backend.cpp
  * @brief Win32 implementation of IInputBackend.
  *
- * All Win32 headers and types are confined to this file.
- * The shared InputRouter includes only IInputBackend.hpp.
+ * Implements:
+ *   - Physical monitor enumeration via EnumDisplayMonitors + GetMonitorInfoW
+ *   - Negative monitor origin and multi-monitor coordinate mapping to SendInput [0, 65535]
+ *   - Atomic keyboard chords with modifier error rollback + persistent key tracking
+ *   - Per-monitor normalized cursor read-back via GetCursorPos
  */
 
 #ifdef _WIN32
@@ -16,10 +19,59 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <string>
+#include <vector>
 
 namespace gestureflow {
 namespace platform {
 namespace windows {
+
+namespace {
+
+struct MonitorEnumContext {
+    std::vector<DisplayInfo> monitors;
+    int index = 0;
+};
+
+BOOL CALLBACK monitor_enum_proc(HMONITOR hMon, HDC /*hdc*/, LPRECT /*rc*/, LPARAM data) {
+    auto* ctx = reinterpret_cast<MonitorEnumContext*>(data);
+    MONITORINFOEXA mi{};
+    mi.cbSize = sizeof(MONITORINFOEXA);
+    if (!GetMonitorInfoA(hMon, &mi)) {
+        return TRUE;
+    }
+
+    const bool is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    const double ox = static_cast<double>(mi.rcMonitor.left);
+    const double oy = static_cast<double>(mi.rcMonitor.top);
+    const double w  = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.right  - mi.rcMonitor.left));
+    const double h  = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top));
+
+    // Query logical vs physical DPI scale if shcore is loaded
+    double scale = 1.0;
+    HDC screen_dc = GetDC(nullptr);
+    if (screen_dc) {
+        int dpi_x = GetDeviceCaps(screen_dc, LOGPIXELSX);
+        if (dpi_x > 0) {
+            scale = static_cast<double>(dpi_x) / 96.0;
+        }
+        ReleaseDC(nullptr, screen_dc);
+    }
+
+    DisplayInfo info;
+    info.id           = is_primary ? "primary" : ("display_" + std::to_string(ctx->index));
+    info.origin_x     = ox;
+    info.origin_y     = oy;
+    info.width        = w;
+    info.height       = h;
+    info.scale_factor = scale;
+    info.primary      = is_primary;
+    ctx->monitors.push_back(std::move(info));
+    ++ctx->index;
+    return TRUE;
+}
+
+} // anonymous namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SemanticKey → Win32 VK code mapping
@@ -72,14 +124,15 @@ uint16_t Win32Backend::semantic_to_vk(SemanticKey key) const {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Win32Backend::Win32Backend() {
-    refresh_metrics();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    refresh_metrics_locked();
 }
 
 Win32Backend::~Win32Backend() {
     shutdown();
 }
 
-void Win32Backend::refresh_metrics() {
+void Win32Backend::refresh_metrics_locked() {
     m_screen_w  = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     m_screen_h  = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     m_screen_ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -91,6 +144,28 @@ void Win32Backend::refresh_metrics() {
         m_screen_w  = std::max(1, GetSystemMetrics(SM_CXSCREEN));
         m_screen_h  = std::max(1, GetSystemMetrics(SM_CYSCREEN));
     }
+
+    MonitorEnumContext ctx;
+    EnumDisplayMonitors(nullptr, nullptr, monitor_enum_proc, reinterpret_cast<LPARAM>(&ctx));
+
+    // Place primary display first for deterministic ordering
+    std::sort(ctx.monitors.begin(), ctx.monitors.end(), [](const DisplayInfo& a, const DisplayInfo& b) {
+        if (a.primary != b.primary) return a.primary > b.primary;
+        return a.id < b.id;
+    });
+
+    if (ctx.monitors.empty()) {
+        DisplayInfo fallback;
+        fallback.id           = "primary";
+        fallback.origin_x     = static_cast<double>(m_screen_ox);
+        fallback.origin_y     = static_cast<double>(m_screen_oy);
+        fallback.width        = static_cast<double>(m_screen_w);
+        fallback.height       = static_cast<double>(m_screen_h);
+        fallback.scale_factor = 1.0;
+        fallback.primary      = true;
+        ctx.monitors.push_back(std::move(fallback));
+    }
+    m_displays = std::move(ctx.monitors);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -106,7 +181,7 @@ BackendCapabilities Win32Backend::capabilities() const {
         BackendCapability::VerticalScroll,
         BackendCapability::HorizontalScroll,
         BackendCapability::KeyboardInput,
-        BackendCapability::GlobalPhysicalInputMonitor,
+        BackendCapability::CursorPositionReadback,
         BackendCapability::EmergencyHotkey,
         BackendCapability::MultiDisplayGeometry,
     };
@@ -118,19 +193,8 @@ BackendCapabilities Win32Backend::capabilities() const {
 
 Result<std::vector<DisplayInfo>> Win32Backend::displays() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    refresh_metrics();
-
-    std::vector<DisplayInfo> result;
-    DisplayInfo primary;
-    primary.id           = "primary";
-    primary.origin_x     = static_cast<double>(m_screen_ox);
-    primary.origin_y     = static_cast<double>(m_screen_oy);
-    primary.width        = static_cast<double>(m_screen_w);
-    primary.height       = static_cast<double>(m_screen_h);
-    primary.scale_factor = 1.0; // DPI-aware — physical pixel space
-    primary.primary      = true;
-    result.push_back(primary);
-    return Result<std::vector<DisplayInfo>>::ok(std::move(result));
+    refresh_metrics_locked();
+    return Result<std::vector<DisplayInfo>>::ok(m_displays);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -139,16 +203,17 @@ Result<std::vector<DisplayInfo>> Win32Backend::displays() {
 
 Result<void> Win32Backend::send_mouse_input(uint32_t flags, int32_t dx, int32_t dy, uint32_t data) {
     INPUT input{};
-    input.type       = INPUT_MOUSE;
-    input.mi.dx      = static_cast<LONG>(dx);
-    input.mi.dy      = static_cast<LONG>(dy);
-    input.mi.dwFlags = static_cast<DWORD>(flags);
+    input.type         = INPUT_MOUSE;
+    input.mi.dx        = static_cast<LONG>(dx);
+    input.mi.dy        = static_cast<LONG>(dy);
+    input.mi.dwFlags   = static_cast<DWORD>(flags);
     input.mi.mouseData = static_cast<DWORD>(data);
 
     const UINT sent = SendInput(1, &input, sizeof(INPUT));
     if (sent != 1) {
         return Result<void>::fail(
-            "[Win32Backend] SendInput failed. GetLastError=" + std::to_string(GetLastError())
+            "[Win32Backend] SendInput failed. GetLastError=" + std::to_string(GetLastError()),
+            ResultStatus::BACKEND_FAILURE
         );
     }
     return Result<void>::ok();
@@ -156,22 +221,55 @@ Result<void> Win32Backend::send_mouse_input(uint32_t flags, int32_t dx, int32_t 
 
 Result<void> Win32Backend::move_to(const PointerTarget& target) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    refresh_metrics_locked();
+
+    if (!std::isfinite(target.normalized_x) || !std::isfinite(target.normalized_y) ||
+        target.normalized_x < 0.0 || target.normalized_x > 1.0 ||
+        target.normalized_y < 0.0 || target.normalized_y > 1.0) {
+        return Result<void>::fail("[Win32Backend] Coordinates out of [0,1] bounds", ResultStatus::INVALID_REQUEST);
+    }
 
     const double nx = std::clamp(target.normalized_x, 0.0, 1.0);
     const double ny = std::clamp(target.normalized_y, 0.0, 1.0);
 
-    // Convert normalized → virtual-desktop pixel → SendInput normalized (0–65535)
-    const int64_t min_x  = m_screen_ox;
-    const int64_t min_y  = m_screen_oy;
-    const int64_t denom_x = std::max<int64_t>(1, static_cast<int64_t>(m_screen_w) - 1);
-    const int64_t denom_y = std::max<int64_t>(1, static_cast<int64_t>(m_screen_h) - 1);
+    double disp_ox = static_cast<double>(m_screen_ox);
+    double disp_oy = static_cast<double>(m_screen_oy);
+    double disp_w  = static_cast<double>(m_screen_w);
+    double disp_h  = static_cast<double>(m_screen_h);
 
-    // normalized [0,1] → pixel → SendInput space [0, 65535]
-    const int64_t pixel_x = static_cast<int64_t>(nx * static_cast<double>(m_screen_w - 1));
-    const int64_t pixel_y = static_cast<int64_t>(ny * static_cast<double>(m_screen_h - 1));
+    const std::string req_id = target.display_id.empty() ? "primary" : target.display_id;
+    if (req_id != "virtual") {
+        bool found = false;
+        for (const auto& d : m_displays) {
+            if (d.id == req_id || (req_id == "primary" && d.primary)) {
+                disp_ox = d.origin_x;
+                disp_oy = d.origin_y;
+                disp_w  = d.width;
+                disp_h  = d.height;
+                found   = true;
+                break;
+            }
+        }
+        if (!found) {
+            return Result<void>::fail(
+                "[Win32Backend] Unknown display_id: " + req_id,
+                ResultStatus::INVALID_REQUEST
+            );
+        }
+    }
 
-    const int32_t si_x = static_cast<int32_t>((pixel_x * 65535LL + denom_x / 2) / denom_x);
-    const int32_t si_y = static_cast<int32_t>((pixel_y * 65535LL + denom_y / 2) / denom_y);
+    // Target physical pixel in virtual desktop space (supports negative monitor origins)
+    const double target_px = disp_ox + nx * std::max(0.0, disp_w - 1.0);
+    const double target_py = disp_oy + ny * std::max(0.0, disp_h - 1.0);
+
+    const double v_denom_x = std::max(1.0, static_cast<double>(m_screen_w - 1));
+    const double v_denom_y = std::max(1.0, static_cast<double>(m_screen_h - 1));
+
+    const double rel_vx = std::clamp((target_px - static_cast<double>(m_screen_ox)) / v_denom_x, 0.0, 1.0);
+    const double rel_vy = std::clamp((target_py - static_cast<double>(m_screen_oy)) / v_denom_y, 0.0, 1.0);
+
+    const int32_t si_x = static_cast<int32_t>(std::llround(rel_vx * 65535.0));
+    const int32_t si_y = static_cast<int32_t>(std::llround(rel_vy * 65535.0));
 
     return send_mouse_input(
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
@@ -208,7 +306,7 @@ Result<void> Win32Backend::set_button(MouseButton button, bool down) {
         case MouseButton::Middle:
             flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
         default:
-            return Result<void>::fail("[Win32Backend] Unknown mouse button");
+            return Result<void>::fail("[Win32Backend] Unknown mouse button", ResultStatus::INVALID_REQUEST);
     }
 
     auto res = send_mouse_input(flag);
@@ -229,19 +327,17 @@ Result<void> Win32Backend::set_button(MouseButton button, bool down) {
 Result<void> Win32Backend::scroll(double horizontal, double vertical) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    Result<void> last = Result<void>::ok();
-
     if (vertical != 0.0) {
-        // WHEEL_DELTA = 120; positive = scroll up
         const int32_t data = static_cast<int32_t>(vertical * 120.0);
-        last = send_mouse_input(MOUSEEVENTF_WHEEL, 0, 0, static_cast<uint32_t>(data));
+        auto res = send_mouse_input(MOUSEEVENTF_WHEEL, 0, 0, static_cast<uint32_t>(data));
+        if (res.is_error()) return res;
     }
     if (horizontal != 0.0) {
         const int32_t data = static_cast<int32_t>(horizontal * 120.0);
         auto res = send_mouse_input(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<uint32_t>(data));
-        if (res.is_error()) last = res;
+        if (res.is_error()) return res;
     }
-    return last;
+    return Result<void>::ok();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -249,17 +345,18 @@ Result<void> Win32Backend::scroll(double horizontal, double vertical) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> Win32Backend::send_key_input(uint16_t vk, bool key_up) {
-    if (vk == 0) return Result<void>::fail("[Win32Backend] Unknown VK code");
+    if (vk == 0) return Result<void>::fail("[Win32Backend] Unknown VK code", ResultStatus::INVALID_REQUEST);
 
     INPUT input{};
-    input.type     = INPUT_KEYBOARD;
-    input.ki.wVk   = static_cast<WORD>(vk);
+    input.type       = INPUT_KEYBOARD;
+    input.ki.wVk     = static_cast<WORD>(vk);
     input.ki.dwFlags = key_up ? KEYEVENTF_KEYUP : 0;
 
     const UINT sent = SendInput(1, &input, sizeof(INPUT));
     if (sent != 1) {
         return Result<void>::fail(
-            "[Win32Backend] SendInput (key) failed. GetLastError=" + std::to_string(GetLastError())
+            "[Win32Backend] SendInput (key) failed. GetLastError=" + std::to_string(GetLastError()),
+            ResultStatus::BACKEND_FAILURE
         );
     }
     return Result<void>::ok();
@@ -268,81 +365,147 @@ Result<void> Win32Backend::send_key_input(uint16_t vk, bool key_up) {
 Result<void> Win32Backend::key_action(const KeyAction& action) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Helper: press mods (by VK), press+release key (by VK), release mods in reverse.
-    // This bypasses semantic_to_vk for composite Win32-specific letter keys.
     auto run_vk_chord = [&](std::initializer_list<uint16_t> mod_vks, uint16_t key_vk) -> Result<void> {
         std::vector<uint16_t> pressed;
         for (uint16_t mv : mod_vks) {
             auto r = send_key_input(mv, false);
-            (void)r; // best-effort
+            if (r.is_error()) {
+                for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+                    send_key_input(*it, true);
+                    m_keys_down.erase(*it);
+                }
+                return r;
+            }
+            m_keys_down.insert(mv);
             pressed.push_back(mv);
         }
-        auto r = send_key_input(key_vk, false);
-        if (r.is_error()) {
-            for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) send_key_input(*it, true);
-            return r;
+        auto r_down = send_key_input(key_vk, false);
+        if (r_down.is_error()) {
+            for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+                send_key_input(*it, true);
+                m_keys_down.erase(*it);
+            }
+            return r_down;
         }
-        send_key_input(key_vk, true);
-        for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) send_key_input(*it, true);
-        return Result<void>::ok();
+        m_keys_down.insert(key_vk);
+        auto r_up = send_key_input(key_vk, true);
+        m_keys_down.erase(key_vk);
+        for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+            send_key_input(*it, true);
+            m_keys_down.erase(*it);
+        }
+        return r_up;
     };
 
-    // Composite system actions — use VK codes directly to avoid adding letter
-    // keys to the SemanticKey enum (which is meant for semantic actions only).
     switch (action.key) {
         case SemanticKey::VirtualDesktopNext:
-            // Ctrl+Win+Right
             return run_vk_chord({VK_LCONTROL, VK_LWIN}, VK_RIGHT);
         case SemanticKey::VirtualDesktopPrev:
-            // Ctrl+Win+Left
             return run_vk_chord({VK_LCONTROL, VK_LWIN}, VK_LEFT);
         case SemanticKey::WindowSwitcher:
-            // Alt+Tab
             return run_vk_chord({VK_LMENU}, VK_TAB);
         case SemanticKey::ShowDesktop:
-            // Win+D
             return run_vk_chord({VK_LWIN}, 'D');
         case SemanticKey::TaskView:
-            // Win+Tab
             return run_vk_chord({VK_LWIN}, VK_TAB);
         case SemanticKey::WindowClose:
-            // Alt+F4
             return run_vk_chord({VK_LMENU}, VK_F4);
         case SemanticKey::Screenshot:
-            // Win+Shift+S
             return run_vk_chord({VK_LWIN, VK_LSHIFT}, 'S');
         default: break;
     }
 
-    // Press modifiers
-    for (const SemanticKey& mod : action.modifiers) {
-        uint16_t vk = semantic_to_vk(mod);
-        if (vk == 0) continue;
-        send_key_input(vk, false);
-        m_keys_down.insert(vk);
+    // Validate main key and every modifier upfront
+    uint16_t main_vk = semantic_to_vk(action.key);
+    if (main_vk == 0) {
+        return Result<void>::fail("[Win32Backend] Unknown SemanticKey", ResultStatus::INVALID_REQUEST);
     }
 
-    // Main key
-    uint16_t vk = semantic_to_vk(action.key);
-    if (vk == 0) return Result<void>::fail("[Win32Backend] Unknown SemanticKey");
-
-    auto r = send_key_input(vk, !action.down);
-    if (action.down) {
-        m_keys_down.insert(vk);
-    } else {
-        m_keys_down.erase(vk);
-    }
-
-    // Release modifiers in reverse
-    for (auto it = action.modifiers.rbegin(); it != action.modifiers.rend(); ++it) {
-        uint16_t mvk = semantic_to_vk(*it);
-        if (mvk) {
-            send_key_input(mvk, true);
-            m_keys_down.erase(mvk);
+    std::vector<uint16_t> mod_vks;
+    std::unordered_set<uint16_t> seen_mods;
+    for (SemanticKey mod : action.modifiers) {
+        if (!is_modifier_key(mod)) {
+            return Result<void>::fail("[Win32Backend] Non-modifier in modifiers", ResultStatus::INVALID_REQUEST);
         }
+        uint16_t mvk = semantic_to_vk(mod);
+        if (mvk == 0) {
+            return Result<void>::fail("[Win32Backend] Unknown modifier key", ResultStatus::INVALID_REQUEST);
+        }
+        if (!seen_mods.insert(mvk).second) {
+            return Result<void>::fail("[Win32Backend] Duplicate modifier key", ResultStatus::INVALID_REQUEST);
+        }
+        mod_vks.push_back(mvk);
     }
 
-    return r;
+    if (action.atomic_chord) {
+        std::vector<uint16_t> pressed_mods;
+        for (uint16_t mvk : mod_vks) {
+            auto r = send_key_input(mvk, false);
+            if (r.is_error()) {
+                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                    send_key_input(*it, true);
+                    m_keys_down.erase(*it);
+                }
+                return r;
+            }
+            m_keys_down.insert(mvk);
+            pressed_mods.push_back(mvk);
+        }
+
+        auto r_down = send_key_input(main_vk, false);
+        if (r_down.is_error()) {
+            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                send_key_input(*it, true);
+                m_keys_down.erase(*it);
+            }
+            return r_down;
+        }
+        m_keys_down.insert(main_vk);
+
+        auto r_up = send_key_input(main_vk, true);
+        m_keys_down.erase(main_vk);
+
+        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+            send_key_input(*it, true);
+            m_keys_down.erase(*it);
+        }
+        return r_up;
+    }
+
+    // Persistent key press or release
+    if (action.down) {
+        std::vector<uint16_t> pressed_mods;
+        for (uint16_t mvk : mod_vks) {
+            auto r = send_key_input(mvk, false);
+            if (r.is_error()) {
+                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                    send_key_input(*it, true);
+                    m_keys_down.erase(*it);
+                }
+                return r;
+            }
+            m_keys_down.insert(mvk);
+            pressed_mods.push_back(mvk);
+        }
+        auto r = send_key_input(main_vk, false);
+        if (r.is_error()) {
+            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                send_key_input(*it, true);
+                m_keys_down.erase(*it);
+            }
+            return r;
+        }
+        m_keys_down.insert(main_vk);
+        return Result<void>::ok();
+    } else {
+        auto r = send_key_input(main_vk, true);
+        m_keys_down.erase(main_vk);
+        for (auto it = mod_vks.rbegin(); it != mod_vks.rend(); ++it) {
+            send_key_input(*it, true);
+            m_keys_down.erase(*it);
+        }
+        return r;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -350,8 +513,6 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> Win32Backend::release_all() noexcept {
-    // Called without holding the lock to avoid deadlock in destructor scenarios.
-    // We copy tracked state, then clear.
     std::vector<uint8_t>  btns;
     std::vector<uint16_t> keys;
     {
@@ -371,15 +532,15 @@ Result<void> Win32Backend::release_all() noexcept {
             default: continue;
         }
         INPUT input{};
-        input.type = INPUT_MOUSE;
+        input.type       = INPUT_MOUSE;
         input.mi.dwFlags = static_cast<DWORD>(flag);
         if (SendInput(1, &input, sizeof(INPUT)) != 1) all_ok = false;
     }
 
     for (uint16_t vk : keys) {
         INPUT input{};
-        input.type    = INPUT_KEYBOARD;
-        input.ki.wVk  = static_cast<WORD>(vk);
+        input.type       = INPUT_KEYBOARD;
+        input.ki.wVk     = static_cast<WORD>(vk);
         input.ki.dwFlags = KEYEVENTF_KEYUP;
         if (SendInput(1, &input, sizeof(INPUT)) != 1) all_ok = false;
     }
@@ -392,7 +553,7 @@ Result<void> Win32Backend::release_all() noexcept {
 
     return all_ok
         ? Result<void>::ok()
-        : Result<void>::fail("[Win32Backend] release_all: one or more releases failed");
+        : Result<void>::fail("[Win32Backend] release_all: one or more releases failed", ResultStatus::BACKEND_FAILURE);
 }
 
 Result<void> Win32Backend::shutdown() noexcept {
@@ -407,14 +568,33 @@ Result<PointerTarget> Win32Backend::get_cursor_position() {
     POINT pt{};
     if (!GetCursorPos(&pt)) {
         return Result<PointerTarget>::fail(
-            "[Win32Backend] GetCursorPos failed. GetLastError=" + std::to_string(GetLastError())
+            "[Win32Backend] GetCursorPos failed. GetLastError=" + std::to_string(GetLastError()),
+            ResultStatus::BACKEND_FAILURE
         );
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    const double nx = static_cast<double>(pt.x - m_screen_ox)
+    refresh_metrics_locked();
+
+    const double px = static_cast<double>(pt.x);
+    const double py = static_cast<double>(pt.y);
+
+    for (const auto& d : m_displays) {
+        if (px >= d.origin_x && px < d.origin_x + d.width &&
+            py >= d.origin_y && py < d.origin_y + d.height) {
+            const double nx = (px - d.origin_x) / std::max(1.0, d.width - 1.0);
+            const double ny = (py - d.origin_y) / std::max(1.0, d.height - 1.0);
+            return Result<PointerTarget>::ok({
+                d.id,
+                std::clamp(nx, 0.0, 1.0),
+                std::clamp(ny, 0.0, 1.0)
+            });
+        }
+    }
+
+    const double nx = (px - static_cast<double>(m_screen_ox))
                       / static_cast<double>(std::max(1, m_screen_w - 1));
-    const double ny = static_cast<double>(pt.y - m_screen_oy)
+    const double ny = (py - static_cast<double>(m_screen_oy))
                       / static_cast<double>(std::max(1, m_screen_h - 1));
 
     return Result<PointerTarget>::ok({"primary",

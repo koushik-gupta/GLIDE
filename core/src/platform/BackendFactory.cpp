@@ -2,14 +2,17 @@
  * @file platform/BackendFactory.cpp
  * @brief Selects and constructs the appropriate IInputBackend.
  *
- * Platform-specific backend headers are conditionally included here only.
- * The rest of the engine includes only IInputBackend.hpp and BackendFactory.hpp.
+ * Distinguishes native X11, native Wayland, and explicit XWayland compatibility.
+ * Under a Wayland session, XWayland is never selected automatically merely
+ * because DISPLAY is set.
  */
 
 #include "platform/BackendFactory.hpp"
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <string>
 
-// ---- Platform-specific backend headers ------------------------------------
 #if defined(_WIN32)
     #include "platform/windows/Win32Backend.hpp"
 #elif defined(__APPLE__) && defined(__MACH__)
@@ -17,8 +20,6 @@
 #elif defined(__linux__)
     #include "platform/linux/X11Backend.hpp"
     #include "platform/linux/WaylandBackend.hpp"
-    #include <cstdlib>  // getenv
-    #include <string>
 #endif
 
 namespace gestureflow {
@@ -26,20 +27,34 @@ namespace platform {
 
 const char* backend_kind_name(BackendKind kind) noexcept {
     switch (kind) {
-        case BackendKind::Win32:   return "Win32";
-        case BackendKind::Quartz:  return "Quartz/CoreGraphics";
-        case BackendKind::X11:     return "X11/XTest";
-        case BackendKind::Wayland: return "Wayland/libei";
-        case BackendKind::Fake:    return "FakeBackend (test only)";
-        default:                   return "Unknown";
+        case BackendKind::Win32:    return "Win32";
+        case BackendKind::Quartz:   return "Quartz/CoreGraphics";
+        case BackendKind::X11:      return "X11/XTest";
+        case BackendKind::XWayland: return "XWayland/XTest (compatibility)";
+        case BackendKind::Wayland:  return "Wayland/libei";
+        case BackendKind::Fake:     return "FakeBackend";
+        default:                    return "Unknown";
     }
 }
 
-BackendSelection create_backend() {
+namespace {
+
+bool env_flag_enabled(const char* name) {
+    const char* val = std::getenv(name);
+    if (!val || *val == '\0') return false;
+    return std::strcmp(val, "1") == 0 ||
+           std::strcmp(val, "true") == 0 ||
+           std::strcmp(val, "TRUE") == 0 ||
+           std::strcmp(val, "yes") == 0;
+}
+
+} // anonymous namespace
+
+BackendSelection create_backend(const BackendOptions& options) {
     BackendSelection sel;
 
 #if defined(_WIN32)
-    // ---- Windows -------------------------------------------------------------
+    sel.session_type = "win32";
     auto backend = std::make_unique<windows::Win32Backend>();
     if (!backend->capabilities().empty()) {
         sel.kind    = BackendKind::Win32;
@@ -51,7 +66,7 @@ BackendSelection create_backend() {
     }
 
 #elif defined(__APPLE__) && defined(__MACH__)
-    // ---- macOS ---------------------------------------------------------------
+    sel.session_type = "quartz";
     auto backend = std::make_unique<macos::QuartzBackend>();
     if (!backend->capabilities().empty()) {
         sel.kind    = BackendKind::Quartz;
@@ -66,90 +81,73 @@ BackendSelection create_backend() {
     }
 
 #elif defined(__linux__)
-    // ---- Linux: detect display session ----------------------------------------
-    //
-    // Detection order (most-authoritative first):
-    //   1. XDG_SESSION_TYPE  -- set by the login manager on modern systemd systems
-    //   2. WAYLAND_DISPLAY   -- set by every Wayland compositor
-    //   3. DISPLAY           -- set by X11 and XWayland
-    //
-    // We intentionally check XDG_SESSION_TYPE BEFORE DISPLAY, because under
-    // XWayland both DISPLAY and WAYLAND_DISPLAY are set, but input injected
-    // via XTest through XWayland does NOT reach native Wayland applications.
-    // Respecting XDG_SESSION_TYPE=wayland means we pick the Wayland backend
-    // (or fail clearly) instead of silently routing through XWayland.
-    const char* xdg_session_type = std::getenv("XDG_SESSION_TYPE");
-    const char* wayland_display  = std::getenv("WAYLAND_DISPLAY");
-    const char* x_display        = std::getenv("DISPLAY");
+    const char* xdg_session     = std::getenv("XDG_SESSION_TYPE");
+    const char* wayland_display = std::getenv("WAYLAND_DISPLAY");
+    const char* x_display       = std::getenv("DISPLAY");
 
-    bool is_wayland_session = false;
-    if (xdg_session_type != nullptr && xdg_session_type[0] != '\0') {
-        is_wayland_session = (std::string(xdg_session_type) == "wayland");
-    } else {
-        // Fallback: infer from WAYLAND_DISPLAY when XDG_SESSION_TYPE absent
-        is_wayland_session = (wayland_display != nullptr && wayland_display[0] != '\0');
-    }
+    const bool is_wayland_session =
+        (wayland_display != nullptr && *wayland_display != '\0') ||
+        (xdg_session != nullptr && std::strcmp(xdg_session, "wayland") == 0);
+
+    const bool has_x11_display = (x_display != nullptr && *x_display != '\0');
+    const bool allow_xwayland  = options.allow_xwayland || env_flag_enabled("GLIDE_ALLOW_XWAYLAND");
 
     if (is_wayland_session) {
-        // Pure Wayland session: try native Wayland backend first.
-        // XTest via XWayland is deliberately NOT selected here — it silently
-        // fails to reach native Wayland clients.
+        sel.session_type = "wayland";
+        // 1. Try native Wayland backend first
         auto wl_backend = std::make_unique<wayland::WaylandBackend>();
-        if (wl_backend->is_available()) {
+        if (wl_backend->is_available() && !wl_backend->capabilities().empty()) {
             sel.kind    = BackendKind::Wayland;
-            sel.reason  = "Linux/Wayland backend ready";
+            sel.reason  = "Linux/Wayland native backend ready (XDG RemoteDesktop Portal + libei)";
             sel.backend = std::move(wl_backend);
-        } else if (x_display != nullptr && x_display[0] != '\0') {
-            // libei not yet available — degrade to XWayland with explicit warning
+        } else if (allow_xwayland && has_x11_display) {
+            // 2. Explicit user-selected XWayland compatibility fallback ONLY
             auto x11_backend = std::make_unique<linux_x11::X11Backend>();
             if (x11_backend->is_available()) {
-                sel.kind    = BackendKind::X11;
-                sel.reason  = std::string(
-                    "Wayland session detected but libei unavailable. "
-                    "Degrading to XWayland/XTest (DISPLAY=") + x_display +
-                    "). Native Wayland apps will NOT receive input. "
-                    "Install libei for full Wayland support.";
-                sel.backend = std::move(x11_backend);
-                std::cerr << "[BackendFactory] WARNING: " << sel.reason << "\n";
+                sel.kind         = BackendKind::XWayland;
+                sel.session_type = "xwayland";
+                sel.reason       = std::string("XWayland compatibility backend explicitly enabled (DISPLAY=")
+                                 + x_display + "); limitation: native Wayland applications cannot receive XTest input";
+                sel.backend      = std::move(x11_backend);
             } else {
                 sel.kind   = BackendKind::Unknown;
-                sel.reason = "Linux Wayland backend not yet implemented (libei required). "
-                             "XWayland/XTest also unavailable. "
-                             "See docs/12_CROSS_PLATFORM_ARCHITECTURE.md section 5.4.";
+                sel.reason = "Wayland session active and explicit XWayland fallback failed (XTest unavailable).";
             }
         } else {
+            // 3. Do NOT silently degrade from Wayland to XWayland
             sel.kind   = BackendKind::Unknown;
-            sel.reason = "Linux Wayland backend not yet implemented (libei required). "
-                         "See docs/12_CROSS_PLATFORM_ARCHITECTURE.md section 5.4.";
+            sel.reason = "Wayland session detected, but native Wayland backend (XDG Desktop Portal RemoteDesktop + libei) "
+                         "is unavailable in this build/environment, and automatic XWayland degradation is disabled by "
+                         "safety policy because XTest cannot control native Wayland windows. "
+                         "Set GLIDE_ALLOW_XWAYLAND=1 only if explicit XWayland-only compatibility is desired.";
         }
-    } else if (x_display != nullptr && x_display[0] != '\0') {
-        // X11 session
+    } else if (has_x11_display) {
+        sel.session_type = "x11";
         auto backend = std::make_unique<linux_x11::X11Backend>();
         if (backend->is_available()) {
             sel.kind    = BackendKind::X11;
-            sel.reason  = std::string("Linux/X11 backend ready (DISPLAY=") + x_display + ")";
+            sel.reason  = std::string("Linux/X11 native backend ready (DISPLAY=") + x_display + ")";
             sel.backend = std::move(backend);
         } else {
             sel.kind   = BackendKind::Unknown;
-            sel.reason = "X11 DISPLAY found but XTest extension is unavailable. "
-                         "Ensure libxtst-dev is installed.";
+            sel.reason = "X11 display found, but XTest extension or X server connection is unavailable.";
         }
     } else {
+        sel.session_type = "headless";
         sel.kind   = BackendKind::Unknown;
-        sel.reason = "Linux: XDG_SESSION_TYPE, DISPLAY, and WAYLAND_DISPLAY are all "
-                     "unset or empty. Cannot determine the active display session.";
+        sel.reason = "Linux: neither WAYLAND_DISPLAY nor DISPLAY is set. Cannot determine active desktop session.";
     }
 
 #else
     sel.kind   = BackendKind::Unknown;
-    sel.reason = "Unsupported platform. See docs/12_CROSS_PLATFORM_ARCHITECTURE.md.";
+    sel.reason = "Unsupported platform.";
 #endif
 
     if (sel.kind == BackendKind::Unknown) {
         std::cerr << "[BackendFactory] No usable input backend: " << sel.reason << "\n";
     } else {
         std::cout << "[BackendFactory] Selected backend: "
-                  << backend_kind_name(sel.kind) << " -- " << sel.reason << "\n";
+                  << backend_kind_name(sel.kind) << " — " << sel.reason << "\n";
     }
 
     return sel;

@@ -11,9 +11,10 @@
 #ifdef _WIN32
 
 #include "platform/IInputBackend.hpp"
+#include <cstdint>
 #include <mutex>
 #include <unordered_set>
-#include <cstdint>
+#include <vector>
 
 namespace gestureflow {
 namespace platform {
@@ -27,26 +28,27 @@ public:
     BackendCapabilities capabilities() const override;
     Result<std::vector<DisplayInfo>> displays() override;
 
-    Result<void> move_to(const PointerTarget& target)    override;
-    Result<void> move_by(double dx, double dy)           override;
+    Result<void> move_to(const PointerTarget& target)      override;
+    Result<void> move_by(double dx, double dy)             override;
     Result<void> set_button(MouseButton button, bool down) override;
     Result<void> scroll(double horizontal, double vertical) override;
-    Result<void> key_action(const KeyAction& action)     override;
-    Result<void> release_all() noexcept                  override;
-    Result<void> shutdown()    noexcept                  override;
-    Result<PointerTarget> get_cursor_position()          override;
+    Result<void> key_action(const KeyAction& action)       override;
+    Result<void> release_all() noexcept                    override;
+    Result<void> shutdown()    noexcept                    override;
+    Result<PointerTarget> get_cursor_position()            override;
 
 private:
     Result<void> send_mouse_input(uint32_t flags, int32_t dx = 0, int32_t dy = 0, uint32_t data = 0);
     Result<void> send_key_input(uint16_t vk, bool key_up);
     uint16_t     semantic_to_vk(SemanticKey key) const;
-    void         refresh_metrics();
+    void         refresh_metrics_locked();
 
     mutable std::mutex           m_mutex;
     int                          m_screen_w  = 1;
     int                          m_screen_h  = 1;
     int                          m_screen_ox = 0;
     int                          m_screen_oy = 0;
+    std::vector<DisplayInfo>     m_displays;
 
     std::unordered_set<uint8_t>  m_buttons_down;   // MouseButton values
     std::unordered_set<uint16_t> m_keys_down;       // VK codes

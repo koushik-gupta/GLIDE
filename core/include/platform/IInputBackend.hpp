@@ -15,6 +15,7 @@
 #pragma once
 
 #include "platform/Types.hpp"
+#include <chrono>
 
 namespace gestureflow {
 namespace platform {
@@ -82,12 +83,47 @@ public:
     /// Orderly shutdown. Must call release_all() internally.
     virtual Result<void> shutdown() noexcept = 0;
 
-    // ─── Cursor query (optional) ──────────────────────────────────────────
+    // ─── Cursor query ─────────────────────────────────────────────────────
 
     /// Returns current cursor position in normalized coordinates on its display.
     /// If unsupported, returns an error result (not an exception).
     virtual Result<PointerTarget> get_cursor_position() {
-        return Result<PointerTarget>::fail("get_cursor_position not supported by this backend");
+        return Result<PointerTarget>::fail(
+            "get_cursor_position not supported by this backend",
+            ResultStatus::UNSUPPORTED_CAPABILITY
+        );
+    }
+
+    /// Returns structured cursor telemetry (coordinates, display, timestamp, freshness).
+    virtual Result<CursorTelemetry> query_cursor_telemetry() {
+        auto pos = get_cursor_position();
+        if (pos.is_error()) {
+            return Result<CursorTelemetry>::fail(pos.error().message, pos.error().status);
+        }
+        CursorTelemetry tel;
+        tel.display_id       = pos.value().display_id.empty() ? "primary" : pos.value().display_id;
+        tel.normalized_x     = pos.value().normalized_x;
+        tel.normalized_y     = pos.value().normalized_y;
+        tel.coordinate_space = "normalized";
+        tel.fresh            = true;
+        tel.age_ms           = 0;
+        tel.timestamp_ms     = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+
+        auto disp = displays();
+        if (disp.is_ok() && !disp.value().empty()) {
+            const DisplayInfo* matched = &disp.value().front();
+            for (const auto& d : disp.value()) {
+                if (d.id == tel.display_id) {
+                    matched = &d;
+                    break;
+                }
+            }
+            tel.pixel_x = matched->origin_x + tel.normalized_x * std::max(1.0, matched->width - 1.0);
+            tel.pixel_y = matched->origin_y + tel.normalized_y * std::max(1.0, matched->height - 1.0);
+        }
+        return Result<CursorTelemetry>::ok(std::move(tel));
     }
 
 protected:

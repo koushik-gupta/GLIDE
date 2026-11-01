@@ -47,11 +47,12 @@ endif()
 # Platform link libraries
 if(WIN32)
     target_link_libraries(gestureflow_core PRIVATE
-        user32        # SendInput, mouse/keyboard simulation
-        kernel32      # Process, thread management
-        gdi32         # Screen capture hooks
-        ws2_32        # Winsock -- for IPC with Python/Rust layers
-        winmm         # Multimedia timers (high-res timing)
+        user32        # SendInput, mouse/keyboard simulation, EnumDisplayMonitors
+        kernel32      # Process, thread, named pipe management
+        advapi32      # Security descriptors, DACLs, token SID queries
+        gdi32         # Display DPI / device caps
+        ws2_32        # Socket utilities
+        winmm         # Multimedia timers
     )
 elseif(APPLE)
     target_link_libraries(gestureflow_core PRIVATE
@@ -59,6 +60,8 @@ elseif(APPLE)
         "-framework Carbon"
     )
 elseif(UNIX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(gestureflow_core PRIVATE Threads::Threads)
     find_package(X11 QUIET)
     if(X11_FOUND AND X11_Xtst_FOUND)
         target_compile_definitions(gestureflow_core PRIVATE GESTUREFLOW_HAS_X11)
@@ -66,6 +69,10 @@ elseif(UNIX)
             ${X11_LIBRARIES}
             ${X11_Xtst_LIB}
         )
+        if(X11_Xrandr_FOUND)
+            target_compile_definitions(gestureflow_core PRIVATE GESTUREFLOW_HAS_XRANDR)
+            target_link_libraries(gestureflow_core PRIVATE ${X11_Xrandr_LIB})
+        endif()
         message(STATUS "GestureFlow: X11/XTest found -- X11Backend enabled")
     else()
         message(STATUS "GestureFlow: X11/XTest not found -- X11Backend will be a stub")
