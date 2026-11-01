@@ -7,6 +7,7 @@ import csv
 import math
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -26,6 +27,7 @@ from input_client import (  # noqa: E402
     DisplayGeometry,
     InputClient,
     MouseButton as _IpcButton,
+    handle_daemon_control_line,
 )
 from gestures import StageTimer  # noqa: E402
 from tracker import HybridTracker, TrackerFrame  # noqa: E402
@@ -426,6 +428,7 @@ class HybridOrchestrator:
 
         self._mouse_override_until: float = -1e9
         self._in_override_paused: bool = False
+        self._external_ui_paused: bool = False
         self._pending_wink_release: Optional[Tuple[float, str]] = None
         self._last_t: Optional[float] = None
         self._last_nav_banner: Tuple[float, str] = (-1e9, "")
@@ -459,6 +462,17 @@ class HybridOrchestrator:
                     "blink",
                     "mouse_override",
                 ]
+            )
+
+    def set_external_pause(self, paused: bool) -> None:
+        """Record explicit user/daemon pause or resume so camera frames respect it."""
+        self._external_ui_paused = bool(paused)
+        if paused:
+            self._pending_wink_release = None
+        else:
+            self._expected_cursor = self.mouse.sync_from_os()
+            self.gaze_detector.notify_external_cursor_move(
+                self._expected_cursor[0], self._expected_cursor[1]
             )
 
     def close(self) -> None:
@@ -500,7 +514,7 @@ class HybridOrchestrator:
         in_mouse_override = t < self._mouse_override_until
         if not in_mouse_override and self._in_override_paused:
             self._in_override_paused = False
-            if hasattr(self.mouse, "resume"):
+            if not self._external_ui_paused and hasattr(self.mouse, "resume"):
                 self.mouse.resume()
             self._expected_cursor = self.mouse.sync_from_os()
 
@@ -527,7 +541,7 @@ class HybridOrchestrator:
         jump_x = float("nan")
         jump_y = float("nan")
 
-        if in_mouse_override:
+        if self._external_ui_paused or in_mouse_override:
             self.hand.suppress(t)
             if gaze_sample is not None:
                 self.gaze_detector.update(
@@ -537,7 +551,7 @@ class HybridOrchestrator:
                     is_blink=is_blink,
                     inhibit_jump=True,
                 )
-            active_mode = "MOUSE_OVERRIDE"
+            active_mode = "PAUSED" if self._external_ui_paused else "MOUSE_OVERRIDE"
             applied_dx, applied_dy = 0.0, 0.0
             scroll_ticks = 0
             swipe_action = ""
@@ -756,6 +770,51 @@ def run_calibration_routine(
         cv2.destroyWindow(win_name)
 
 
+def start_daemon_control_listener(
+    client: Optional[InputClient],
+    orchestrator: Optional[HybridOrchestrator] = None,
+    *,
+    stdin_stream=None,
+    stdout_stream=None,
+) -> threading.Thread:
+    """
+    Start a background daemon thread consuming `GLIDE_CTRL_REQ {...}` lines from
+    the Rust supervisor on stdin and writing correlated `GLIDE_CTRL_RESP {...}`
+    responses to stdout after routing the command through the worker's active
+    InputClient session (§4).
+    """
+    in_stream = stdin_stream if stdin_stream is not None else sys.stdin
+    out_stream = stdout_stream if stdout_stream is not None else sys.stdout
+    out_lock = threading.Lock()
+
+    def _on_pause_changed(paused: bool) -> None:
+        if orchestrator is not None:
+            orchestrator.set_external_pause(paused)
+
+    def _loop() -> None:
+        if in_stream is None:
+            return
+        try:
+            for raw_line in in_stream:
+                if not raw_line:
+                    break
+                resp_line = handle_daemon_control_line(
+                    raw_line,
+                    client,
+                    on_pause_state_changed=_on_pause_changed,
+                )
+                if resp_line is not None and out_stream is not None:
+                    with out_lock:
+                        out_stream.write(resp_line + "\n")
+                        out_stream.flush()
+        except Exception:
+            pass
+
+    th = threading.Thread(target=_loop, name="glide-daemon-ctrl-listener", daemon=True)
+    th.start()
+    return th
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="GestureFlow v5 Hybrid Gaze + Hand Controller"
@@ -934,6 +993,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if ipc_client is not None:
+        start_daemon_control_listener(ipc_client, orchestrator)
         # Notify the Rust supervisor that the Python worker has established its
         # native IPC session and is safely paused and operational (§13D).
         print(

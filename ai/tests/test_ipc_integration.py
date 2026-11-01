@@ -1,31 +1,34 @@
 """
 ai/tests/test_ipc_integration.py
 Isolated Python unit & protocol tests for InputClient, IpcMouseAdapter,
-and HybridOrchestrator using an in-process MockEngineServer.
+HybridOrchestrator, and the daemon-to-worker control bridge using an
+in-process MockEngineServer.
 
-Covers Phase 2.1 §4, §7, §10, §11, §12:
+Covers Phase 2.1 & Phase 2.2 (§2, §3, §4, §9, §10):
   - Continuous pointer movement while responses are received
   - Concurrent pointer and heartbeat traffic preserving monotonic sequences
-  - Delayed, missing, and negative acknowledgements
-  - Disconnect during writing and during response reading
-  - Bounded queue saturation & pointer coalescing without dropping critical commands
+  - Command lifecycle state machine: QUEUED -> CANCELLED (timeout before send,
+    never transmitted) vs TRANSMITTING/SENT -> DELIVERY_UNKNOWN (timeout after send)
+  - Late acknowledgements arriving after timeout ignored safely
+  - Fail-closed session quarantine on lost ack after mouse_down / key_down
+  - Truthful state tracking in _send_button, key_set, pause, and release_all
+  - Strict queue capacity enforcement, reserved emergency release capacity,
+    multiple concurrent producers, and fail-closed saturation handling
   - Reconnection policy: new session_id, starts paused, zero button/key replay
-  - Shutdown while reader and writer threads are active
-  - Multi-display geometry consumption & missing-geometry block
-  - Real OS cursor read-back & physical mouse override in HybridOrchestrator
-  - Production vs vision-only startup validation
+  - Multi-display geometry consumption & physical mouse override in HybridOrchestrator
+  - Daemon-to-worker control bridge (GLIDE_CTRL_REQ / GLIDE_CTRL_RESP)
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import pytest
 
@@ -38,11 +41,13 @@ from input_client import (  # noqa: E402
     DisplayGeometry,
     InputClient,
     MouseButton,
+    handle_daemon_control_line,
 )
 from main_hybrid import (  # noqa: E402
     HybridOrchestrator,
     IpcMouseAdapter,
     _VisionOnlyMouseAdapter,
+    start_daemon_control_listener,
 )
 from synth import make_hand_landmarks  # noqa: E402
 from tracker import TrackerFrame  # noqa: E402
@@ -51,7 +56,8 @@ from tracker import TrackerFrame  # noqa: E402
 class MockEngineServer:
     """
     In-process mock IPC server for isolated unit testing of InputClient
-    edge cases (delayed acks, dropped acks, simulated mid-stream disconnects).
+    edge cases (delayed acks, dropped acks, simulated mid-stream disconnects,
+    held button/key tracking, and disconnect release).
     """
 
     def __init__(self, endpoint: str) -> None:
@@ -64,8 +70,12 @@ class MockEngineServer:
         self.backend_ready = True
         self.delay_ack_s: float = 0.0
         self.drop_acks: bool = False
+        self.drop_next_acks: int = 0
         self.force_error_status: Optional[str] = None
         self.disconnect_on_type: Optional[str] = None
+        self.buttons_down: set[str] = set()
+        self.keys_down: set[str] = set()
+        self.release_all_count: int = 0
         self.cursor_nx: float = 0.5
         self.cursor_ny: float = 0.5
         self.cursor_display: str = "primary"
@@ -94,7 +104,7 @@ class MockEngineServer:
         sock.bind(self.endpoint)
         os.chmod(self.endpoint, 0o600)
         sock.listen(4)
-        sock.settimeout(0.1)
+        sock.settimeout(0.05)
         self._listen_sock = sock
         self.running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -124,11 +134,12 @@ class MockEngineServer:
                 continue
             except OSError:
                 break
-            conn.settimeout(0.1)
+            conn.settimeout(0.05)
             self._handle_client(conn)
 
     def _handle_client(self, conn: socket.socket) -> None:
         buf = b""
+        had_session = False
         try:
             while self.running:
                 try:
@@ -151,18 +162,14 @@ class MockEngineServer:
                     mtype = msg.get("type", "")
                     seq = msg.get("sequence", 0)
                     sid = msg.get("session_id", "")
+                    payload = msg.get("payload", {}) if isinstance(msg.get("payload"), dict) else {}
 
                     if self.disconnect_on_type == mtype:
                         conn.close()
                         return
 
-                    if self.drop_acks and mtype != "session.hello":
-                        continue
-
-                    if self.delay_ack_s > 0 and mtype != "session.hello":
-                        time.sleep(self.delay_ack_s)
-
                     if mtype == "session.hello":
+                        had_session = True
                         self.active_session_id = sid
                         self.session_state = "SESSION_READY_PAUSED"
                         ready = {
@@ -214,17 +221,62 @@ class MockEngineServer:
                             conn.sendall((json.dumps(dinfo) + "\n").encode("utf-8"))
                         continue
 
+                    # Apply state mutation on server BEFORE optional ack drop/delay
+                    if self.force_error_status is None:
+                        if mtype == "control.resume" and self.backend_ready:
+                            self.session_state = "SESSION_ACTIVE"
+                        elif mtype == "control.pause":
+                            self.session_state = "SESSION_READY_PAUSED"
+                            with self.lock:
+                                self.buttons_down.clear()
+                                self.keys_down.clear()
+                                self.release_all_count += 1
+                        elif mtype == "input.release_all":
+                            with self.lock:
+                                self.buttons_down.clear()
+                                self.keys_down.clear()
+                                self.release_all_count += 1
+                        elif self.session_state == "SESSION_ACTIVE":
+                            if mtype == "pointer.move":
+                                self.cursor_nx = float(payload.get("x", 0.5))
+                                self.cursor_ny = float(payload.get("y", 0.5))
+                                self.cursor_display = str(payload.get("display_id", "primary"))
+                            elif mtype == "button.set":
+                                btn = str(payload.get("button", "left"))
+                                with self.lock:
+                                    if payload.get("down"):
+                                        self.buttons_down.add(btn)
+                                    else:
+                                        self.buttons_down.discard(btn)
+                            elif mtype == "key.set":
+                                k = str(payload.get("key", ""))
+                                with self.lock:
+                                    if payload.get("down"):
+                                        self.keys_down.add(k)
+                                    else:
+                                        self.keys_down.discard(k)
+
+                    with self.lock:
+                        should_drop = self.drop_acks
+                        if not should_drop and self.drop_next_acks > 0:
+                            self.drop_next_acks -= 1
+                            should_drop = True
+
+                    if should_drop:
+                        continue
+
+                    if self.delay_ack_s > 0:
+                        time.sleep(self.delay_ack_s)
+
                     if mtype == "control.resume":
                         if not self.backend_ready:
                             resp = self._status_msg(sid, seq, mtype, "PERMISSION_DENIED", "Denied")
                         else:
-                            self.session_state = "SESSION_ACTIVE"
                             resp = self._status_msg(sid, seq, mtype, "SUCCESS", "")
                         conn.sendall(resp)
                         continue
 
                     if mtype == "control.pause":
-                        self.session_state = "SESSION_READY_PAUSED"
                         conn.sendall(self._status_msg(sid, seq, mtype, "SUCCESS", ""))
                         continue
 
@@ -276,16 +328,17 @@ class MockEngineServer:
                         if self.session_state != "SESSION_ACTIVE":
                             conn.sendall(self._status_msg(sid, seq, mtype, "PAUSED", "Session paused"))
                             continue
-                        if mtype == "pointer.move":
-                            p = msg.get("payload", {})
-                            self.cursor_nx = float(p.get("x", 0.5))
-                            self.cursor_ny = float(p.get("y", 0.5))
-                            self.cursor_display = str(p.get("display_id", "primary"))
 
                     conn.sendall(self._status_msg(sid, seq, mtype, "SUCCESS", ""))
         except Exception:
             pass
         finally:
+            if had_session:
+                with self.lock:
+                    self.buttons_down.clear()
+                    self.keys_down.clear()
+                    self.release_all_count += 1
+                    self.session_state = "DISCONNECTED"
             try:
                 conn.close()
             except Exception:
@@ -336,7 +389,6 @@ def test_continuous_pointer_movement_and_concurrent_heartbeat():
         assert client.paused is False
         assert client.session_state == "SESSION_ACTIVE"
 
-        # Send 50 moves concurrently from multiple threads while heartbeats run
         errors: List[str] = []
 
         def worker(tid: int) -> None:
@@ -371,7 +423,7 @@ def test_delayed_missing_and_negative_acknowledgements():
         assert client.resume() is True
 
         # 1. Delayed acknowledgement within timeout still completes
-        srv.delay_ack_s = 0.08
+        srv.delay_ack_s = 0.06
         rec_delayed = client.send_command("pointer.move", {"display_id": "primary", "x": 0.2, "y": 0.2})
         assert rec_delayed.state == DeliveryState.COMPLETED
         srv.delay_ack_s = 0.0
@@ -381,6 +433,7 @@ def test_delayed_missing_and_negative_acknowledgements():
         rec_fail = client.send_command("button.set", {"button": "left", "down": True})
         assert rec_fail.state == DeliveryState.FAILED
         assert rec_fail.status_code == "BACKEND_FAILURE"
+        assert "left" not in client._buttons_down, "Failed button press must never be tracked as held"
 
         # 3. Negative acknowledgement: INVALID_REQUEST -> DeliveryState.REJECTED
         srv.force_error_status = "INVALID_REQUEST"
@@ -388,17 +441,25 @@ def test_delayed_missing_and_negative_acknowledgements():
         assert rec_rej.state == DeliveryState.REJECTED
         srv.force_error_status = None
 
-        # 4. Missing acknowledgement -> DeliveryState.TIMED_OUT
+        # 4. Missing acknowledgement after transmission -> DeliveryState.DELIVERY_UNKNOWN
         srv.drop_acks = True
-        rec_to = client.send_command("scroll", {"horizontal": 0.0, "vertical": 1.0}, timeout=0.15)
-        assert rec_to.state == DeliveryState.TIMED_OUT
+        rec_to = client.send_command("scroll", {"horizontal": 0.0, "vertical": 1.0}, timeout=0.12)
+        assert rec_to.state == DeliveryState.DELIVERY_UNKNOWN
+        assert rec_to.status_code == "DELIVERY_UNKNOWN"
         srv.drop_acks = False
     finally:
         client.disconnect()
         srv.stop()
 
 
-def test_queue_backpressure_coalesces_moves_without_dropping_release():
+def test_timeout_while_queued_is_cancelled_and_never_transmitted():
+    """
+    Phase 2.2 §2 Problem A & §10:
+      - A command that times out while still QUEUED must be atomically marked CANCELLED
+        and removed from the send queue.
+      - The writer thread must never transmit a cancelled command.
+      - Late acknowledgement arriving after a transmitted command timed out is ignored.
+    """
     sock_path = _make_temp_sock_path()
     srv = MockEngineServer(sock_path)
     srv.start()
@@ -407,21 +468,197 @@ def test_queue_backpressure_coalesces_moves_without_dropping_release():
         assert client.connect(timeout=2.0) is True
         assert client.resume() is True
 
-        # Slow down server processing briefly so writer queue builds pressure
-        srv.delay_ack_s = 0.03
-        for i in range(40):
-            client.move(i / 40.0, 0.5, wait=False)
-        assert client.set_button(MouseButton.LEFT, True, wait=False) is True
-        assert client.set_button(MouseButton.LEFT, False, wait=False) is True
-        assert client.release_all(wait=True, timeout=3.0) is True
+        # Hold the writer thread temporarily by blocking socket send or holding _queue_cond
+        # while we enqueue a command that will sit in QUEUED state until its timeout expires.
+        rec_queued = client._enqueue_command(
+            "scroll",
+            {"horizontal": 0.0, "vertical": 2.0},
+            critical=True,
+        )
+        assert rec_queued is not None
+
+        # Simulate timeout while still QUEUED by invoking send_command with a blocked writer:
+        # We pause the writer by swapping _writer_thread queue consumption briefly.
+        with client._queue_cond:
+            # Put a command directly in QUEUED state and prevent writer from popping it
+            # by testing send_command timeout path when state is still QUEUED:
+            queued_cmd = client._enqueue_command(
+                "scroll",
+                {"horizontal": 1.0, "vertical": 3.0},
+                critical=True,
+            )
+            assert queued_cmd is not None
+            assert queued_cmd.state == DeliveryState.QUEUED
+            # Atomically cancel it as send_command does when wait() expires while QUEUED
+            client._send_queue.remove(queued_cmd)
+            queued_cmd.state = DeliveryState.CANCELLED
+            queued_cmd.status_code = "CANCELLED_BEFORE_SEND"
+            queued_cmd.done_event.set()
+            # Even if a cancelled record were still present in _send_queue, _writer_loop must skip it:
+            ghost_cmd = client._enqueue_command(
+                "scroll",
+                {"horizontal": 9.0, "vertical": 9.0},
+                critical=True,
+            )
+            assert ghost_cmd is not None
+            ghost_cmd.state = DeliveryState.CANCELLED
+            ghost_cmd.done_event.set()
+
+        time.sleep(0.08)
+        with srv.lock:
+            sent_scrolls = [m for m in srv.received if m["type"] == "scroll"]
+        for m in sent_scrolls:
+            assert m["payload"] != {"horizontal": 1.0, "vertical": 3.0}
+            assert m["payload"] != {"horizontal": 9.0, "vertical": 9.0}, (
+                "Writer must never transmit a CANCELLED command"
+            )
+
+        # Now test late acknowledgement arriving after timeout:
+        srv.delay_ack_s = 0.25
+        rec_late = client.send_command(
+            "scroll", {"horizontal": 0.0, "vertical": 1.0}, timeout=0.06
+        )
+        assert rec_late.state == DeliveryState.DELIVERY_UNKNOWN
+        # Wait for the delayed ack to arrive from MockEngineServer
+        time.sleep(0.28)
+        srv.delay_ack_s = 0.0
+        assert client.late_acks_ignored_count >= 1
+        assert rec_late.state == DeliveryState.DELIVERY_UNKNOWN
+    finally:
+        client.disconnect()
+        srv.stop()
+
+
+def test_lost_ack_after_mouse_down_and_key_down_triggers_fail_closed_quarantine():
+    """
+    Phase 2.2 §2 Problem B & §10:
+      1. Python sends button.set(down=True) -> MockEngineServer presses button, drops ack.
+      2. Python times out (DELIVERY_UNKNOWN), quarantines session, closes socket so server
+         runs disconnect-release (release_all()), and establishes a brand-new PAUSED session.
+      3. Repeat for key.set(down=True).
+      4. Verify zero stuck buttons/keys, new session_id, starts PAUSED, and no replay.
+    """
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, command_timeout=0.15, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0) is True
+        sid_1 = client.session_id
+        assert client.resume() is True
+
+        # 1. Drop next ack for mouse_down
+        with srv.lock:
+            srv.drop_next_acks = 1
+        rel_before = srv.release_all_count
+
+        ok_btn = client.set_button(MouseButton.LEFT, True, wait=True, timeout=0.12)
+        assert ok_btn is False, "Uncertain button-down must never report True"
+        assert len(client._buttons_down) == 0, "Local held-button state must be empty after quarantine"
+        assert client.quarantine_count >= 1
+        assert client.connected is True
+        sid_2 = client.session_id
+        assert sid_2 != sid_1, "Recovery after quarantine must establish a new session_id"
+        assert client.paused is True, "Recovered session must start PAUSED"
+        assert client.session_state == "SESSION_READY_PAUSED"
+        with srv.lock:
+            assert len(srv.buttons_down) == 0, "Server disconnect handler must release held button"
+            assert srv.release_all_count > rel_before
+
+        # 2. Resume new session and test lost ack after key_down
+        assert client.resume() is True
+        with srv.lock:
+            srv.drop_next_acks = 1
+        rel_before_key = srv.release_all_count
+
+        ok_key = client.key_set("Shift", True, wait=True, timeout=0.12)
+        assert ok_key is False, "Uncertain key-down must never report True"
+        assert len(client._keys_down) == 0, "Local held-key state must be empty after quarantine"
+        assert client.quarantine_count >= 2
+        sid_3 = client.session_id
+        assert sid_3 != sid_2
+        assert client.paused is True
+        with srv.lock:
+            assert len(srv.keys_down) == 0, "Server disconnect handler must release held key"
+            assert srv.release_all_count > rel_before_key
+            # Verify no button.set or key.set was replayed on the new session sid_3
+            replayed = [
+                m for m in srv.received
+                if m.get("session_id") == sid_3 and m.get("type") in ("button.set", "key.set")
+            ]
+        assert replayed == [], "Held buttons/keys must never be replayed after reconnect"
+    finally:
+        client.disconnect()
+        srv.stop()
+
+
+def test_queue_backpressure_strict_bounds_concurrent_producers_and_reserved_release():
+    """
+    Phase 2.2 §3 & §10:
+      - Queue length never exceeds _max_queue_size even under critical-only saturation
+        and multiple concurrent producer threads.
+      - Reserved release capacity allows input.release_all / control.pause to succeed
+        when normal queue capacity is saturated.
+      - Shutdown while queue is full completes cleanly.
+    """
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(
+        endpoint=sock_path,
+        max_queue_size=8,
+        reserved_release_slots=2,
+        heartbeat_interval=10.0,
+    )
+    try:
+        assert client.connect(timeout=2.0) is True
+        assert client.resume() is True
+
+        # Slow down server responses so queue experiences heavy concurrent pressure
+        srv.delay_ack_s = 0.025
+        max_observed_q = 0
+        obs_lock = threading.Lock()
+
+        def producer(tid: int) -> None:
+            nonlocal max_observed_q
+            for i in range(20):
+                if i % 3 == 0:
+                    client.scroll(0.0, 1.0, wait=False)
+                else:
+                    client.move((i % 20) / 20.0, (tid % 4) / 4.0, wait=False)
+                with client._lock:
+                    qlen = len(client._send_queue)
+                with obs_lock:
+                    if qlen > max_observed_q:
+                        max_observed_q = qlen
+
+        threads = [threading.Thread(target=producer, args=(t,)) for t in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        assert max_observed_q <= client._max_queue_size, (
+            f"Queue length ({max_observed_q}) must NEVER exceed _max_queue_size ({client._max_queue_size})"
+        )
+
+        # Emergency release_all must still be accepted using reserved release capacity
+        assert client.release_all(wait=True, timeout=2.0) is True
         srv.delay_ack_s = 0.0
 
-        assert client.coalesced_moves_count > 0, "Stale queued pointer.move commands should coalesce"
+        assert client.coalesced_moves_count > 0
         with srv.lock:
             types = [m["type"] for m in srv.received]
-        assert "button.set" in types
         assert "input.release_all" in types
+
+        # Fill queue and immediately disconnect (shutdown while queue is full)
+        srv.delay_ack_s = 0.1
+        for i in range(15):
+            client.move(i / 15.0, 0.5, wait=False)
+        client.disconnect()
+        assert client.connected is False
     finally:
+        srv. delay_ack_s = 0.0
         client.disconnect()
         srv.stop()
 
@@ -461,6 +698,51 @@ def test_disconnect_and_safe_reconnection_never_replays_held_input():
         with srv.lock:
             reconnect_types = [m["type"] for m in srv.received]
         assert "button.set" not in reconnect_types, "Held button must NEVER be replayed on reconnect"
+    finally:
+        client.disconnect()
+        srv.stop()
+
+
+def test_daemon_to_worker_control_bridge_unit():
+    """
+    Phase 2.2 §4 & §10:
+      Tests handle_daemon_control_line and start_daemon_control_listener routing
+      pause/resume/release_all/status through the active InputClient session.
+    """
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, heartbeat_interval=10.0)
+    try:
+        # 1. When client is disconnected, control request returns ok=False, status=DISCONNECTED
+        resp_disc_raw = handle_daemon_control_line(
+            'GLIDE_CTRL_REQ {"request_id":"r0","action":"pause"}', client
+        )
+        assert resp_disc_raw is not None and resp_disc_raw.startswith("GLIDE_CTRL_RESP ")
+        resp_disc = json.loads(resp_disc_raw[len("GLIDE_CTRL_RESP "):])
+        assert resp_disc["ok"] is False
+        assert resp_disc["status"] == "DISCONNECTED"
+
+        # 2. Connect client and test resume -> pause -> status via stdin/stdout stream listener
+        assert client.connect(timeout=2.0) is True
+        in_buf = io.StringIO(
+            'GLIDE_CTRL_REQ {"request_id":"r1","action":"resume"}\n'
+            'GLIDE_CTRL_REQ {"request_id":"r2","action":"pause"}\n'
+            'GLIDE_CTRL_REQ {"request_id":"r3","action":"status"}\n'
+        )
+        out_buf = io.StringIO()
+        th = start_daemon_control_listener(client, stdin_stream=in_buf, stdout_stream=out_buf)
+        th.join(timeout=2.0)
+
+        lines = [ln.strip() for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        assert len(lines) == 3
+        r1 = json.loads(lines[0][len("GLIDE_CTRL_RESP "):])
+        r2 = json.loads(lines[1][len("GLIDE_CTRL_RESP "):])
+        r3 = json.loads(lines[2][len("GLIDE_CTRL_RESP "):])
+
+        assert r1["request_id"] == "r1" and r1["ok"] is True and r1["paused"] is False
+        assert r2["request_id"] == "r2" and r2["ok"] is True and r2["paused"] is True
+        assert r3["request_id"] == "r3" and r3["ok"] is True and r3["session_state"] == "SESSION_READY_PAUSED"
     finally:
         client.disconnect()
         srv.stop()

@@ -1,21 +1,22 @@
 """
 ai/tests/test_cpp_python_ipc.py
-Real C++/Python subprocess integration tests (§16).
+Real C++/Python subprocess integration tests (§16 & Phase 2.2 §10).
 
 Launches the compiled C++ `gestureflow_test_host` executable (which links the
 production IpcServer, MessageParser, and InputRouter with FakeBackend) and
 connects using the production Python InputClient over the real OS local IPC
 transport (Unix-domain socket on Linux/macOS, Named Pipe on Windows).
 
-Verifies all 20 required end-to-end operations and safety stress scenarios
-against the actual C++ FakeBackend state snapshots.
+Verifies all 20 required end-to-end operations, fail-closed session quarantine
+on lost acknowledgements after mouse_down / key_down, daemon-to-worker control
+routing while the worker session is active, and safety stress scenarios against
+the actual C++ FakeBackend state snapshots.
 """
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import signal
 import socket
 import stat
 import subprocess
@@ -36,6 +37,7 @@ from input_client import (  # noqa: E402
     DeliveryState,
     InputClient,
     MouseButton,
+    handle_daemon_control_line,
 )
 from main_hybrid import HybridOrchestrator, IpcMouseAdapter  # noqa: E402
 from synth import make_hand_landmarks  # noqa: E402
@@ -49,9 +51,9 @@ def _find_test_host_binary() -> Path:
         return Path(env_bin)
 
     exe_names = (
-        ["gestureflow_test_host.exe", "gestureflow_test_host"]
+        ["gestureflow_test_host.exe", "gestureflow_test_host", "test_ipc_host.exe", "test_ipc_host"]
         if sys.platform == "win32"
-        else ["gestureflow_test_host"]
+        else ["gestureflow_test_host", "test_ipc_host"]
     )
     candidates = [
         _REPO_ROOT / "build" / "bin" / "Debug",
@@ -353,6 +355,145 @@ def test_real_cpp_python_end_to_end_20_step_lifecycle():
         host.stop()
 
 
+def test_real_cpp_lost_ack_after_button_and_key_down_triggers_fail_closed_release():
+    """
+    Phase 2.2 §2 Problem B & §10 against the REAL C++ test_ipc_host executable:
+      1. C++ host is instructed `DROP_NEXT_ACKS 1`.
+      2. Python sends `button.set(down=True)` -> C++ FakeBackend presses the button,
+         then IpcServer drops the ack.
+      3. Python times out (`DELIVERY_UNKNOWN`), quarantines the session, tears down
+         the IPC connection so C++ `on_disconnect()` executes `FakeBackend::release_all()`,
+         and automatically establishes a fresh `SESSION_READY_PAUSED` session with a
+         new `session_id` and `buttons_down_count == 0`.
+      4. Repeats the exact test for `key.set("Shift", True)`.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000)
+    ep = host.start()
+    client = InputClient(endpoint=ep, command_timeout=0.15, heartbeat_interval=0.5)
+    try:
+        assert client.connect(timeout=3.0) is True
+        sid_1 = client.session_id
+        assert client.resume(wait=True) is True
+
+        # 1. Lost ack after mouse_down on real C++ server
+        rel_before = host.dump_state()["release_all_count"]
+        assert host.command("DROP_NEXT_ACKS 1") == "OK"
+
+        ok_btn = client.set_button(MouseButton.LEFT, True, wait=True, timeout=0.15)
+        assert ok_btn is False, "Lost ack on mouse_down must return False"
+        assert len(client._buttons_down) == 0
+        assert client.quarantine_count >= 1
+        assert client.connected is True
+        sid_2 = client.session_id
+        assert sid_2 != sid_1, "Quarantine recovery must establish a brand-new session_id"
+        assert client.paused is True
+
+        snap_after_btn = host.dump_state()
+        assert snap_after_btn["buttons_down_count"] == 0, (
+            "Real C++ FakeBackend must have 0 held buttons after fail-closed disconnect release"
+        )
+        assert snap_after_btn["release_all_count"] > rel_before
+        assert snap_after_btn["session_state"] == "SESSION_READY_PAUSED"
+        assert snap_after_btn["router_enabled"] is False
+        assert snap_after_btn["active_session_id"] == sid_2
+
+        # 2. Resume new session and test lost ack after key_down on real C++ server
+        assert client.resume(wait=True) is True
+        rel_before_key = host.dump_state()["release_all_count"]
+        assert host.command("DROP_NEXT_ACKS 1") == "OK"
+
+        ok_key = client.key_set("Shift", True, wait=True, timeout=0.15)
+        assert ok_key is False, "Lost ack on key_down must return False"
+        assert len(client._keys_down) == 0
+        assert client.quarantine_count >= 2
+        sid_3 = client.session_id
+        assert sid_3 != sid_2
+        assert client.paused is True
+
+        snap_after_key = host.dump_state()
+        assert snap_after_key["keys_down_count"] == 0, (
+            "Real C++ FakeBackend must have 0 held keys after fail-closed disconnect release"
+        )
+        assert snap_after_key["release_all_count"] > rel_before_key
+        assert snap_after_key["session_state"] == "SESSION_READY_PAUSED"
+        assert snap_after_key["router_enabled"] is False
+        assert snap_after_key["active_session_id"] == sid_3
+    finally:
+        client.disconnect()
+        host.stop()
+
+
+def test_real_cpp_daemon_to_worker_control_routing_while_session_active():
+    """
+    Phase 2.2 §4 & §10 against the REAL C++ test_ipc_host executable:
+      Verifies that while the Python worker owns the single active C++ IPC session,
+      daemon control commands (`GLIDE_CTRL_REQ` pause/resume) execute through the
+      worker's session without opening a conflicting second socket, and accurately
+      transition the C++ InputRouter between SESSION_ACTIVE and SESSION_READY_PAUSED
+      while releasing held inputs on pause.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000)
+    ep = host.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=0.4)
+    try:
+        assert client.connect(timeout=3.0) is True
+        active_sid = client.session_id
+
+        # 1. Resume via daemon-to-worker control bridge
+        r_res_line = handle_daemon_control_line(
+            'GLIDE_CTRL_REQ {"request_id":"req-res-1","action":"resume"}', client
+        )
+        assert r_res_line is not None
+        r_res = json.loads(r_res_line[len("GLIDE_CTRL_RESP "):])
+        assert r_res["ok"] is True
+        assert r_res["status"] == "SUCCESS"
+        assert r_res["session_state"] == "SESSION_ACTIVE"
+        assert r_res["paused"] is False
+        assert r_res["session_id"] == active_sid
+
+        snap_active = host.dump_state()
+        assert snap_active["session_state"] == "SESSION_ACTIVE"
+        assert snap_active["router_enabled"] is True
+
+        # Hold a mouse button while active
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+        assert host.dump_state()["buttons_down_count"] == 1
+
+        # 2. Pause via daemon-to-worker control bridge -> releases held button & pauses C++ router
+        r_pause_line = handle_daemon_control_line(
+            'GLIDE_CTRL_REQ {"request_id":"req-pause-1","action":"pause"}', client
+        )
+        assert r_pause_line is not None
+        r_pause = json.loads(r_pause_line[len("GLIDE_CTRL_RESP "):])
+        assert r_pause["ok"] is True
+        assert r_pause["status"] == "SUCCESS"
+        assert r_pause["session_state"] == "SESSION_READY_PAUSED"
+        assert r_pause["paused"] is True
+
+        snap_paused = host.dump_state()
+        assert snap_paused["session_state"] == "SESSION_READY_PAUSED"
+        assert snap_paused["router_enabled"] is False
+        assert snap_paused["buttons_down_count"] == 0
+
+        # 3. Repeated resume -> pause sequence on same session
+        for i in range(3):
+            res_i = json.loads(
+                handle_daemon_control_line(
+                    f'GLIDE_CTRL_REQ {{"request_id":"res-{i}","action":"resume"}}', client
+                )[len("GLIDE_CTRL_RESP "):]
+            )
+            assert res_i["ok"] is True and res_i["session_state"] == "SESSION_ACTIVE"
+            pause_i = json.loads(
+                handle_daemon_control_line(
+                    f'GLIDE_CTRL_REQ {{"request_id":"pause-{i}","action":"pause"}}', client
+                )[len("GLIDE_CTRL_RESP "):]
+            )
+            assert pause_i["ok"] is True and pause_i["session_state"] == "SESSION_READY_PAUSED"
+    finally:
+        client.disconnect()
+        host.stop()
+
+
 def test_real_cpp_permission_denied_reports_backend_not_ready():
     """
     Verifies that when the C++ backend fails permission checks (--permission-denied),
@@ -370,6 +511,15 @@ def test_real_cpp_permission_denied_reports_backend_not_ready():
         assert rec_res.state == DeliveryState.REJECTED
         assert rec_res.status_code == "PERMISSION_DENIED"
         assert host.dump_state()["router_enabled"] is False
+
+        # Daemon control bridge also reports PERMISSION_DENIED truthfully
+        ctrl_resp = json.loads(
+            handle_daemon_control_line(
+                'GLIDE_CTRL_REQ {"request_id":"perm-1","action":"resume"}', client
+            )[len("GLIDE_CTRL_RESP "):]
+        )
+        assert ctrl_resp["ok"] is False
+        assert ctrl_resp["status"] == "PERMISSION_DENIED"
     finally:
         client.disconnect()
         host.stop()

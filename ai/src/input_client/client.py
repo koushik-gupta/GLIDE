@@ -2,20 +2,28 @@
 ai/src/input_client/client.py
 Bidirectional versioned IPC client for the GLIDE native C++ input engine.
 
-Implements Phase 2.1 §4, §5, §7, §8, §9, §10, §11, §12:
+Implements Phase 2.1 & Phase 2.2 (§2, §3, §4, §9):
   - Dedicated continuously running response reader thread consuming:
     session.ready, session.reject, ack, error, health.status,
     display.info, cursor.info, and disconnect notifications.
-  - Dedicated serialized writer thread with a bounded queue, consistent
-    sequence allocation/transmission ordering, and pointer.move coalescing
-    that never drops critical release, button-up, pause, or shutdown commands.
-  - Explicit command lifecycle states:
-    QUEUED, SENT, ACCEPTED, COMPLETED, REJECTED, FAILED, TIMED_OUT.
-  - Safe disconnect & reconnection policy:
-    never replays held buttons or keys, invalidates old session, generates a
-    new session_id on reconnect, starts paused, and requires explicit resume.
-  - Secure local IPC transport (Windows duplex Named Pipe via pywin32,
-    Linux/macOS private Unix-domain socket) with no silent TCP fallback.
+  - Dedicated serialized writer thread with a strictly bounded queue, reserved
+    emergency-release slots, consistent sequence allocation/transmission ordering,
+    and pointer.move coalescing that never drops critical release, button-up,
+    pause, or shutdown commands.
+  - Complete command lifecycle state machine:
+    QUEUED, TRANSMITTING, SENT, ACCEPTED, COMPLETED, REJECTED, FAILED,
+    TIMED_OUT, DELIVERY_UNKNOWN, CANCELLED.
+  - Atomic cancellation of commands that time out while still QUEUED (never
+    transmitted by the writer thread).
+  - Fail-closed session quarantine on uncertain delivery (DELIVERY_UNKNOWN) of
+    state-changing commands or saturation of emergency safety commands:
+    terminates the uncertain session so the native C++ engine executes its
+    disconnect-release policy (release_all()), clears local held state, and
+    establishes a fresh PAUSED session with a new session_id without replaying
+    any held buttons or keys.
+  - Daemon-to-worker control bridge (GLIDE_CTRL_REQ / GLIDE_CTRL_RESP) so the
+    Rust supervisor can pause/resume the single authoritative C++ session
+    owned by the Python worker without opening a conflicting second IPC socket.
 """
 from __future__ import annotations
 
@@ -31,13 +39,16 @@ import stat
 import sys
 import threading
 import time
-from typing import Callable, Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 import uuid
 
 log = logging.getLogger("gestureflow.input_client")
 
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 8192
+
+CONTROL_REQ_PREFIX = "GLIDE_CTRL_REQ "
+CONTROL_RESP_PREFIX = "GLIDE_CTRL_RESP "
 
 
 class MouseButton(enum.Enum):
@@ -47,13 +58,16 @@ class MouseButton(enum.Enum):
 
 
 class DeliveryState(enum.Enum):
-    QUEUED    = "QUEUED"
-    SENT      = "SENT"
-    ACCEPTED  = "ACCEPTED"
-    COMPLETED = "COMPLETED"
-    REJECTED  = "REJECTED"
-    FAILED    = "FAILED"
-    TIMED_OUT = "TIMED_OUT"
+    QUEUED           = "QUEUED"
+    TRANSMITTING     = "TRANSMITTING"
+    SENT             = "SENT"
+    ACCEPTED         = "ACCEPTED"
+    COMPLETED        = "COMPLETED"
+    REJECTED         = "REJECTED"
+    FAILED           = "FAILED"
+    TIMED_OUT        = "TIMED_OUT"
+    DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
+    CANCELLED        = "CANCELLED"
 
 
 @dataclass
@@ -89,6 +103,7 @@ class CommandRecord:
     msg_type: str
     payload: dict
     critical: bool = True
+    emergency_release: bool = False
     coalesce_key: Optional[str] = None
     sequence: int = -1
     session_id: str = ""
@@ -97,6 +112,7 @@ class CommandRecord:
     error_message: str = ""
     response_payload: dict = field(default_factory=dict)
     done_event: threading.Event = field(default_factory=threading.Event)
+    on_complete: Optional[Callable[["CommandRecord"], None]] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -305,34 +321,70 @@ class InputClient:
     """
     Bidirectional versioned IPC client for the C++ native input engine.
 
-    Guarantees:
+    Guarantees (Phase 2.2):
       - Dedicated response reader thread correlating server responses with commands.
-      - Serialized bounded writer queue with pointer.move coalescing and zero
-        dropping of critical commands (release_all, button up, pause, shutdown).
+      - Strictly bounded writer queue (`_max_queue_size`) with reserved emergency
+        release capacity (`_reserved_release_slots`) and pointer.move coalescing.
+      - Atomic cancellation of commands that time out while still `QUEUED` so they
+        are never transmitted after timeout.
+      - Fail-closed session quarantine on `DELIVERY_UNKNOWN` of state-changing
+        commands or saturation of critical release commands: tears down the
+        uncertain session so the C++ server executes `on_disconnect()` -> `release_all()`,
+        clears local held state, and establishes a fresh PAUSED session.
       - No automatic button/key state replay on reconnect.
-      - Fresh session_id on every connect/reconnect.
-      - Starts in SESSION_READY_PAUSED and requires explicit resume().
+      - Truthful state tracking: `_buttons_down`, `_keys_down`, `pause()`, and
+        `release_all()` only report success or mutate local tracking on confirmed
+        server acknowledgement.
     """
 
     RECONNECT_DELAY_S       = 0.5
     HEARTBEAT_INTERVAL      = 0.5
     DEFAULT_CMD_TIMEOUT_S   = 2.0
     DEFAULT_MAX_QUEUE_SIZE  = 64
+    MAX_STALE_SEQUENCES     = 256
+
+    _EMERGENCY_RELEASE_TYPES = frozenset({
+        "input.release_all",
+        "control.pause",
+        "session.shutdown",
+    })
+
+    _STATE_CHANGING_TYPES = frozenset({
+        "button.set",
+        "key.set",
+        "key.chord",
+        "control.pause",
+        "control.resume",
+        "input.release_all",
+    })
 
     def __init__(
         self,
         endpoint: Optional[str] = None,
         *,
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
+        reserved_release_slots: Optional[int] = None,
+        max_pending_size: Optional[int] = None,
         command_timeout: float = DEFAULT_CMD_TIMEOUT_S,
         auto_reconnect: bool = False,
+        auto_recover_quarantine: bool = True,
         heartbeat_interval: float = HEARTBEAT_INTERVAL,
         on_disconnect: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._pipe_path = endpoint or _get_default_ipc_endpoint()
         self._max_queue_size = max(4, int(max_queue_size))
+        if reserved_release_slots is None:
+            self._reserved_release_slots = max(1, min(4, self._max_queue_size // 4))
+        else:
+            self._reserved_release_slots = max(1, min(self._max_queue_size - 1, int(reserved_release_slots)))
+        self._max_pending_size = (
+            max(16, self._max_queue_size * 2)
+            if max_pending_size is None
+            else max(4, int(max_pending_size))
+        )
         self._command_timeout = float(command_timeout)
         self._auto_reconnect = bool(auto_reconnect)
+        self._auto_recover_quarantine = bool(auto_recover_quarantine)
         self.HEARTBEAT_INTERVAL = float(heartbeat_interval)
         self._on_disconnect_cb = on_disconnect
 
@@ -341,6 +393,7 @@ class InputClient:
         self._connected = False
         self._stopped = False
         self._reconnecting = False
+        self._quarantining = False
 
         # Session & safety state tracked from truthful server responses
         self._session_id: str = ""
@@ -353,14 +406,20 @@ class InputClient:
         self._capabilities: Dict[str, bool] = {}
         self._permissions: Dict[str, str] = {}
 
+        # Fail-closed quarantine telemetry
+        self._quarantine_count: int = 0
+        self._last_quarantine_reason: str = ""
+        self._late_acks_ignored_count: int = 0
+        self._stale_sequences: Deque[Tuple[str, int]] = deque(maxlen=self.MAX_STALE_SEQUENCES)
+
         # Display geometry & cursor telemetry
         self._displays: List[DisplayGeometry] = []
         self._display_event = threading.Event()
         self._last_cursor: Optional[CursorInfo] = None
 
-        # Local held-input tracking (cleared on disconnect, never replayed)
-        self._buttons_down: set[str] = set()
-        self._keys_down: set[str] = set()
+        # Local held-input tracking (updated only on confirmed ack, cleared on disconnect)
+        self._buttons_down: Set[str] = set()
+        self._keys_down: Set[str] = set()
         self._lock_buttons = threading.Lock()
 
         # Bounded serialized writer queue & pending response correlation map
@@ -376,6 +435,20 @@ class InputClient:
         self._reader_thread: Optional[threading.Thread] = None
         self._writer_thread: Optional[threading.Thread] = None
         self._hb_thread: Optional[threading.Thread] = None
+
+    # ── Classification Helpers ────────────────────────────────────────────────
+
+    @classmethod
+    def _is_emergency_release_command(cls, msg_type: str, payload: dict) -> bool:
+        if msg_type in cls._EMERGENCY_RELEASE_TYPES:
+            return True
+        if msg_type in ("button.set", "key.set") and payload.get("down") is False:
+            return True
+        return False
+
+    @classmethod
+    def _is_state_changing_command(cls, msg_type: str, payload: dict) -> bool:
+        return msg_type in cls._STATE_CHANGING_TYPES
 
     # ── Properties ────────────────────────────────────────────────────────────
 
@@ -446,6 +519,21 @@ class InputClient:
         with self._lock:
             return self._coalesced_moves_count
 
+    @property
+    def quarantine_count(self) -> int:
+        with self._lock:
+            return self._quarantine_count
+
+    @property
+    def last_quarantine_reason(self) -> str:
+        with self._lock:
+            return self._last_quarantine_reason
+
+    @property
+    def late_acks_ignored_count(self) -> int:
+        with self._lock:
+            return self._late_acks_ignored_count
+
     # ── Connection Lifecycle ──────────────────────────────────────────────────
 
     def connect(self, timeout: float = 10.0) -> bool:
@@ -499,6 +587,7 @@ class InputClient:
                 "protocol_version": PROTOCOL_VERSION,
             },
             critical=True,
+            emergency_release=True,
         )
         if rec is None:
             self._cleanup_connection(mark_stopped=False)
@@ -542,6 +631,7 @@ class InputClient:
             if mark_stopped:
                 self._stopped = True
             was_connected = self._connected
+            old_session_id = self._session_id
             self._connected = False
             self._paused = True
             self._session_state = "STOPPED" if mark_stopped else "DISCONNECTED"
@@ -553,20 +643,32 @@ class InputClient:
                 self._buttons_down.clear()
                 self._keys_down.clear()
 
-            # Fail any queued or pending commands so callers never hang
+            # Cancel any still-queued commands before transmission so writer never sends them
             while self._send_queue:
                 cmd = self._send_queue.popleft()
-                cmd.state = DeliveryState.FAILED
-                cmd.status_code = "DISCONNECTED"
-                cmd.error_message = "Connection closed before transmission"
-                cmd.done_event.set()
+                if not cmd.done_event.is_set():
+                    cmd.state = DeliveryState.FAILED
+                    cmd.status_code = "DISCONNECTED"
+                    cmd.error_message = "Connection closed before transmission"
+                    cmd.done_event.set()
+                    if cmd.on_complete is not None:
+                        try:
+                            cmd.on_complete(cmd)
+                        except Exception:
+                            pass
 
             for seq, cmd in list(self._pending.items()):
+                self._stale_sequences.append((cmd.session_id, seq))
                 if not cmd.done_event.is_set():
                     cmd.state = DeliveryState.FAILED
                     cmd.status_code = "DISCONNECTED"
                     cmd.error_message = "Connection closed while awaiting response"
                     cmd.done_event.set()
+                    if cmd.on_complete is not None:
+                        try:
+                            cmd.on_complete(cmd)
+                        except Exception:
+                            pass
             self._pending.clear()
             self._handshake_event.set()
             self._queue_cond.notify_all()
@@ -590,9 +692,42 @@ class InputClient:
 
         if was_connected and not mark_stopped and self._on_disconnect_cb is not None:
             try:
-                self._on_disconnect_cb(self._session_id)
+                self._on_disconnect_cb(old_session_id)
             except Exception:
                 pass
+
+    def _quarantine_and_recover_session(self, reason: str) -> bool:
+        """
+        Fail-closed session quarantine (Phase 2.2 §2 Problem B & §3):
+          1. Immediately tears down the current transport connection so the C++
+             native server executes `on_disconnect(session_id)` and releases all
+             held buttons and keys via `release_all()`.
+          2. Clears all local held-button and held-key state (never replayed).
+          3. If `_auto_recover_quarantine` is enabled and client is not stopped,
+             establishes a brand-new session with a fresh `session_id` that
+             starts in `SESSION_READY_PAUSED`.
+        """
+        with self._lock:
+            if self._quarantining:
+                return False
+            self._quarantining = True
+            self._quarantine_count += 1
+            self._last_quarantine_reason = reason
+            should_recover = self._auto_recover_quarantine and not self._stopped
+
+        log.warning("Fail-closed session quarantine triggered: %s", reason)
+        try:
+            self._cleanup_connection(mark_stopped=False)
+            if should_recover:
+                # Brief pause so the native server processes EOF and executes on_disconnect()
+                time.sleep(0.04)
+                if not self._stopped:
+                    recover_timeout = min(2.0, max(0.4, self._command_timeout * 2.0))
+                    return self.connect(timeout=recover_timeout)
+            return False
+        finally:
+            with self._lock:
+                self._quarantining = False
 
     def _handle_unexpected_disconnect(self, reason: str) -> None:
         with self._lock:
@@ -634,7 +769,19 @@ class InputClient:
         """Explicit synchronous reconnect helper establishing a brand-new paused session."""
         return self.connect(timeout=timeout)
 
-    # ── Dedicated Writer & Reader Loops (§4) ──────────────────────────────────
+    # ── Dedicated Writer & Reader Loops (§2, §3) ──────────────────────────────
+
+    def _try_evict_oldest_non_critical_locked(self) -> bool:
+        """Evict the oldest non-critical QUEUED command to make room under backpressure."""
+        for idx, item in enumerate(self._send_queue):
+            if not item.critical and item.state == DeliveryState.QUEUED:
+                del self._send_queue[idx]
+                item.state = DeliveryState.COMPLETED
+                item.status_code = "COALESCED"
+                item.done_event.set()
+                self._coalesced_moves_count += 1
+                return True
+        return False
 
     def _enqueue_command(
         self,
@@ -642,13 +789,31 @@ class InputClient:
         payload: dict,
         *,
         critical: bool = True,
+        emergency_release: Optional[bool] = None,
         coalesce_key: Optional[str] = None,
+        enqueue_timeout: Optional[float] = None,
+        on_complete: Optional[Callable[[CommandRecord], None]] = None,
     ) -> Optional[CommandRecord]:
+        is_emergency = (
+            self._is_emergency_release_command(msg_type, payload)
+            if emergency_release is None
+            else bool(emergency_release)
+        )
+        normal_limit = max(1, self._max_queue_size - self._reserved_release_slots)
+        effective_limit = self._max_queue_size if is_emergency else normal_limit
+        wait_budget = (
+            min(0.20, max(0.04, self._command_timeout * 0.5))
+            if enqueue_timeout is None
+            else max(0.0, float(enqueue_timeout))
+        )
+
+        fail_closed_reason: Optional[str] = None
+
         with self._queue_cond:
             if not self._connected or self._stopped:
                 return None
 
-            # Coalesce low-priority commands (such as pointer.move) if one is already queued
+            # 1. Coalesce low-priority commands (such as pointer.move) if one is already queued
             if not critical and coalesce_key is not None:
                 for existing in self._send_queue:
                     if existing.coalesce_key == coalesce_key and existing.state == DeliveryState.QUEUED:
@@ -657,51 +822,101 @@ class InputClient:
                         self._queue_cond.notify()
                         return existing
 
-            # Backpressure management when queue is full
-            if len(self._send_queue) >= self._max_queue_size:
-                # Try evicting the oldest non-critical queued item first
-                evicted = False
-                for idx, item in enumerate(self._send_queue):
-                    if not item.critical:
-                        del self._send_queue[idx]
-                        item.state = DeliveryState.COMPLETED
-                        item.status_code = "COALESCED"
-                        item.done_event.set()
-                        self._coalesced_moves_count += 1
-                        evicted = True
-                        break
+            # 2. Enforce strict queue and pending capacity in a loop (never append past limit)
+            deadline = time.monotonic() + wait_budget
+            while (
+                len(self._send_queue) >= effective_limit
+                or len(self._pending) >= self._max_pending_size
+            ):
+                if len(self._send_queue) >= effective_limit and self._try_evict_oldest_non_critical_locked():
+                    continue
 
-                if not evicted:
-                    if not critical:
-                        # Drop incoming non-critical move rather than overflowing queue
-                        rec = CommandRecord(
-                            msg_type=msg_type,
-                            payload=payload,
-                            critical=False,
-                            coalesce_key=coalesce_key,
-                            state=DeliveryState.REJECTED,
-                            status_code="QUEUE_FULL",
-                            error_message="Send queue saturated; low-priority command dropped",
-                        )
-                        rec.done_event.set()
-                        return rec
-                    # For critical commands (release_all, button-up, pause, shutdown),
-                    # wait briefly for writer thread to drain a slot
-                    self._queue_cond.wait(timeout=0.2)
-                    if not self._connected or self._stopped:
-                        return None
+                if not critical:
+                    rec = CommandRecord(
+                        msg_type=msg_type,
+                        payload=payload,
+                        critical=False,
+                        emergency_release=False,
+                        coalesce_key=coalesce_key,
+                        session_id=self._session_id,
+                        state=DeliveryState.REJECTED,
+                        status_code="QUEUE_FULL",
+                        error_message="Send queue saturated; low-priority command dropped",
+                        on_complete=on_complete,
+                    )
+                    rec.done_event.set()
+                    return rec
 
-            rec = CommandRecord(
-                msg_type=msg_type,
-                payload=payload,
-                critical=critical,
-                coalesce_key=coalesce_key,
-                session_id=self._session_id,
-                state=DeliveryState.QUEUED,
-            )
-            self._send_queue.append(rec)
-            self._queue_cond.notify()
-            return rec
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._queue_cond.wait(timeout=min(0.04, remaining))
+                if not self._connected or self._stopped:
+                    return None
+
+            # 3. Re-verify capacity after loop — strictly forbid appending beyond capacity
+            if (
+                len(self._send_queue) >= effective_limit
+                or len(self._pending) >= self._max_pending_size
+            ):
+                if is_emergency or self._is_state_changing_command(msg_type, payload):
+                    fail_closed_reason = (
+                        f"Critical safety/state command '{msg_type}' could not be queued "
+                        f"(queue={len(self._send_queue)}/{effective_limit}, "
+                        f"pending={len(self._pending)}/{self._max_pending_size})"
+                    )
+                else:
+                    rec = CommandRecord(
+                        msg_type=msg_type,
+                        payload=payload,
+                        critical=critical,
+                        emergency_release=is_emergency,
+                        coalesce_key=coalesce_key,
+                        session_id=self._session_id,
+                        state=DeliveryState.REJECTED,
+                        status_code="QUEUE_FULL",
+                        error_message=f"Queue saturated ({len(self._send_queue)}/{effective_limit})",
+                        on_complete=on_complete,
+                    )
+                    rec.done_event.set()
+                    return rec
+
+            if fail_closed_reason is None:
+                rec = CommandRecord(
+                    msg_type=msg_type,
+                    payload=payload,
+                    critical=critical,
+                    emergency_release=is_emergency,
+                    coalesce_key=coalesce_key,
+                    session_id=self._session_id,
+                    state=DeliveryState.QUEUED,
+                    on_complete=on_complete,
+                )
+                self._send_queue.append(rec)
+                assert len(self._send_queue) <= self._max_queue_size
+                self._queue_cond.notify_all()
+                return rec
+
+        # Fail closed outside the queue lock if an emergency/state-changing command was blocked
+        self._quarantine_and_recover_session(fail_closed_reason)
+        failed_rec = CommandRecord(
+            msg_type=msg_type,
+            payload=payload,
+            critical=critical,
+            emergency_release=is_emergency,
+            coalesce_key=coalesce_key,
+            state=DeliveryState.FAILED,
+            status_code="QUEUE_SATURATED_FAIL_CLOSED",
+            error_message=fail_closed_reason,
+            on_complete=on_complete,
+        )
+        failed_rec.done_event.set()
+        if on_complete is not None:
+            try:
+                on_complete(failed_rec)
+            except Exception:
+                pass
+        return failed_rec
 
     def _writer_loop(self) -> None:
         while True:
@@ -711,11 +926,18 @@ class InputClient:
                 if not self._connected or self._stopped:
                     return
                 cmd = self._send_queue.popleft()
-                # Allocate monotonic sequence strictly in transmission order!
+                # Requirement §2 Problem A: check command state before transmission.
+                # A command that timed out and was CANCELLED while QUEUED must never be transmitted.
+                if cmd.state != DeliveryState.QUEUED or cmd.done_event.is_set():
+                    self._queue_cond.notify_all()
+                    continue
+
+                # Allocate monotonic sequence strictly in transmission order
                 self._sequence += 1
                 seq = self._sequence
                 cmd.sequence = seq
                 cmd.session_id = self._session_id
+                cmd.state = DeliveryState.TRANSMITTING
                 self._pending[seq] = cmd
                 sock = self._sock
                 self._queue_cond.notify_all()
@@ -731,21 +953,33 @@ class InputClient:
             try:
                 data = (json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8")
             except (TypeError, ValueError) as exc:
-                with self._lock:
+                with self._queue_cond:
                     self._pending.pop(seq, None)
-                cmd.state = DeliveryState.FAILED
-                cmd.status_code = "INVALID_REQUEST"
-                cmd.error_message = f"Failed to serialize message: {exc}"
-                cmd.done_event.set()
+                    cmd.state = DeliveryState.FAILED
+                    cmd.status_code = "INVALID_REQUEST"
+                    cmd.error_message = f"Failed to serialize message: {exc}"
+                    cmd.done_event.set()
+                    self._queue_cond.notify_all()
+                if cmd.on_complete is not None:
+                    try:
+                        cmd.on_complete(cmd)
+                    except Exception:
+                        pass
                 continue
 
             if len(data) > MAX_MESSAGE_BYTES:
-                with self._lock:
+                with self._queue_cond:
                     self._pending.pop(seq, None)
-                cmd.state = DeliveryState.REJECTED
-                cmd.status_code = "INVALID_REQUEST"
-                cmd.error_message = f"Serialized message exceeds {MAX_MESSAGE_BYTES} bytes"
-                cmd.done_event.set()
+                    cmd.state = DeliveryState.REJECTED
+                    cmd.status_code = "INVALID_REQUEST"
+                    cmd.error_message = f"Serialized message exceeds {MAX_MESSAGE_BYTES} bytes"
+                    cmd.done_event.set()
+                    self._queue_cond.notify_all()
+                if cmd.on_complete is not None:
+                    try:
+                        cmd.on_complete(cmd)
+                    except Exception:
+                        pass
                 continue
 
             try:
@@ -753,13 +987,21 @@ class InputClient:
                     raise BrokenPipeError("Socket is None")
                 sock.sendall(data)
                 with self._lock:
-                    if cmd.state == DeliveryState.QUEUED:
+                    if cmd.state == DeliveryState.TRANSMITTING:
                         cmd.state = DeliveryState.SENT
             except (BrokenPipeError, OSError, AttributeError) as exc:
-                cmd.state = DeliveryState.FAILED
-                cmd.status_code = "TRANSPORT_ERROR"
-                cmd.error_message = str(exc)
-                cmd.done_event.set()
+                with self._queue_cond:
+                    self._pending.pop(seq, None)
+                    cmd.state = DeliveryState.FAILED
+                    cmd.status_code = "TRANSPORT_ERROR"
+                    cmd.error_message = str(exc)
+                    cmd.done_event.set()
+                    self._queue_cond.notify_all()
+                if cmd.on_complete is not None:
+                    try:
+                        cmd.on_complete(cmd)
+                    except Exception:
+                        pass
                 self._handle_unexpected_disconnect(f"Writer send failed: {exc}")
                 return
 
@@ -808,13 +1050,28 @@ class InputClient:
             return
 
         msg_type = str(msg.get("type", ""))
+        msg_sid = str(msg.get("session_id", ""))
         seq = msg.get("sequence")
         payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
         status_str = str(payload.get("status", "SUCCESS" if payload.get("ok", True) else "BACKEND_FAILURE"))
         ok_flag = bool(payload.get("ok", status_str == "SUCCESS"))
         err_msg = str(payload.get("error") or payload.get("message") or "")
 
-        with self._lock:
+        completed_cmd: Optional[CommandRecord] = None
+
+        with self._queue_cond:
+            # Reject responses belonging to a stale session_id (except session.reject before session_id is bound)
+            if msg_sid and self._session_id and msg_sid != self._session_id and msg_type != "session.reject":
+                self._late_acks_ignored_count += 1
+                log.debug("Ignoring response for stale session_id=%s (active=%s)", msg_sid, self._session_id)
+                return
+
+            # Ignore late acknowledgements for commands that already timed out
+            if isinstance(seq, int) and (self._session_id, seq) in self._stale_sequences:
+                self._late_acks_ignored_count += 1
+                log.debug("Ignoring late response for timed-out sequence=%d", seq)
+                return
+
             if "session_state" in payload and isinstance(payload["session_state"], str):
                 self._session_state = payload["session_state"]
                 self._paused = (self._session_state != "SESSION_ACTIVE")
@@ -890,11 +1147,14 @@ class InputClient:
 
             # Correlate with pending command by sequence
             if isinstance(seq, int) and seq in self._pending:
-                # Note: display.info is also pushed asynchronously right after session.ready
-                # using the session.hello sequence; only pop if the command matches or is non-hello.
                 cmd = self._pending.get(seq)
                 if cmd is not None:
+                    # display.info is also pushed asynchronously right after session.ready
+                    # using the session.hello sequence; only pop if command matches or is non-hello.
                     if msg_type == "display.info" and cmd.msg_type == "session.hello":
+                        return
+                    if cmd.session_id and msg_sid and cmd.session_id != msg_sid:
+                        self._late_acks_ignored_count += 1
                         return
                     self._pending.pop(seq, None)
                     cmd.response_payload = payload
@@ -917,6 +1177,14 @@ class InputClient:
                     else:
                         cmd.state = DeliveryState.FAILED
                     cmd.done_event.set()
+                    completed_cmd = cmd
+                    self._queue_cond.notify_all()
+
+        if completed_cmd is not None and completed_cmd.on_complete is not None:
+            try:
+                completed_cmd.on_complete(completed_cmd)
+            except Exception:
+                pass
 
     def _start_heartbeat(self) -> None:
         if self._hb_thread and self._hb_thread.is_alive():
@@ -930,9 +1198,9 @@ class InputClient:
         while not self._stopped and self.connected:
             time.sleep(self.HEARTBEAT_INTERVAL)
             if self.connected and not self._stopped:
-                self._enqueue_command("health.heartbeat", {}, critical=True)
+                self._enqueue_command("health.heartbeat", {}, critical=True, enqueue_timeout=0.05)
 
-    # ── Command Execution & Verification Helpers ──────────────────────────────
+    # ── Command Execution & Verification Helpers (§2) ─────────────────────────
 
     def send_command(
         self,
@@ -940,12 +1208,19 @@ class InputClient:
         payload: dict,
         *,
         critical: bool = True,
+        emergency_release: Optional[bool] = None,
         coalesce_key: Optional[str] = None,
         wait: bool = True,
         timeout: Optional[float] = None,
+        on_complete: Optional[Callable[[CommandRecord], None]] = None,
     ) -> CommandRecord:
         rec = self._enqueue_command(
-            msg_type, payload, critical=critical, coalesce_key=coalesce_key
+            msg_type,
+            payload,
+            critical=critical,
+            emergency_release=emergency_release,
+            coalesce_key=coalesce_key,
+            on_complete=on_complete,
         )
         if rec is None:
             failed = CommandRecord(
@@ -955,21 +1230,70 @@ class InputClient:
                 state=DeliveryState.FAILED,
                 status_code="DISCONNECTED",
                 error_message="Client is not connected",
+                on_complete=on_complete,
             )
             failed.done_event.set()
+            if on_complete is not None:
+                try:
+                    on_complete(failed)
+                except Exception:
+                    pass
             return failed
 
-        if not wait:
+        if not wait or rec.done_event.is_set():
             return rec
 
         wait_s = self._command_timeout if timeout is None else float(timeout)
         if not rec.done_event.wait(timeout=wait_s):
-            with self._lock:
-                self._pending.pop(rec.sequence, None)
-                if rec.state in (DeliveryState.QUEUED, DeliveryState.SENT, DeliveryState.ACCEPTED):
-                    rec.state = DeliveryState.TIMED_OUT
-                    rec.status_code = "TIMEOUT"
-                    rec.error_message = f"Timed out waiting {wait_s:.2f}s for server acknowledgement"
+            needs_quarantine = False
+            with self._queue_cond:
+                if not rec.done_event.is_set():
+                    if rec.state == DeliveryState.QUEUED:
+                        # Requirement §2 Problem A: timed out while still QUEUED -> cancel atomically
+                        try:
+                            self._send_queue.remove(rec)
+                        except ValueError:
+                            pass
+                        rec.state = DeliveryState.CANCELLED
+                        rec.status_code = "CANCELLED_BEFORE_SEND"
+                        rec.error_message = (
+                            f"Timed out after {wait_s:.2f}s while still QUEUED; "
+                            "cancelled before transmission"
+                        )
+                        rec.done_event.set()
+                        self._queue_cond.notify_all()
+                    elif rec.state in (
+                        DeliveryState.TRANSMITTING,
+                        DeliveryState.SENT,
+                        DeliveryState.ACCEPTED,
+                    ):
+                        # Requirement §2 Problem A & B: timed out after transmission -> DELIVERY_UNKNOWN
+                        if rec.sequence >= 0:
+                            self._pending.pop(rec.sequence, None)
+                            self._stale_sequences.append((rec.session_id, rec.sequence))
+                        rec.state = DeliveryState.DELIVERY_UNKNOWN
+                        rec.status_code = "DELIVERY_UNKNOWN"
+                        rec.error_message = (
+                            f"Timed out waiting {wait_s:.2f}s after transmission; "
+                            "execution outcome is uncertain"
+                        )
+                        rec.done_event.set()
+                        self._queue_cond.notify_all()
+                        if self._is_state_changing_command(rec.msg_type, rec.payload):
+                            needs_quarantine = True
+
+            if rec.on_complete is not None:
+                try:
+                    rec.on_complete(rec)
+                except Exception:
+                    pass
+
+            if needs_quarantine:
+                self._quarantine_and_recover_session(
+                    f"Uncertain delivery outcome (DELIVERY_UNKNOWN) for {rec.msg_type} "
+                    f"(seq={rec.sequence})"
+                )
+
         return rec
 
     # ── Public Input & Control API ────────────────────────────────────────────
@@ -1007,7 +1331,12 @@ class InputClient:
             timeout=timeout,
         )
         if not wait:
-            return rec.state in (DeliveryState.QUEUED, DeliveryState.SENT, DeliveryState.COMPLETED)
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
         return rec.state == DeliveryState.COMPLETED
 
     def set_button(
@@ -1024,6 +1353,8 @@ class InputClient:
     def click(self, button: MouseButton = MouseButton.LEFT) -> bool:
         """Atomic click: press then release."""
         ok_down = self.set_button(button, True, wait=True)
+        if not ok_down:
+            return False
         ok_up = self.set_button(button, False, wait=True)
         return ok_down and ok_up
 
@@ -1047,7 +1378,14 @@ class InputClient:
             wait=wait,
             timeout=timeout,
         )
-        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+        return rec.state == DeliveryState.COMPLETED
 
     def key_chord(
         self,
@@ -1070,7 +1408,14 @@ class InputClient:
             wait=wait,
             timeout=timeout,
         )
-        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+        return rec.state == DeliveryState.COMPLETED
 
     def key_set(
         self,
@@ -1081,57 +1426,138 @@ class InputClient:
         wait: bool = True,
         timeout: Optional[float] = None,
     ) -> bool:
-        """Press or release a tracked key explicitly."""
+        """
+        Press or release a tracked key explicitly.
+        Requirement §2 Problem C: local `_keys_down` is updated ONLY on confirmed
+        server acknowledgement (`DeliveryState.COMPLETED`).
+        """
         if not key or not isinstance(key, str):
             return False
-        with self._lock_buttons:
-            if down:
-                self._keys_down.add(key)
-            else:
-                self._keys_down.discard(key)
+
+        is_down = bool(down)
+
+        def _on_key_complete(cmd: CommandRecord) -> None:
+            if cmd.state == DeliveryState.COMPLETED:
+                with self._lock_buttons:
+                    if is_down:
+                        self._keys_down.add(key)
+                    else:
+                        self._keys_down.discard(key)
+
         rec = self.send_command(
             "key.set",
             {
                 "key": key,
-                "down": bool(down),
+                "down": is_down,
                 "modifiers": list(modifiers) if modifiers else [],
             },
             critical=True,
+            emergency_release=(not is_down),
             wait=wait,
             timeout=timeout,
+            on_complete=_on_key_complete,
         )
-        if wait and rec.state != DeliveryState.COMPLETED and down:
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+
+        if rec.state == DeliveryState.COMPLETED:
+            return True
+
+        # If a key-release failed while the key was locally tracked as held,
+        # fail closed so the key cannot remain stuck on the native backend.
+        if not is_down and rec.state not in (DeliveryState.DELIVERY_UNKNOWN, DeliveryState.CANCELLED):
             with self._lock_buttons:
-                self._keys_down.discard(key)
-        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+                was_held = key in self._keys_down
+            if was_held:
+                self._quarantine_and_recover_session(
+                    f"Key release failed for held key '{key}' (status={rec.status_code})"
+                )
+        return False
 
     def release_all(self, *, wait: bool = True, timeout: Optional[float] = None) -> bool:
-        """Release all held inputs. Critical command — never dropped."""
-        with self._lock_buttons:
-            self._buttons_down.clear()
-            self._keys_down.clear()
+        """
+        Release all held inputs. Critical emergency command — uses reserved queue capacity.
+        Requirement §2 Problem C: clears local held tracking and reports True ONLY when
+        confirmed by the server (when wait=True); fails closed on failure/uncertainty.
+        """
+        def _on_release_complete(cmd: CommandRecord) -> None:
+            if cmd.state == DeliveryState.COMPLETED:
+                with self._lock_buttons:
+                    self._buttons_down.clear()
+                    self._keys_down.clear()
+
         rec = self.send_command(
             "input.release_all",
             {},
             critical=True,
+            emergency_release=True,
             wait=wait,
             timeout=timeout,
+            on_complete=_on_release_complete,
         )
-        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+
+        if rec.state == DeliveryState.COMPLETED:
+            return True
+
+        if self.connected and rec.state != DeliveryState.DELIVERY_UNKNOWN:
+            self._quarantine_and_recover_session(
+                f"input.release_all failed or timed out (state={rec.state.value}, status={rec.status_code})"
+            )
+        return False
 
     def pause(self, *, wait: bool = True, timeout: Optional[float] = None) -> bool:
-        """Ask the native engine to pause automated input and release held state."""
-        with self._lock_buttons:
-            self._buttons_down.clear()
-            self._keys_down.clear()
+        """
+        Ask the native engine to pause automated input and release held state.
+        Requirement §2 Problem C: updates local held tracking and reports True ONLY
+        when confirmed by the server; fails closed if pause cannot be confirmed.
+        """
+        def _on_pause_complete(cmd: CommandRecord) -> None:
+            if cmd.state == DeliveryState.COMPLETED:
+                with self._lock_buttons:
+                    self._buttons_down.clear()
+                    self._keys_down.clear()
+                with self._lock:
+                    self._paused = True
+                    if self._session_state == "SESSION_ACTIVE":
+                        self._session_state = "SESSION_READY_PAUSED"
+
         rec = self.send_command(
             "control.pause",
             {},
             critical=True,
+            emergency_release=True,
             wait=wait,
             timeout=timeout,
+            on_complete=_on_pause_complete,
         )
-        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+
+        if rec.state == DeliveryState.COMPLETED:
+            return True
+
+        if self.connected and rec.state != DeliveryState.DELIVERY_UNKNOWN:
+            self._quarantine_and_recover_session(
+                f"control.pause failed or timed out (state={rec.state.value}, status={rec.status_code})"
+            )
+        return False
 
     def resume(self, *, wait: bool = True, timeout: Optional[float] = None) -> bool:
         """Explicitly ask the native engine to activate input for the current session."""
@@ -1142,7 +1568,14 @@ class InputClient:
             wait=wait,
             timeout=timeout,
         )
-        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+        return rec.state == DeliveryState.COMPLETED
 
     def query_displays(self, *, timeout: Optional[float] = None) -> List[DisplayGeometry]:
         """Request current display geometry list from the native engine."""
@@ -1185,7 +1618,14 @@ class InputClient:
 
     def request_engine_shutdown(self, *, timeout: float = 1.0) -> bool:
         """Ask the native engine to close the session and shut down."""
-        rec = self.send_command("session.shutdown", {}, critical=True, wait=True, timeout=timeout)
+        rec = self.send_command(
+            "session.shutdown",
+            {},
+            critical=True,
+            emergency_release=True,
+            wait=True,
+            timeout=timeout,
+        )
         return rec.state == DeliveryState.COMPLETED
 
     # ── Internal Helpers ──────────────────────────────────────────────────────
@@ -1198,21 +1638,222 @@ class InputClient:
         wait: bool = True,
         timeout: Optional[float] = None,
     ) -> bool:
-        with self._lock_buttons:
-            if down:
-                self._buttons_down.add(button_str)
-            else:
-                self._buttons_down.discard(button_str)
+        """
+        Requirement §2 Problem C:
+          - A successful button-down is tracked ONLY after confirmed completion.
+          - A confirmed button-up removes the tracked button ONLY after confirmed completion.
+          - A failed or uncertain operation enters fail-closed recovery if held state may diverge.
+        """
+        is_down = bool(down)
+
+        def _on_btn_complete(cmd: CommandRecord) -> None:
+            if cmd.state == DeliveryState.COMPLETED:
+                with self._lock_buttons:
+                    if is_down:
+                        self._buttons_down.add(button_str)
+                    else:
+                        self._buttons_down.discard(button_str)
 
         rec = self.send_command(
             "button.set",
-            {"button": button_str, "down": bool(down)},
+            {"button": button_str, "down": is_down},
             critical=True,
+            emergency_release=(not is_down),
             wait=wait,
             timeout=timeout,
+            on_complete=_on_btn_complete,
         )
-        ok = (rec.state == DeliveryState.COMPLETED) if wait else (rec.state != DeliveryState.FAILED)
-        if not ok and down:
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+
+        if rec.state == DeliveryState.COMPLETED:
+            return True
+
+        # If a button-up failed while the button was tracked as held, fail closed
+        if not is_down and rec.state not in (DeliveryState.DELIVERY_UNKNOWN, DeliveryState.CANCELLED):
             with self._lock_buttons:
-                self._buttons_down.discard(button_str)
-        return ok
+                was_held = button_str in self._buttons_down
+            if was_held:
+                self._quarantine_and_recover_session(
+                    f"Button release failed for held button '{button_str}' (status={rec.status_code})"
+                )
+        return False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Daemon-to-Worker Authenticated Control Bridge (Phase 2.2 §4)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def execute_daemon_control_command(
+    client: Optional[InputClient],
+    request: dict,
+    *,
+    on_pause_state_changed: Optional[Callable[[bool], None]] = None,
+) -> dict:
+    """
+    Execute a structured control command (`pause`, `resume`, `release_all`, `status`)
+    originating from the Rust daemon on the worker's active InputClient session.
+    """
+    req_id = str(request.get("request_id", "")).strip() or str(uuid.uuid4())
+    action = str(request.get("action", "")).strip().lower()
+    timeout_s = float(request.get("timeout_s", 1.5))
+
+    if client is None or not client.connected:
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": False,
+            "status": "DISCONNECTED",
+            "session_state": client.session_state if client is not None else "DISCONNECTED",
+            "paused": True,
+            "session_id": client.session_id if client is not None else "",
+            "error": "Python worker is not connected to the native C++ input engine",
+        }
+
+    if action == "pause":
+        if on_pause_state_changed is not None:
+            try:
+                on_pause_state_changed(True)
+            except Exception:
+                pass
+        rec = client.send_command(
+            "control.pause",
+            {},
+            critical=True,
+            emergency_release=True,
+            wait=True,
+            timeout=timeout_s,
+        )
+        ok = rec.state == DeliveryState.COMPLETED
+        if ok:
+            with client._lock_buttons:
+                client._buttons_down.clear()
+                client._keys_down.clear()
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": ok,
+            "status": "SUCCESS" if ok else (rec.status_code or rec.state.value),
+            "session_state": client.session_state,
+            "paused": client.paused,
+            "session_id": client.session_id,
+            "error": "" if ok else (rec.error_message or f"control.pause failed ({rec.state.value})"),
+        }
+
+    if action == "resume":
+        rec = client.send_command(
+            "control.resume",
+            {},
+            critical=True,
+            wait=True,
+            timeout=timeout_s,
+        )
+        ok = rec.state == DeliveryState.COMPLETED
+        if ok and on_pause_state_changed is not None:
+            try:
+                on_pause_state_changed(False)
+            except Exception:
+                pass
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": ok,
+            "status": "SUCCESS" if ok else (rec.status_code or rec.state.value),
+            "session_state": client.session_state,
+            "paused": client.paused,
+            "session_id": client.session_id,
+            "error": "" if ok else (rec.error_message or f"control.resume failed ({rec.state.value})"),
+        }
+
+    if action == "release_all":
+        rec = client.send_command(
+            "input.release_all",
+            {},
+            critical=True,
+            emergency_release=True,
+            wait=True,
+            timeout=timeout_s,
+        )
+        ok = rec.state == DeliveryState.COMPLETED
+        if ok:
+            with client._lock_buttons:
+                client._buttons_down.clear()
+                client._keys_down.clear()
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": ok,
+            "status": "SUCCESS" if ok else (rec.status_code or rec.state.value),
+            "session_state": client.session_state,
+            "paused": client.paused,
+            "session_id": client.session_id,
+            "error": "" if ok else (rec.error_message or f"input.release_all failed ({rec.state.value})"),
+        }
+
+    if action == "status":
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": True,
+            "status": "SUCCESS",
+            "session_state": client.session_state,
+            "paused": client.paused,
+            "session_id": client.session_id,
+            "backend": client.backend_name,
+            "backend_ready": client.backend_ready,
+            "error": client.backend_error,
+        }
+
+    return {
+        "request_id": req_id,
+        "action": action,
+        "ok": False,
+        "status": "INVALID_REQUEST",
+        "session_state": client.session_state,
+        "paused": client.paused,
+        "session_id": client.session_id,
+        "error": f"Unsupported daemon control action: '{action}'",
+    }
+
+
+def handle_daemon_control_line(
+    line: str,
+    client: Optional[InputClient],
+    *,
+    on_pause_state_changed: Optional[Callable[[bool], None]] = None,
+) -> Optional[str]:
+    """
+    Parse a single `GLIDE_CTRL_REQ {...}` line from the Rust supervisor, execute it
+    against the worker's active `InputClient`, and return the formatted
+    `GLIDE_CTRL_RESP {...}` line. Returns None if the line is not a control request.
+    """
+    stripped = line.strip()
+    if not stripped.startswith(CONTROL_REQ_PREFIX):
+        return None
+    raw_json = stripped[len(CONTROL_REQ_PREFIX):].strip()
+    try:
+        req = json.loads(raw_json)
+        if not isinstance(req, dict):
+            raise ValueError("Control payload must be a JSON object")
+    except Exception as exc:
+        resp = {
+            "request_id": "",
+            "action": "",
+            "ok": False,
+            "status": "INVALID_REQUEST",
+            "session_state": client.session_state if client is not None else "UNKNOWN",
+            "paused": True,
+            "session_id": client.session_id if client is not None else "",
+            "error": f"Malformed GLIDE_CTRL_REQ JSON: {exc}",
+        }
+        return CONTROL_RESP_PREFIX + json.dumps(resp, separators=(",", ":"))
+
+    resp = execute_daemon_control_command(
+        client, req, on_pause_state_changed=on_pause_state_changed
+    )
+    return CONTROL_RESP_PREFIX + json.dumps(resp, separators=(",", ":"))
