@@ -1163,8 +1163,14 @@ bool IpcServer::process_single_line(
         ));
     }
 
-    if (env.type == protocol::MessageType::SessionShutdown && m_callbacks.on_shutdown_requested) {
-        m_callbacks.on_shutdown_requested();
+    if (env.type == protocol::MessageType::SessionShutdown) {
+        // Stop accepting new IPC sessions as soon as the shutdown acknowledgement
+        // has been written. The active listener loop will finish this client,
+        // release its handle, and exit before the owning process joins it.
+        m_running.store(false);
+        if (m_callbacks.on_shutdown_requested) {
+            m_callbacks.on_shutdown_requested();
+        }
     }
 
     return !outcome.close_session;
