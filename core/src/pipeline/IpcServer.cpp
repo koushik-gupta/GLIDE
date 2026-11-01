@@ -682,11 +682,18 @@ void IpcServer::stop() {
         }
         CloseHandle(pipe);
         m_listen_handle = nullptr;
+        m_active_client_handle.store(nullptr);
         m_owns_endpoint = false;
     } else if (m_thread.joinable()) {
         m_thread.join();
     }
 #else
+    if (void* active = m_active_client_handle.load()) {
+        int active_fd = static_cast<int>(reinterpret_cast<intptr_t>(active));
+        if (active_fd >= 0) {
+            ::shutdown(active_fd, SHUT_RDWR);
+        }
+    }
     if (m_listen_handle) {
         int fd = static_cast<int>(reinterpret_cast<intptr_t>(m_listen_handle));
         ::shutdown(fd, SHUT_RDWR);
@@ -696,6 +703,7 @@ void IpcServer::stop() {
     if (m_thread.joinable()) {
         m_thread.join();
     }
+    m_active_client_handle.store(nullptr);
     if (m_owns_endpoint && !m_endpoint.empty()) {
         struct stat st{};
         if (::lstat(m_endpoint.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == ::geteuid()) {
@@ -760,6 +768,19 @@ bool IpcServer::send_raw(void* client_handle, const std::string& data) {
 #endif
 }
 
+bool IpcServer::should_suppress_ack() noexcept {
+    if (m_drop_all_acks.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    int cur = m_drop_next_acks.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (m_drop_next_acks.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // listen_loop()
 // ─────────────────────────────────────────────────────────────────────────────
@@ -783,6 +804,8 @@ void IpcServer::listen_loop() {
             DisconnectNamedPipe(pipe);
             break;
         }
+
+        m_active_client_handle.store(pipe);
 
         char buf[4096];
         std::string acc;
@@ -824,6 +847,7 @@ void IpcServer::listen_loop() {
             }
         }
 
+        m_active_client_handle.store(nullptr);
         if (!watchdog_fired && m_callbacks.on_disconnect) {
             m_callbacks.on_disconnect(session_id);
         }
@@ -866,6 +890,7 @@ void IpcServer::listen_loop() {
         ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
         void* client_handle = reinterpret_cast<void*>(static_cast<intptr_t>(client_fd));
+        m_active_client_handle.store(client_handle);
 
         char buf[4096];
         std::string acc;
@@ -942,6 +967,7 @@ void IpcServer::listen_loop() {
             }
         }
 
+        m_active_client_handle.store(nullptr);
         if (!watchdog_fired && m_callbacks.on_disconnect) {
             m_callbacks.on_disconnect(session_id);
         }
@@ -1142,6 +1168,16 @@ bool IpcServer::process_single_line(
             outcome.status  = platform::ResultStatus::INTERNAL_ERROR;
             outcome.message = std::string("Exception during dispatch: ") + e.what();
         }
+    }
+
+    // Optional fault-injection delay/drop for deterministic integration tests
+    const int64_t delay_ms = m_response_delay_ms.load(std::memory_order_relaxed);
+    if (delay_ms > 0 && env.type != protocol::MessageType::Heartbeat) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    }
+
+    if (env.type != protocol::MessageType::Heartbeat && should_suppress_ack()) {
+        return !outcome.close_session;
     }
 
     if (!outcome.custom_payload_json.empty() && !outcome.response_type.empty()) {

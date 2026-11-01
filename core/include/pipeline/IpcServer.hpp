@@ -2,7 +2,7 @@
  * @file pipeline/IpcServer.hpp
  * @brief Secure local IPC server for versioned GLIDE input messages.
  *
- * Transport policy (Phase 2.1 §9):
+ * Transport policy (Phase 2.1 §9 / Phase 2.2 §9):
  *   - Windows: synchronous duplex named pipe with current-user SID DACL
  *              and PIPE_REJECT_REMOTE_CLIENTS (max 1 active session).
  *   - Linux/macOS: private Unix-domain socket (0600) inside a verified
@@ -99,6 +99,17 @@ public:
         return m_watchdog_timeout_ms.load();
     }
 
+    /// Fault-injection hooks for deterministic IPC integration testing.
+    void set_drop_all_acks(bool drop) noexcept {
+        m_drop_all_acks.store(drop);
+    }
+    void set_drop_next_acks(int count) noexcept {
+        m_drop_next_acks.store(count);
+    }
+    void set_response_delay_ms(int64_t delay_ms) noexcept {
+        m_response_delay_ms.store(delay_ms);
+    }
+
     /// Returns the IPC endpoint path for client connection.
     std::string endpoint() const { return m_endpoint; }
 
@@ -123,6 +134,7 @@ private:
         void*              client_handle
     );
     bool send_raw(void* client_handle, const std::string& data);
+    bool should_suppress_ack() noexcept;
     static int64_t now_ms() noexcept;
 
     IpcServerCallbacks   m_callbacks;
@@ -132,10 +144,14 @@ private:
     std::thread          m_thread;
     std::atomic<bool>    m_running{false};
     std::atomic<int64_t> m_watchdog_timeout_ms{DEFAULT_WATCHDOG_MS};
+    std::atomic<bool>    m_drop_all_acks{false};
+    std::atomic<int>     m_drop_next_acks{0};
+    std::atomic<int64_t> m_response_delay_ms{0};
     std::mutex           m_write_mutex;
 
-    // OS-specific listen socket/pipe handle (opaque void* to avoid OS headers here)
-    void* m_listen_handle = nullptr;
+    // OS-specific listen and active client socket/pipe handles
+    void*                m_listen_handle = nullptr;
+    std::atomic<void*>   m_active_client_handle{nullptr};
 };
 
 } // namespace pipeline

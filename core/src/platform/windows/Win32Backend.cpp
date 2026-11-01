@@ -2,11 +2,15 @@
  * @file platform/windows/Win32Backend.cpp
  * @brief Win32 implementation of IInputBackend.
  *
- * Implements:
- *   - Physical monitor enumeration via EnumDisplayMonitors + GetMonitorInfoW
- *   - Negative monitor origin and multi-monitor coordinate mapping to SendInput [0, 65535]
- *   - Atomic keyboard chords with modifier error rollback + persistent key tracking
- *   - Per-monitor normalized cursor read-back via GetCursorPos
+ * Implements (Phase 2.2 §7):
+ *   - Early Per-Monitor DPI Awareness V2 initialization with graceful fallbacks
+ *     (SetProcessDpiAwarenessContext -> SetProcessDpiAwareness -> SetProcessDPIAware)
+ *     and ERROR_ACCESS_DENIED handling when already configured.
+ *   - Per-monitor DPI querying via Shcore.dll!GetDpiForMonitor (MDT_EFFECTIVE_DPI)
+ *     rather than global primary-monitor GetDeviceCaps.
+ *   - Physical monitor enumeration via EnumDisplayMonitors + GetMonitorInfoA.
+ *   - Coherent coordinate mapping via DisplayMath.hpp supporting mixed-DPI
+ *     monitors and negative secondary-monitor origins without double scaling.
  */
 
 #ifdef _WIN32
@@ -15,6 +19,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include "platform/DisplayMath.hpp"
 #include "platform/windows/Win32Backend.hpp"
 #include <algorithm>
 #include <cmath>
@@ -26,7 +31,85 @@ namespace gestureflow {
 namespace platform {
 namespace windows {
 
+DpiAwarenessLevel establish_dpi_awareness() noexcept {
+    // 1. Try Windows 10 1703+ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using SetDpiContextFn = BOOL(WINAPI*)(HANDLE);
+        auto fn = reinterpret_cast<SetDpiContextFn>(
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext")
+        );
+        if (fn != nullptr) {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is ((HANDLE)-4)
+            const HANDLE pm_v2 = reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4));
+            if (fn(pm_v2)) {
+                return DpiAwarenessLevel::PerMonitorV2;
+            }
+            if (GetLastError() == ERROR_ACCESS_DENIED) {
+                return DpiAwarenessLevel::AlreadyConfigured;
+            }
+            // Fallback to DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE ((HANDLE)-3)
+            const HANDLE pm_v1 = reinterpret_cast<HANDLE>(static_cast<intptr_t>(-3));
+            if (fn(pm_v1)) {
+                return DpiAwarenessLevel::PerMonitorV1;
+            }
+        }
+    }
+
+    // 2. Fallback to Windows 8.1+ Shcore.dll!SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE = 2)
+    if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
+        using SetProcDpiAwarenessFn = HRESULT(WINAPI*)(int);
+        auto fn = reinterpret_cast<SetProcDpiAwarenessFn>(
+            GetProcAddress(shcore, "SetProcessDpiAwareness")
+        );
+        if (fn != nullptr) {
+            HRESULT hr = fn(2); // PROCESS_PER_MONITOR_DPI_AWARE
+            if (SUCCEEDED(hr)) {
+                return DpiAwarenessLevel::PerMonitorV1;
+            }
+            if (hr == E_ACCESSDENIED) {
+                return DpiAwarenessLevel::AlreadyConfigured;
+            }
+        }
+    }
+
+    // 3. Fallback to Vista+ SetProcessDPIAware()
+    if (SetProcessDPIAware()) {
+        return DpiAwarenessLevel::SystemDpiAware;
+    }
+    return DpiAwarenessLevel::Unsupported;
+}
+
 namespace {
+
+// Query monitor-specific effective DPI via Shcore.dll!GetDpiForMonitor (MDT_EFFECTIVE_DPI = 0).
+double query_monitor_scale_factor(HMONITOR hMon) noexcept {
+    static HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    if (shcore != nullptr) {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static auto get_dpi_fn = reinterpret_cast<GetDpiForMonitorFn>(
+            GetProcAddress(shcore, "GetDpiForMonitor")
+        );
+        if (get_dpi_fn != nullptr) {
+            UINT dpi_x = 96;
+            UINT dpi_y = 96;
+            // MDT_EFFECTIVE_DPI = 0
+            if (SUCCEEDED(get_dpi_fn(hMon, 0, &dpi_x, &dpi_y)) && dpi_x > 0) {
+                return static_cast<double>(dpi_x) / 96.0;
+            }
+        }
+    }
+
+    // Fallback if Shcore.dll is unavailable
+    double scale = 1.0;
+    if (HDC screen_dc = GetDC(nullptr)) {
+        int dpi_x = GetDeviceCaps(screen_dc, LOGPIXELSX);
+        if (dpi_x > 0) {
+            scale = static_cast<double>(dpi_x) / 96.0;
+        }
+        ReleaseDC(nullptr, screen_dc);
+    }
+    return scale;
+}
 
 struct MonitorEnumContext {
     std::vector<DisplayInfo> monitors;
@@ -46,17 +129,7 @@ BOOL CALLBACK monitor_enum_proc(HMONITOR hMon, HDC /*hdc*/, LPRECT /*rc*/, LPARA
     const double oy = static_cast<double>(mi.rcMonitor.top);
     const double w  = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.right  - mi.rcMonitor.left));
     const double h  = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top));
-
-    // Query logical vs physical DPI scale if shcore is loaded
-    double scale = 1.0;
-    HDC screen_dc = GetDC(nullptr);
-    if (screen_dc) {
-        int dpi_x = GetDeviceCaps(screen_dc, LOGPIXELSX);
-        if (dpi_x > 0) {
-            scale = static_cast<double>(dpi_x) / 96.0;
-        }
-        ReleaseDC(nullptr, screen_dc);
-    }
+    const double scale = query_monitor_scale_factor(hMon);
 
     DisplayInfo info;
     info.id           = is_primary ? "primary" : ("display_" + std::to_string(ctx->index));
@@ -124,6 +197,8 @@ uint16_t Win32Backend::semantic_to_vk(SemanticKey key) const {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Win32Backend::Win32Backend() {
+    // Establish Per-Monitor DPI Awareness V2 BEFORE querying any display metrics (§7)
+    establish_dpi_awareness();
     std::lock_guard<std::mutex> lock(m_mutex);
     refresh_metrics_locked();
 }
@@ -148,7 +223,6 @@ void Win32Backend::refresh_metrics_locked() {
     MonitorEnumContext ctx;
     EnumDisplayMonitors(nullptr, nullptr, monitor_enum_proc, reinterpret_cast<LPARAM>(&ctx));
 
-    // Place primary display first for deterministic ordering
     std::sort(ctx.monitors.begin(), ctx.monitors.end(), [](const DisplayInfo& a, const DisplayInfo& b) {
         if (a.primary != b.primary) return a.primary > b.primary;
         return a.id < b.id;
@@ -223,57 +297,22 @@ Result<void> Win32Backend::move_to(const PointerTarget& target) {
     std::lock_guard<std::mutex> lock(m_mutex);
     refresh_metrics_locked();
 
-    if (!std::isfinite(target.normalized_x) || !std::isfinite(target.normalized_y) ||
-        target.normalized_x < 0.0 || target.normalized_x > 1.0 ||
-        target.normalized_y < 0.0 || target.normalized_y > 1.0) {
-        return Result<void>::fail("[Win32Backend] Coordinates out of [0,1] bounds", ResultStatus::INVALID_REQUEST);
+    const VirtualDesktopBounds vdesk{
+        static_cast<int64_t>(m_screen_ox),
+        static_cast<int64_t>(m_screen_oy),
+        std::max<int64_t>(1, static_cast<int64_t>(m_screen_w)),
+        std::max<int64_t>(1, static_cast<int64_t>(m_screen_h))
+    };
+
+    auto mapped = map_target_to_sendinput(target, m_displays, vdesk);
+    if (mapped.is_error()) {
+        return Result<void>::fail(mapped.error().message, mapped.status());
     }
-
-    const double nx = std::clamp(target.normalized_x, 0.0, 1.0);
-    const double ny = std::clamp(target.normalized_y, 0.0, 1.0);
-
-    double disp_ox = static_cast<double>(m_screen_ox);
-    double disp_oy = static_cast<double>(m_screen_oy);
-    double disp_w  = static_cast<double>(m_screen_w);
-    double disp_h  = static_cast<double>(m_screen_h);
-
-    const std::string req_id = target.display_id.empty() ? "primary" : target.display_id;
-    if (req_id != "virtual") {
-        bool found = false;
-        for (const auto& d : m_displays) {
-            if (d.id == req_id || (req_id == "primary" && d.primary)) {
-                disp_ox = d.origin_x;
-                disp_oy = d.origin_y;
-                disp_w  = d.width;
-                disp_h  = d.height;
-                found   = true;
-                break;
-            }
-        }
-        if (!found) {
-            return Result<void>::fail(
-                "[Win32Backend] Unknown display_id: " + req_id,
-                ResultStatus::INVALID_REQUEST
-            );
-        }
-    }
-
-    // Target physical pixel in virtual desktop space (supports negative monitor origins)
-    const double target_px = disp_ox + nx * std::max(0.0, disp_w - 1.0);
-    const double target_py = disp_oy + ny * std::max(0.0, disp_h - 1.0);
-
-    const double v_denom_x = std::max(1.0, static_cast<double>(m_screen_w - 1));
-    const double v_denom_y = std::max(1.0, static_cast<double>(m_screen_h - 1));
-
-    const double rel_vx = std::clamp((target_px - static_cast<double>(m_screen_ox)) / v_denom_x, 0.0, 1.0);
-    const double rel_vy = std::clamp((target_py - static_cast<double>(m_screen_oy)) / v_denom_y, 0.0, 1.0);
-
-    const int32_t si_x = static_cast<int32_t>(std::llround(rel_vx * 65535.0));
-    const int32_t si_y = static_cast<int32_t>(std::llround(rel_vy * 65535.0));
 
     return send_mouse_input(
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        si_x, si_y
+        mapped.value().sendinput_x,
+        mapped.value().sendinput_y
     );
 }
 
@@ -415,7 +454,6 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         default: break;
     }
 
-    // Validate main key and every modifier upfront
     uint16_t main_vk = semantic_to_vk(action.key);
     if (main_vk == 0) {
         return Result<void>::fail("[Win32Backend] Unknown SemanticKey", ResultStatus::INVALID_REQUEST);
@@ -472,7 +510,6 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         return r_up;
     }
 
-    // Persistent key press or release
     if (action.down) {
         std::vector<uint16_t> pressed_mods;
         for (uint16_t mvk : mod_vks) {
@@ -576,30 +613,19 @@ Result<PointerTarget> Win32Backend::get_cursor_position() {
     std::lock_guard<std::mutex> lock(m_mutex);
     refresh_metrics_locked();
 
-    const double px = static_cast<double>(pt.x);
-    const double py = static_cast<double>(pt.y);
+    const VirtualDesktopBounds vdesk{
+        static_cast<int64_t>(m_screen_ox),
+        static_cast<int64_t>(m_screen_oy),
+        std::max<int64_t>(1, static_cast<int64_t>(m_screen_w)),
+        std::max<int64_t>(1, static_cast<int64_t>(m_screen_h))
+    };
 
-    for (const auto& d : m_displays) {
-        if (px >= d.origin_x && px < d.origin_x + d.width &&
-            py >= d.origin_y && py < d.origin_y + d.height) {
-            const double nx = (px - d.origin_x) / std::max(1.0, d.width - 1.0);
-            const double ny = (py - d.origin_y) / std::max(1.0, d.height - 1.0);
-            return Result<PointerTarget>::ok({
-                d.id,
-                std::clamp(nx, 0.0, 1.0),
-                std::clamp(ny, 0.0, 1.0)
-            });
-        }
-    }
-
-    const double nx = (px - static_cast<double>(m_screen_ox))
-                      / static_cast<double>(std::max(1, m_screen_w - 1));
-    const double ny = (py - static_cast<double>(m_screen_oy))
-                      / static_cast<double>(std::max(1, m_screen_h - 1));
-
-    return Result<PointerTarget>::ok({"primary",
-        std::clamp(nx, 0.0, 1.0),
-        std::clamp(ny, 0.0, 1.0)});
+    return map_cursor_pixel_to_target(
+        static_cast<double>(pt.x),
+        static_cast<double>(pt.y),
+        m_displays,
+        vdesk
+    );
 }
 
 } // namespace windows

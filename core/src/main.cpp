@@ -2,13 +2,15 @@
  * @file main.cpp
  * @brief GLIDE / GestureFlow C++ Native Input Engine entry point.
  *
- * Production responsibilities (§2, §3, §5, §9):
- *   1. Creates the appropriate IInputBackend via BackendFactory.
- *   2. Creates the InputRouter (starts in WAITING_FOR_SESSION, non-injecting).
- *   3. Starts the secure local IpcServer (Named Pipe on Windows, private Unix socket on macOS/Linux).
- *   4. Never falls back to TCP.
- *   5. Propagates truthful backend and router outcomes for every IPC request.
- *   6. Releases all held input on pause, disconnect, watchdog timeout, emergency stop, or shutdown.
+ * Production responsibilities (§2, §3, §5, §9, Phase 2.2 §7):
+ *   1. Establishes Per-Monitor DPI Awareness V2 on Windows before any display
+ *      or coordinate-sensitive API calls.
+ *   2. Creates the appropriate IInputBackend via BackendFactory.
+ *   3. Creates the InputRouter (starts in WAITING_FOR_SESSION, non-injecting).
+ *   4. Starts the secure local IpcServer (Named Pipe on Windows, private Unix socket on macOS/Linux).
+ *   5. Never falls back to TCP.
+ *   6. Propagates truthful backend and router outcomes for every IPC request.
+ *   7. Releases all held input on pause, disconnect, watchdog timeout, emergency stop, or shutdown.
  */
 
 #include "pipeline/IpcServer.hpp"
@@ -28,6 +30,7 @@
     #define WIN32_LEAN_AND_MEAN
     #define NOMINMAX
     #include <windows.h>
+    #include "platform/windows/Win32Backend.hpp"
 #else
     #include <time.h>
 #endif
@@ -46,6 +49,11 @@ namespace {
 #endif
 
 int main(int argc, char* argv[]) {
+#if defined(_WIN32)
+    // Establish Per-Monitor DPI Awareness V2 at the very start of process execution (§7)
+    gestureflow::platform::windows::establish_dpi_awareness();
+#endif
+
     std::string custom_endpoint;
     bool allow_xwayland = false;
     int64_t watchdog_ms = gestureflow::pipeline::IpcServer::DEFAULT_WATCHDOG_MS;

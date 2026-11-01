@@ -20,6 +20,18 @@ namespace gestureflow {
 namespace platform {
 namespace windows {
 
+enum class DpiAwarenessLevel {
+    PerMonitorV2,
+    PerMonitorV1,
+    SystemDpiAware,
+    AlreadyConfigured,
+    Unsupported,
+};
+
+/// Establish Per-Monitor DPI Awareness V2 as early as possible in the process lifecycle (§7).
+/// Safe to call multiple times or when awareness was already configured by a manifest.
+DpiAwarenessLevel establish_dpi_awareness() noexcept;
+
 class Win32Backend final : public IInputBackend {
 public:
     Win32Backend();

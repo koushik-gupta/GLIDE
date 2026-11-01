@@ -2,17 +2,20 @@
  * @file tests/test_input_backend.cpp
  * @brief Comprehensive C++ unit & contract tests for FakeBackend, InputRouter,
  *        SessionState safety machine, MessageParser, keyboard chords,
- *        multi-display validation, and Linux Wayland/XWayland selection.
+ *        multi-display validation, DisplayMath per-monitor DPI coordinate mapping,
+ *        and Linux Wayland/XWayland selection.
  */
 
 #include "platform/FakeBackend.hpp"
 #include "platform/BackendFactory.hpp"
+#include "platform/DisplayMath.hpp"
 #include "pipeline/InputRouter.hpp"
 #include "pipeline/IpcServer.hpp"
 #include "protocol/MessageParser.hpp"
 #include "gesture/GestureEvent.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -41,6 +44,7 @@ static int g_fail = 0;
 
 #define ASSERT_EQ(a, b, msg) ASSERT_TRUE((a) == (b), msg)
 #define ASSERT_FALSE(cond, msg) ASSERT_TRUE(!(cond), msg)
+#define ASSERT_NEAR(a, b, eps, msg) ASSERT_TRUE(std::abs((a) - (b)) <= (eps), msg)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -692,6 +696,128 @@ void test_fake_backend_move_to_secondary_display() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 4b. Phase 2.2 §7: Per-Monitor DPI & Multi-Monitor Coordinate Math Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+void test_display_math_per_monitor_dpi_and_virtual_desktop() {
+    // 1. Single monitor at 100% DPI (1920x1080 @ scale 1.0)
+    {
+        std::vector<DisplayInfo> single_100 = {
+            {"primary", 0.0, 0.0, 1920.0, 1080.0, 1.0, true},
+        };
+        auto mapped = map_target_to_sendinput({"primary", 0.5, 0.5}, single_100);
+        ASSERT_TRUE(mapped.is_ok(), "DPI 100%: map_target_to_sendinput succeeds");
+        ASSERT_EQ(mapped.value().pixel_x, 960, "DPI 100%: center pixel_x=960");
+        ASSERT_EQ(mapped.value().pixel_y, 540, "DPI 100%: center pixel_y=540");
+        ASSERT_TRUE(mapped.value().sendinput_x >= 32700 && mapped.value().sendinput_x <= 32800,
+                    "DPI 100%: normalized SendInput sendinput_x near midpoint");
+
+        auto readback = map_cursor_pixel_to_target(
+            static_cast<double>(mapped.value().pixel_x),
+            static_cast<double>(mapped.value().pixel_y),
+            single_100
+        );
+        ASSERT_TRUE(readback.is_ok(), "DPI 100%: cursor read-back succeeds");
+        ASSERT_EQ(readback.value().display_id, std::string("primary"), "DPI 100%: read-back display=primary");
+        ASSERT_NEAR(readback.value().normalized_x, 0.5, 0.002, "DPI 100%: read-back x ~ 0.5");
+        ASSERT_NEAR(readback.value().normalized_y, 0.5, 0.002, "DPI 100%: read-back y ~ 0.5");
+    }
+
+    // 2. Single monitor at 150% DPI (2560x1440 physical pixels @ scale 1.5)
+    {
+        std::vector<DisplayInfo> single_150 = {
+            {"primary", 0.0, 0.0, 2560.0, 1440.0, 1.5, true},
+        };
+        auto mapped_tl = map_target_to_sendinput({"primary", 0.0, 0.0}, single_150);
+        auto mapped_br = map_target_to_sendinput({"primary", 1.0, 1.0}, single_150);
+        ASSERT_TRUE(mapped_tl.is_ok() && mapped_br.is_ok(), "DPI 150%: corners map ok");
+        ASSERT_EQ(mapped_tl.value().sendinput_x, 0,     "DPI 150%: top-left sendinput_x=0");
+        ASSERT_EQ(mapped_tl.value().sendinput_y, 0,     "DPI 150%: top-left sendinput_y=0");
+        ASSERT_EQ(mapped_br.value().sendinput_x, 65535, "DPI 150%: bottom-right sendinput_x=65535");
+        ASSERT_EQ(mapped_br.value().sendinput_y, 65535, "DPI 150%: bottom-right sendinput_y=65535");
+        ASSERT_EQ(mapped_br.value().pixel_x, 2559,      "DPI 150%: bottom-right physical pixel_x=2559");
+        ASSERT_EQ(mapped_br.value().pixel_y, 1439,      "DPI 150%: bottom-right physical pixel_y=1439");
+    }
+
+    // 3. Dual monitors with 100% + 150% DPI (primary 1920x1080 @ 1.0, secondary 2560x1440 @ 1.5)
+    {
+        std::vector<DisplayInfo> dual_mixed = {
+            {"primary",   0.0,    0.0, 1920.0, 1080.0, 1.0, true},
+            {"secondary", 1920.0, 0.0, 2560.0, 1440.0, 1.5, false},
+        };
+        auto vd = compute_virtual_desktop_bounds(dual_mixed);
+        ASSERT_EQ(vd.origin_x, 0,    "Dual 100%+150%: virtual origin_x=0");
+        ASSERT_EQ(vd.origin_y, 0,    "Dual 100%+150%: virtual origin_y=0");
+        ASSERT_EQ(vd.width,    4480, "Dual 100%+150%: virtual width=4480");
+        ASSERT_EQ(vd.height,   1440, "Dual 100%+150%: virtual height=1440");
+
+        auto sec_center = map_target_to_sendinput({"secondary", 0.5, 0.5}, dual_mixed);
+        ASSERT_TRUE(sec_center.is_ok(), "Dual 100%+150%: map secondary center ok");
+        ASSERT_EQ(sec_center.value().pixel_x, 1920 + 1280,
+                  "Dual 100%+150%: secondary center physical pixel_x=3200");
+        ASSERT_EQ(sec_center.value().pixel_y, 720,
+                  "Dual 100%+150%: secondary center physical pixel_y=720");
+
+        auto rb = map_cursor_pixel_to_target(
+            static_cast<double>(sec_center.value().pixel_x),
+            static_cast<double>(sec_center.value().pixel_y),
+            dual_mixed
+        );
+        ASSERT_TRUE(rb.is_ok(), "Dual 100%+150%: readback secondary center ok");
+        ASSERT_EQ(rb.value().display_id, std::string("secondary"),
+                  "Dual 100%+150%: readback identifies secondary monitor");
+        ASSERT_NEAR(rb.value().normalized_x, 0.5, 0.001, "Dual 100%+150%: readback x ~ 0.5");
+        ASSERT_NEAR(rb.value().normalized_y, 0.5, 0.001, "Dual 100%+150%: readback y ~ 0.5");
+    }
+
+    // 4. Mixed scaling with negative secondary-monitor origin + moving between monitors & read-back
+    {
+        std::vector<DisplayInfo> neg_origin = {
+            {"primary",   0.0,     0.0,   1920.0, 1080.0, 1.0, true},
+            {"secondary", -2560.0, -360.0, 2560.0, 1440.0, 1.5, false},
+        };
+        auto vd = compute_virtual_desktop_bounds(neg_origin);
+        ASSERT_EQ(vd.origin_x, -2560, "NegativeOrigin: virtual origin_x=-2560");
+        ASSERT_EQ(vd.origin_y, -360,  "NegativeOrigin: virtual origin_y=-360");
+        ASSERT_EQ(vd.width,    4480,  "NegativeOrigin: virtual width=4480");
+        ASSERT_EQ(vd.height,   1440,  "NegativeOrigin: virtual height=1440");
+
+        // Move to secondary top-left (-2560, -360) -> SendInput (0, 0)
+        auto sec_tl = map_target_to_sendinput({"secondary", 0.0, 0.0}, neg_origin);
+        ASSERT_TRUE(sec_tl.is_ok(), "NegativeOrigin: secondary top-left maps ok");
+        ASSERT_EQ(sec_tl.value().sendinput_x, 0, "NegativeOrigin: secondary top-left sendinput_x=0");
+        ASSERT_EQ(sec_tl.value().sendinput_y, 0, "NegativeOrigin: secondary top-left sendinput_y=0");
+
+        // Move pointer from secondary (0.25, 0.75) to primary (0.8, 0.2) and verify cursor read-back
+        auto move_sec = map_target_to_sendinput({"secondary", 0.25, 0.75}, neg_origin);
+        ASSERT_TRUE(move_sec.is_ok(), "NegativeOrigin: move to secondary (0.25, 0.75) ok");
+        auto rb_sec = map_cursor_pixel_to_target(
+            static_cast<double>(move_sec.value().pixel_x),
+            static_cast<double>(move_sec.value().pixel_y),
+            neg_origin
+        );
+        ASSERT_TRUE(rb_sec.is_ok(), "NegativeOrigin: cursor read-back on secondary ok");
+        ASSERT_EQ(rb_sec.value().display_id, std::string("secondary"),
+                  "NegativeOrigin: read-back reports secondary monitor");
+        ASSERT_NEAR(rb_sec.value().normalized_x, 0.25, 0.001, "NegativeOrigin: secondary read-back x ~ 0.25");
+        ASSERT_NEAR(rb_sec.value().normalized_y, 0.75, 0.001, "NegativeOrigin: secondary read-back y ~ 0.75");
+
+        auto move_pri = map_target_to_sendinput({"primary", 0.8, 0.2}, neg_origin);
+        ASSERT_TRUE(move_pri.is_ok(), "NegativeOrigin: move back to primary (0.8, 0.2) ok");
+        auto rb_pri = map_cursor_pixel_to_target(
+            static_cast<double>(move_pri.value().pixel_x),
+            static_cast<double>(move_pri.value().pixel_y),
+            neg_origin
+        );
+        ASSERT_TRUE(rb_pri.is_ok(), "NegativeOrigin: cursor read-back on primary ok");
+        ASSERT_EQ(rb_pri.value().display_id, std::string("primary"),
+                  "NegativeOrigin: read-back reports primary monitor");
+        ASSERT_NEAR(rb_pri.value().normalized_x, 0.8, 0.001, "NegativeOrigin: primary read-back x ~ 0.8");
+        ASSERT_NEAR(rb_pri.value().normalized_y, 0.2, 0.001, "NegativeOrigin: primary read-back y ~ 0.2");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 5. Linux Wayland / XWayland Selection Policy Tests (§14)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -815,9 +941,10 @@ int main() {
     test_message_parser_strict_validation();
     test_keyboard_chords_and_error_rollback();
 
-    // Multi-display & Cursor Telemetry
+    // Multi-display & Cursor Telemetry + Per-Monitor DPI DisplayMath
     test_fake_backend_multi_display();
     test_fake_backend_move_to_secondary_display();
+    test_display_math_per_monitor_dpi_and_virtual_desktop();
 
 #if defined(__linux__)
     test_linux_wayland_does_not_silently_fallback_to_xwayland();

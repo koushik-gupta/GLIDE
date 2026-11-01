@@ -1,6 +1,6 @@
 /**
  * @file tests/test_ipc_host.cpp
- * @brief Cross-platform C++ IPC integration test host executable (§16).
+ * @brief Cross-platform C++ IPC integration test host executable (§16 / Phase 2.2 §10).
  *
  * Uses the exact production IpcServer, MessageParser, and InputRouter classes
  * wired to a FakeBackend instead of a physical OS input backend.
@@ -8,8 +8,10 @@
  * Exposes recorded FakeBackend operations and InputRouter state via:
  *   1. A JSON state snapshot file (--state-file <path>) updated on changes
  *   2. Interactive stdin commands ("DUMP", "FAIL_MOVE 1", "FAIL_BUTTON 1",
- *      "FAIL_SCROLL 1", "FAIL_KEY 1", "SET_CURSOR <nx> <ny> <disp>",
- *      "MULTI_DISPLAY", "QUIT") for deterministic subprocess integration tests.
+ *      "FAIL_SCROLL 1", "FAIL_KEY 1", "DROP_ACKS 1", "DROP_ACKS 0",
+ *      "DROP_NEXT_ACKS <n>", "DELAY_ACK_MS <ms>",
+ *      "SET_CURSOR <nx> <ny> <disp>", "MULTI_DISPLAY", "QUIT")
+ *      for deterministic subprocess integration tests.
  */
 
 #include "pipeline/IpcServer.hpp"
@@ -234,6 +236,21 @@ int main(int argc, char* argv[]) {
                 std::cout << "OK\n"; std::cout.flush();
             } else if (line == "FAIL_KEY 0") {
                 backend_ptr->config().fail_key_action = false;
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "DROP_ACKS 1") {
+                server.set_drop_all_acks(true);
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "DROP_ACKS 0") {
+                server.set_drop_all_acks(false);
+                server.set_drop_next_acks(0);
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line.rfind("DROP_NEXT_ACKS ", 0) == 0) {
+                int count = std::atoi(line.substr(15).c_str());
+                server.set_drop_next_acks(count);
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line.rfind("DELAY_ACK_MS ", 0) == 0) {
+                int64_t delay_ms = std::atoll(line.substr(13).c_str());
+                server.set_response_delay_ms(delay_ms);
                 std::cout << "OK\n"; std::cout.flush();
             } else if (line.rfind("SET_CURSOR ", 0) == 0) {
                 std::istringstream iss(line.substr(11));
