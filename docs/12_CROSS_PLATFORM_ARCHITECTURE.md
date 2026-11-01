@@ -1,6 +1,6 @@
 # 12 — GLIDE Cross-Platform Architecture
 
-**Status:** 📋 TARGET ARCHITECTURE — proposed implementation baseline  
+**Status:** APPROVED TARGET ARCHITECTURE — implementation baseline  
 **Last updated:** 2026-11-01  
 **Document class:** Architecture decision and implementation specification  
 **Scope:** Windows, macOS, and Linux desktop systems  
