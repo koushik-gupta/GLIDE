@@ -613,11 +613,6 @@ std::size_t InputRouter::held_keys_count() const {
 // Legacy / Direct Enable Interface
 // ─────────────────────────────────────────────────────────────────────────────
 
-void InputRouter::route_key(const platform::KeyAction& action) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_enabled || !m_backend) return;
-    m_backend->key_action(action);
-}
 
 bool InputRouter::is_enabled() const {
     std::lock_guard<std::mutex> lock(m_mutex);
