@@ -29,6 +29,16 @@
 #include <string>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/select.h>
+#include <unistd.h>
+#endif
+
 using namespace gestureflow;
 using namespace gestureflow::platform;
 using namespace gestureflow::pipeline;
@@ -37,6 +47,37 @@ static std::atomic<bool> g_host_running{true};
 
 static void host_signal_handler(int /*sig*/) {
     g_host_running.store(false);
+}
+
+// std::getline() on a detached stdin thread can remain blocked forever when the
+// test host receives session.shutdown. Poll stdin readiness so the reader can be
+// joined during orderly process shutdown on both POSIX pipes and Windows pipes.
+static bool stdin_has_data() {
+#if defined(_WIN32)
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (!input || input == INVALID_HANDLE_VALUE) return false;
+
+    DWORD available = 0;
+    if (PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) {
+        return available > 0;
+    }
+
+    if (GetFileType(input) == FILE_TYPE_CHAR) {
+        return WaitForSingleObject(input, 50) == WAIT_OBJECT_0;
+    }
+
+    // A broken/closed pipe is readable as EOF; let getline() observe it.
+    return true;
+#else
+    fd_set read_set;
+    FD_ZERO(&read_set);
+    FD_SET(STDIN_FILENO, &read_set);
+    timeval timeout{};
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 50000;
+    const int ready = ::select(STDIN_FILENO + 1, &read_set, nullptr, nullptr, &timeout);
+    return ready > 0 && FD_ISSET(STDIN_FILENO, &read_set);
+#endif
 }
 
 static std::string build_host_state_json(FakeBackend& backend, InputRouter& router, const std::string& endpoint) {
@@ -166,8 +207,10 @@ int main(int argc, char* argv[]) {
 
     // Optional stdin control reader thread for dynamic failure injection & state queries
     std::thread stdin_thread([&]() {
-        std::string line;
-        while (g_host_running.load() && std::getline(std::cin, line)) {
+        while (g_host_running.load()) {
+            if (!stdin_has_data()) continue;
+            std::string line;
+            if (!std::getline(std::cin, line)) break;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "DUMP") {
                 std::string snap = build_host_state_json(*backend_ptr, router, ep);
@@ -215,15 +258,19 @@ int main(int argc, char* argv[]) {
             }
         }
     });
-    stdin_thread.detach();
 
     while (g_host_running.load() && server.is_running()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
 
+    // Wake and join the bounded stdin reader before returning from main. This
+    // avoids leaving a detached thread blocked inside the C++ iostream runtime.
+    g_host_running.store(false);
+    if (stdin_thread.joinable()) {
+        stdin_thread.join();
+    }
     router.shutdown();
     server.stop();
-    g_host_running.store(false);
     if (state_sync_thread.joinable()) {
         state_sync_thread.join();
     }
