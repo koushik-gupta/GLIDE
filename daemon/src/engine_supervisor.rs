@@ -1287,10 +1287,22 @@ mod additional_lifecycle_tests {
             h.state = SupervisorState::OperationalPaused;
         }
         *sup.engine_child.lock().unwrap() = Some(ManagedChild::new("short_engine", short_engine));
-        thread::sleep(Duration::from_millis(150));
 
-        let snap = sup.health_snapshot();
-        assert!(!snap.engine_alive);
+        // Process startup/exit scheduling varies across hosted runners. Poll the
+        // real child state with a bounded deadline instead of assuming 150 ms is
+        // enough for Python to launch and exit on every OS.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snap = loop {
+            let snapshot = sup.health_snapshot();
+            if !snapshot.engine_alive {
+                break snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "short-lived engine did not exit within the test deadline"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
         assert!(matches!(snap.state, SupervisorState::Failed(_)));
         let _ = fs::remove_dir_all(&root);
     }
