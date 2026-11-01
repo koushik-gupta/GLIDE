@@ -27,7 +27,6 @@ if __name__ == "__main__":
     sys.argv = [
         "main_hybrid.py",
         "--show",
-        "--skip-calib",
-        "--gaze-only"
+        "--vision-only"
     ]
     main_hybrid.main()

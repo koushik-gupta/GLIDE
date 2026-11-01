@@ -1,4 +1,4 @@
-﻿# File: ai/src/main_hybrid.py
+# File: ai/src/main_hybrid.py
 from __future__ import annotations
 
 import argparse
@@ -11,10 +11,6 @@ import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-# cv2 is only needed for the optional --show HUD window; imported lazily inside main().
-# numpy is not used directly in this file.
-
-# Support running both as `python ai/src/main_hybrid.py` and as a module import
 _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
@@ -25,142 +21,310 @@ from gaze_mouse import (  # noqa: E402
     HandController,
     HandStepResult,
 )
-from input_client import InputClient, MouseButton as _IpcButton  # noqa: E402
+from input_client import (  # noqa: E402
+    CursorInfo,
+    DisplayGeometry,
+    InputClient,
+    MouseButton as _IpcButton,
+)
 from gestures import StageTimer  # noqa: E402
 from tracker import HybridTracker, TrackerFrame  # noqa: E402
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# IpcMouseAdapter
-#
-# Wraps InputClient and exposes the same interface as the old Win32Mouse class
-# so that HybridOrchestrator does not need its call sites rewritten.
-#
-# Architecture Â§7 requirement: Python must NOT call any OS mouse/keyboard API.
-# All pointer and key events go through InputClient â†’ C++ engine â†’ OS backend.
-#
-# Known limitations vs. Win32Mouse:
-#   - get_cursor_pos() / sync_from_os() return the internally-tracked position
-#     rather than querying the OS, because InputClient has no read-back channel.
-#     This means the physical-mouse override detection (drift â‰¥ 6 px) will
-#     always see zero drift â€” effectively disabled. The hand-stop gesture and
-#     gaze inhibit logic are unaffected.
-#   - Scroll unit mapping: Win32Mouse.scroll_units(n) sent n*WHEEL_DELTA.
-#     IpcMouseAdapter sends n/4 notch-units to the C++ engine which applies
-#     WHEEL_DELTA internally.  The scrolling feel is unchanged.
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
+# _VisionOnlyMouseAdapter (Explicit Development Mode Only — §7)
+# ─────────────────────────────────────────────────────────────────────────────
 
-class IpcMouseAdapter:
-    """Drop-in replacement for Win32Mouse that routes all input through InputClient."""
+class _VisionOnlyMouseAdapter:
+    """
+    No-op mouse adapter used ONLY when vision-only development mode is
+    explicitly requested (--vision-only or vision_only=True).
+    Never substituted silently in production mode.
+    """
 
-    def __init__(
-        self,
-        screen_w: int = 1920,
-        screen_h: int = 1080,
-        *,
-        ipc_client: "Optional[InputClient]" = None,
-    ) -> None:
-        self._client: InputClient = ipc_client or InputClient()
-
-        # Establish IPC connection at construction time (D1 fix).
-        # IpcMouseAdapter must not be created if the engine is unavailable.
-        if not self._client.connected:
-            ok = self._client.connect(timeout=10.0)
-            if not ok:
-                raise RuntimeError(
-                    "GLIDE native input engine is not available. "
-                    "Start the C++ engine (gestureflow_engine) before the Python worker. "
-                    "Input commands will NOT be delivered until the engine is running."
-                )
-
-        # Use display geometry reported by the server (D9 fix).
-        # Falls back to the caller-supplied dimensions if the server has not yet
-        # sent display.info (e.g. when a pre-connected client is injected in tests).
-        srv_w, srv_h = self._client.display_size()
-        self._sw: int = srv_w if srv_w > 0 else screen_w
-        self._sh: int = srv_h if srv_h > 0 else screen_h
-
-        # Internal cursor tracker (normalized); updated on every move.
-        self._nx: float = 0.5
-        self._ny: float = 0.5
-
-    # â”€â”€ Interface â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    def __init__(self, screen_w: int = 1920, screen_h: int = 1080) -> None:
+        self._sw = int(screen_w)
+        self._sh = int(screen_h)
+        self._x = self._sw // 2
+        self._y = self._sh // 2
 
     @property
     def screen_size(self) -> Tuple[int, int]:
         return (self._sw, self._sh)
 
+    @property
+    def has_valid_geometry(self) -> bool:
+        return True
+
     def move_to(self, x_px: float, y_px: float) -> Tuple[int, int]:
-        """Move cursor to absolute pixel position; return (x, y) as ints."""
-        nx = float(x_px) / self._sw
-        ny = float(y_px) / self._sh
-        nx = max(0.0, min(1.0, nx))
-        ny = max(0.0, min(1.0, ny))
-        self._nx = nx
-        self._ny = ny
-        self._client.move(nx, ny)
-        return (int(round(x_px)), int(round(y_px)))
+        self._x = max(0, min(self._sw - 1, int(round(x_px))))
+        self._y = max(0, min(self._sh - 1, int(round(y_px))))
+        return (self._x, self._y)
 
     def move_by(self, dx: float, dy: float) -> Tuple[int, int]:
-        """Move cursor by pixel delta; return new (x, y) as ints."""
-        new_nx = max(0.0, min(1.0, self._nx + dx / self._sw))
-        new_ny = max(0.0, min(1.0, self._ny + dy / self._sh))
-        self._nx = new_nx
-        self._ny = new_ny
-        self._client.move(new_nx, new_ny)
-        x_px = int(round(new_nx * self._sw))
-        y_px = int(round(new_ny * self._sh))
-        return (x_px, y_px)
+        return self.move_to(self._x + dx, self._y + dy)
 
-    def press_at(
-        self, button: str, x_px: float, y_px: float
-    ) -> Tuple[int, int]:
-        """Move to (x_px, y_px) and press button down; return new cursor pos."""
+    def press_at(self, _button: str, x_px: float, y_px: float) -> Tuple[int, int]:
+        return self.move_to(x_px, y_px)
+
+    def mouse_down(self, _button: str) -> None:
+        pass
+
+    def mouse_up(self, _button: str) -> None:
+        pass
+
+    def scroll_units(self, _ticks: int) -> None:
+        pass
+
+    def send_nav_swipe(self, _action: str) -> None:
+        pass
+
+    def get_cursor_pos(self) -> Tuple[int, int]:
+        return (self._x, self._y)
+
+    def sync_from_os(self) -> Tuple[int, int]:
+        return (self._x, self._y)
+
+    def pause(self) -> bool:
+        return True
+
+    def resume(self) -> bool:
+        return True
+
+    def release_all(self) -> None:
+        pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IpcMouseAdapter (§4, §7, §10, §11, §12)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class IpcMouseAdapter:
+    """
+    Production mouse & keyboard adapter routing all input intents through
+    InputClient -> C++ Engine -> OS Backend.
+
+    Features:
+      - Consumes actual display geometry from display.info (refuses pointer
+        movement if geometry is missing or stale).
+      - Supports multi-display coordinate conversion across virtual desktop bounds.
+      - Queries real OS cursor position via bounded-rate cursor.query telemetry
+        for physical mouse override detection without blocking the camera loop.
+      - Distinguishes expected automated cursor motion from unexpected external
+        physical mouse movement.
+    """
+
+    CURSOR_POLL_INTERVAL_S = 0.025  # Max 40 Hz OS cursor query rate
+    AUTOMATED_MOVE_GRACE_S = 0.080  # Window after automated move to settle
+
+    def __init__(
+        self,
+        *,
+        ipc_client: Optional[InputClient] = None,
+        cursor_poll_interval_s: float = CURSOR_POLL_INTERVAL_S,
+        wait_for_move_ack: bool = False,
+    ) -> None:
+        self._client: InputClient = ipc_client or InputClient()
+        self._cursor_poll_interval_s = float(cursor_poll_interval_s)
+        self._wait_for_move_ack = bool(wait_for_move_ack)
+
+        self._displays: List[DisplayGeometry] = []
+        self._v_left: float = 0.0
+        self._v_top: float = 0.0
+        self._v_width: int = 0
+        self._v_height: int = 0
+        self._geometry_valid: bool = False
+
+        self._cur_x_px: int = 0
+        self._cur_y_px: int = 0
+        self._last_automated_move_t: float = -1e9
+        self._last_cursor_poll_t: float = -1e9
+
+        self.refresh_displays()
+        if self._geometry_valid:
+            self.sync_from_os()
+
+    @property
+    def client(self) -> InputClient:
+        return self._client
+
+    @property
+    def has_valid_geometry(self) -> bool:
+        if not self._geometry_valid:
+            self.refresh_displays()
+        return self._geometry_valid
+
+    def refresh_displays(self) -> bool:
+        """Consume display list from InputClient (display.info)."""
+        displays = self._client.displays
+        if not displays and self._client.connected:
+            displays = self._client.query_displays(timeout=0.5)
+
+        valid = [d for d in displays if d.width > 0.0 and d.height > 0.0]
+        if not valid:
+            self._displays = []
+            self._geometry_valid = False
+            return False
+
+        self._displays = valid
+        min_x = min(d.origin_x for d in valid)
+        min_y = min(d.origin_y for d in valid)
+        max_x = max(d.origin_x + d.width for d in valid)
+        max_y = max(d.origin_y + d.height for d in valid)
+
+        self._v_left = min_x
+        self._v_top = min_y
+        self._v_width = max(1, int(round(max_x - min_x)))
+        self._v_height = max(1, int(round(max_y - min_y)))
+        if not self._geometry_valid:
+            primary = self._client.primary_display or valid[0]
+            self._cur_x_px = int(round(primary.origin_x + primary.width * 0.5))
+            self._cur_y_px = int(round(primary.origin_y + primary.height * 0.5))
+        self._geometry_valid = True
+        return True
+
+    @property
+    def screen_size(self) -> Tuple[int, int]:
+        if not self._geometry_valid:
+            self.refresh_displays()
+        if not self._geometry_valid:
+            return (0, 0)
+        return (self._v_width, self._v_height)
+
+    def _resolve_display_and_normalized(self, x_px: float, y_px: float) -> Optional[Tuple[str, float, float, int, int]]:
+        if not self.has_valid_geometry or not self._displays:
+            return None
+
+        # 1. Find display containing (x_px, y_px)
+        chosen: Optional[DisplayGeometry] = None
+        for d in self._displays:
+            if (d.origin_x <= x_px < d.origin_x + d.width) and (d.origin_y <= y_px < d.origin_y + d.height):
+                chosen = d
+                break
+
+        # 2. If outside all displays, clamp to nearest display
+        if chosen is None:
+            def dist_sq_to_disp(d: DisplayGeometry) -> float:
+                cx = max(d.origin_x, min(d.origin_x + d.width - 1.0, x_px))
+                cy = max(d.origin_y, min(d.origin_y + d.height - 1.0, y_px))
+                return (x_px - cx) ** 2 + (y_px - cy) ** 2
+
+            chosen = min(self._displays, key=dist_sq_to_disp)
+
+        clamped_x = max(chosen.origin_x, min(chosen.origin_x + chosen.width - 1.0, float(x_px)))
+        clamped_y = max(chosen.origin_y, min(chosen.origin_y + chosen.height - 1.0, float(y_px)))
+
+        denom_x = max(1.0, chosen.width - 1.0)
+        denom_y = max(1.0, chosen.height - 1.0)
+        nx = max(0.0, min(1.0, (clamped_x - chosen.origin_x) / denom_x))
+        ny = max(0.0, min(1.0, (clamped_y - chosen.origin_y) / denom_y))
+        return (chosen.id, nx, ny, int(round(clamped_x)), int(round(clamped_y)))
+
+    def _cursor_info_to_pixels(self, info: CursorInfo) -> Optional[Tuple[int, int]]:
+        if not info.ok or not info.fresh:
+            return None
+        if not self.has_valid_geometry:
+            return None
+        for d in self._displays:
+            if d.id == info.display_id or (info.display_id == "primary" and d.primary):
+                px = d.origin_x + max(0.0, min(1.0, info.x)) * max(1.0, d.width - 1.0)
+                py = d.origin_y + max(0.0, min(1.0, info.y)) * max(1.0, d.height - 1.0)
+                return (int(round(px)), int(round(py)))
+        primary = self._displays[0]
+        px = primary.origin_x + max(0.0, min(1.0, info.x)) * max(1.0, primary.width - 1.0)
+        py = primary.origin_y + max(0.0, min(1.0, info.y)) * max(1.0, primary.height - 1.0)
+        return (int(round(px)), int(round(py)))
+
+    def move_to(self, x_px: float, y_px: float) -> Tuple[int, int]:
+        """Move cursor to absolute pixel position; block if display contract is missing."""
+        resolved = self._resolve_display_and_normalized(x_px, y_px)
+        if resolved is None:
+            return (self._cur_x_px, self._cur_y_px)
+
+        disp_id, nx, ny, ix, iy = resolved
+        ok = self._client.move(nx, ny, display_id=disp_id, wait=self._wait_for_move_ack)
+        if ok:
+            self._cur_x_px = ix
+            self._cur_y_px = iy
+            self._last_automated_move_t = time.monotonic()
+        return (self._cur_x_px, self._cur_y_px)
+
+    def move_by(self, dx: float, dy: float) -> Tuple[int, int]:
+        """Move cursor by pixel delta; block if display contract is missing."""
+        if not self.has_valid_geometry:
+            return (self._cur_x_px, self._cur_y_px)
+        if dx == 0.0 and dy == 0.0:
+            return (self._cur_x_px, self._cur_y_px)
+        return self.move_to(self._cur_x_px + dx, self._cur_y_px + dy)
+
+    def press_at(self, button: str, x_px: float, y_px: float) -> Tuple[int, int]:
+        """Move to (x_px, y_px) and press button down."""
         pos = self.move_to(x_px, y_px)
-        self._client.set_button(self._map_button(button), True)
+        self._client.set_button(self._map_button(button), True, wait=True)
         return pos
 
     def mouse_down(self, button: str) -> None:
-        """Press button down at current cursor position."""
-        self._client.set_button(self._map_button(button), True)
+        self._client.set_button(self._map_button(button), True, wait=True)
 
     def mouse_up(self, button: str) -> None:
-        """Release button at current cursor position."""
-        self._client.set_button(self._map_button(button), False)
+        self._client.set_button(self._map_button(button), False, wait=True)
 
     def scroll_units(self, ticks: int) -> None:
-        """Scroll vertically by ticks (positive = up, negative = down).
-        Win32Mouse used ticks * WHEEL_DELTA (120). InputClient sends notch
-        units (1.0 = 1 notch); the C++ engine multiplies by WHEEL_DELTA.
-        Mapping: ticks / 4 preserves the original scrolling feel.
-        """
         if ticks == 0:
             return
-        self._client.scroll(0.0, ticks / 4.0)
+        self._client.scroll(0.0, ticks / 4.0, wait=False)
 
     def send_nav_swipe(self, action: str) -> None:
         """Send a navigation swipe as a semantic key chord."""
-        if action in ("left", "browser_back"):
-            self._client.key_chord("VirtualDesktopPrev")
-        elif action in ("right", "browser_forward"):
-            self._client.key_chord("VirtualDesktopNext")
+        act = action.upper()
+        if act in ("LEFT", "SWIPE_LEFT", "BROWSER_BACK"):
+            self._client.key_chord("Left", ["Alt"], wait=False)
+        elif act in ("RIGHT", "SWIPE_RIGHT", "BROWSER_FORWARD"):
+            self._client.key_chord("Right", ["Alt"], wait=False)
 
     def get_cursor_pos(self) -> Tuple[int, int]:
-        """Return last known cursor position in pixels.
-        NOTE: Cannot query OS cursor without Win32; returns internally tracked
-        position. Physical-mouse override detection is therefore disabled.
         """
-        return (int(round(self._nx * self._sw)), int(round(self._ny * self._sh)))
+        Return current OS cursor position in pixels using bounded-rate IPC telemetry.
+        """
+        if not self._client.connected or not self.has_valid_geometry:
+            return (self._cur_x_px, self._cur_y_px)
+
+        caps = self._client.capabilities
+        if not caps.get("cursor_position_readback", True):
+            return (self._cur_x_px, self._cur_y_px)
+
+        now = time.monotonic()
+        # Avoid querying immediately during the brief automated-move settle window
+        if (now - self._last_automated_move_t) < self.AUTOMATED_MOVE_GRACE_S:
+            return (self._cur_x_px, self._cur_y_px)
+
+        info = self._client.query_cursor(max_age_s=self._cursor_poll_interval_s, timeout=0.1)
+        self._last_cursor_poll_t = now
+        if info is not None:
+            px_pos = self._cursor_info_to_pixels(info)
+            if px_pos is not None:
+                return px_pos
+        return (self._cur_x_px, self._cur_y_px)
 
     def sync_from_os(self) -> Tuple[int, int]:
-        """Sync internal position from OS. Returns internal position (no OS query)."""
-        return self.get_cursor_pos()
+        """Force a fresh OS cursor query and synchronize internal cursor coordinates."""
+        if self._client.connected and self.has_valid_geometry:
+            info = self._client.query_cursor(max_age_s=0.0, timeout=0.2)
+            if info is not None:
+                px_pos = self._cursor_info_to_pixels(info)
+                if px_pos is not None:
+                    self._cur_x_px, self._cur_y_px = px_pos
+                    return px_pos
+        return (self._cur_x_px, self._cur_y_px)
+
+    def pause(self) -> bool:
+        return self._client.pause(wait=True)
+
+    def resume(self) -> bool:
+        return self._client.resume(wait=True)
 
     def release_all(self) -> None:
-        """Release all held buttons and keys via the C++ engine."""
-        self._client.release_all()
-
-    # â”€â”€ Internal helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        self._client.release_all(wait=True)
 
     @staticmethod
     def _map_button(button: str) -> "_IpcButton":
@@ -172,61 +336,12 @@ class IpcMouseAdapter:
         return _IpcButton.LEFT
 
 
-class _DisabledMouseAdapter:
-    """
-    No-op mouse adapter used when the C++ engine is unavailable at startup.
-
-    All input methods are no-ops. Vision and gesture tracking continue to run
-    (camera, landmark detection, gaze estimation) but no pointer or key events
-    are delivered to the OS. The UI can detect the disabled state via
-    ``is_disabled``.
-    """
-    is_disabled = True
-
-    @property
-    def screen_size(self):
-        return (1920, 1080)
-
-    def move_to(self, x_px, y_px):
-        return (int(x_px), int(y_px))
-
-    def move_by(self, dx, dy):
-        return (0, 0)
-
-    def press_at(self, button, x_px, y_px):
-        return (int(x_px), int(y_px))
-
-    def mouse_down(self, button):
-        pass
-
-    def mouse_up(self, button):
-        pass
-
-    def scroll_units(self, ticks):
-        pass
-
-    def send_nav_swipe(self, action):
-        pass
-
-    def get_cursor_pos(self):
-        return (960, 540)
-
-    def sync_from_os(self):
-        return (960, 540)
-
-    def release_all(self):
-        pass
-
 class HybridOrchestrator:
     """
     Coordinates strict priority hierarchy:
       Priority 1 (MANUAL): Physical mouse movement (>= 6 px unexpected drift)
-                           pauses vision control for 0.75 s, releases held buttons,
-                           and ignores winks.
-                           NOTE: with IpcMouseAdapter, OS cursor read-back is
-                           unavailable, so drift detection always sees 0 px and
-                           this priority is effectively disabled. Hand-stop and
-                           gaze-inhibit logic are unaffected.
+                           pauses native automation, releases held inputs,
+                           synchronizes cursor state, and holds override for 0.75 s.
       Priority 2 (HAND):   Active hand movement, pinch clicks, two-finger scrolling,
                            and left/right swiping take exclusive control and lock out gaze.
       Priority 3 (GAZE):   Dwell-to-jump fixation controller when hand is absent or resting.
@@ -238,7 +353,9 @@ class HybridOrchestrator:
 
     def __init__(
         self,
-        mouse: "Optional[IpcMouseAdapter]" = None,
+        mouse: Optional[object] = None,
+        *,
+        vision_only: bool = False,
         hand_speed: float = 1.0,
         pinch_ratio: float = 0.30,
         dwell_ms: float = 250.0,
@@ -254,22 +371,28 @@ class HybridOrchestrator:
         enable_swipe: bool = False,
         trace_path: Optional[str] = None,
     ) -> None:
+        self.vision_only = bool(vision_only)
         if mouse is not None:
             self.mouse = mouse
+        elif self.vision_only:
+            self.mouse = _VisionOnlyMouseAdapter()
         else:
-            try:
-                self.mouse = IpcMouseAdapter()
-            except RuntimeError as exc:
-                import logging as _logging
-                _logging.getLogger("gestureflow.orchestrator").error(
-                    "Native input engine unavailable: %s\n"
-                    "Vision and gesture tracking will run but all pointer/key output is DISABLED.",
-                    exc,
+            client = InputClient()
+            if not client.connect(timeout=5.0):
+                raise RuntimeError(
+                    "Production mode requires an active C++ native input engine IPC connection, "
+                    "but connection failed. Use --vision-only only for isolated camera testing."
                 )
-                # Create adapter with a pre-connected fake client so the rest of
-                # the orchestrator can construct without failing; input is disabled.
-                self.mouse = _DisabledMouseAdapter()
+            if not client.backend_ready:
+                client.disconnect()
+                raise RuntimeError(
+                    f"Native input engine backend is not ready ({client.backend_error or 'permission denied'})."
+                )
+            self.mouse = IpcMouseAdapter(ipc_client=client)
+
         sw, sh = self.mouse.screen_size
+        if sw <= 0 or sh <= 0:
+            sw, sh = 1920, 1080
 
         self.hand = HandController(
             screen_w=sw,
@@ -302,6 +425,7 @@ class HybridOrchestrator:
         )
 
         self._mouse_override_until: float = -1e9
+        self._in_override_paused: bool = False
         self._pending_wink_release: Optional[Tuple[float, str]] = None
         self._last_t: Optional[float] = None
         self._last_nav_banner: Tuple[float, str] = (-1e9, "")
@@ -356,7 +480,7 @@ class HybridOrchestrator:
                 self.mouse.mouse_up(btn)
                 self._pending_wink_release = None
 
-        # 1. Priority 1: Check for physical mouse movement (>= 6 px drift)
+        # 1. Priority 1: Check for unexpected physical mouse movement (>= 6 px drift)
         actual_x, actual_y = self.mouse.get_cursor_pos()
         drift = math.hypot(
             actual_x - self._expected_cursor[0],
@@ -364,13 +488,21 @@ class HybridOrchestrator:
         )
         if drift >= self.MOUSE_OVERRIDE_PX:
             self._mouse_override_until = t + self.MOUSE_OVERRIDE_HOLD_S
+            self.mouse.release_all()
+            if hasattr(self.mouse, "pause"):
+                self.mouse.pause()
+            self._in_override_paused = True
             self.mouse.sync_from_os()
             self._expected_cursor = (actual_x, actual_y)
-            self.mouse.release_all()
             self._pending_wink_release = None
             self.gaze_detector.notify_external_cursor_move(actual_x, actual_y)
 
         in_mouse_override = t < self._mouse_override_until
+        if not in_mouse_override and self._in_override_paused:
+            self._in_override_paused = False
+            if hasattr(self.mouse, "resume"):
+                self.mouse.resume()
+            self._expected_cursor = self.mouse.sync_from_os()
 
         # 2. Priority 2: Hand Tracking, Pinch Clicks, Two-Finger Scroll & Left/Right Swipe
         hand_res: HandStepResult = self.hand.step(
@@ -384,7 +516,6 @@ class HybridOrchestrator:
             ),
         )
 
-        # Extract gaze sample (pass frame dimensions for pixel-space EAR/iris)
         gaze_sample = self.gaze_extractor.extract(
             tf.face_landmarks, t=t,
             frame_w=tf.frame_w, frame_h=tf.frame_h,
@@ -397,7 +528,6 @@ class HybridOrchestrator:
         jump_y = float("nan")
 
         if in_mouse_override:
-            # Suppress hand state so it cannot latch active_button (fixes C8)
             self.hand.suppress(t)
             if gaze_sample is not None:
                 self.gaze_detector.update(
@@ -416,23 +546,19 @@ class HybridOrchestrator:
             scroll_ticks = hand_res.scroll_ticks
             swipe_action = hand_res.swipe_action
 
-            # Apply hand movement deltas if in HAND mode
             if hand_res.mode == "HAND" and (applied_dx != 0.0 or applied_dy != 0.0):
                 self._expected_cursor = self.mouse.move_by(applied_dx, applied_dy)
                 self.gaze_detector.notify_external_cursor_move(
                     self._expected_cursor[0], self._expected_cursor[1]
                 )
 
-            # Apply two-finger scroll (quarter-notch units from ScrollRate)
             if scroll_ticks != 0:
                 self.mouse.scroll_units(scroll_ticks)
 
-            # Apply discrete navigation swipe (Alt+Left / Alt+Right)
             if swipe_action:
                 self.mouse.send_nav_swipe(swipe_action)
                 self._last_nav_banner = (t, swipe_action)
 
-            # Apply pinch click / drag edges with rollback
             if hand_res.left_down_edge:
                 rx, ry = (
                     hand_res.rollback_pos
@@ -471,9 +597,6 @@ class HybridOrchestrator:
             elif hand_res.right_up_edge:
                 self.mouse.mouse_up("right")
 
-            # Non-blocking wink click (wink detection already gated by enable_winks
-            # in GazeExtractor, and by hand_active flag; suppressed here during
-            # mouse override or active pinch)
             if (
                 gaze_sample is not None
                 and gaze_sample.wink_button is not None
@@ -487,7 +610,6 @@ class HybridOrchestrator:
                     t, self._expected_cursor[0], self._expected_cursor[1]
                 )
 
-            # 3. Priority 3: Gaze Dwell-to-Jump (locked out whenever hand inhibits gaze)
             if gaze_sample is not None:
                 jump_target = self.gaze_detector.update(
                     t=t,
@@ -554,11 +676,12 @@ def run_calibration_routine(
     orchestrator: HybridOrchestrator,
     timeout_per_point_s: float = 6.0,
 ) -> bool:
-    """
-    5-point screen calibration with timeout and ESC cancellation so it can never hang
-    if a face is temporarily lost.
-    """
+    import cv2
+    import numpy as np
+
     sw, sh = orchestrator.mouse.screen_size
+    if sw <= 0 or sh <= 0:
+        sw, sh = 1920, 1080
     margin_x = int(0.12 * sw)
     margin_y = int(0.12 * sh)
     targets: List[Tuple[int, int]] = [
@@ -612,7 +735,7 @@ def run_calibration_routine(
 
                 cv2.imshow(win_name, canvas)
                 key = cv2.waitKey(1) & 0xFF
-                if key == 27:  # ESC
+                if key == 27:
                     return False
 
             if len(point_samples) >= 5:
@@ -638,6 +761,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="GestureFlow v5 Hybrid Gaze + Hand Controller"
     )
     p.add_argument("--camera", type=int, default=0, help="Webcam device index")
+    p.add_argument(
+        "--endpoint",
+        type=str,
+        default=None,
+        help="Explicit native IPC endpoint path override",
+    )
+    p.add_argument(
+        "--vision-only",
+        action="store_true",
+        help="Explicit development mode without native input injection",
+    )
     p.add_argument(
         "--hand-speed",
         type=float,
@@ -740,12 +874,49 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         dwell_ms = 250.0
 
+    # 1. Establish native IPC connection FIRST in production mode (§7, §13D)
+    mouse_adapter: Optional[object] = None
+    ipc_client: Optional[InputClient] = None
+    if args.vision_only:
+        print("GLIDE_WORKER_VISION_ONLY mode=vision_only", flush=True)
+        mouse_adapter = _VisionOnlyMouseAdapter()
+    else:
+        ipc_client = InputClient(endpoint=args.endpoint)
+        if not ipc_client.connect(timeout=10.0):
+            print(
+                "[Error] Failed to connect to C++ native input engine via local IPC.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if not ipc_client.backend_ready:
+            print(
+                f"[Error] Native input engine backend is not operational: {ipc_client.backend_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            ipc_client.disconnect()
+            return 3
+        mouse_adapter = IpcMouseAdapter(ipc_client=ipc_client)
+        if not mouse_adapter.has_valid_geometry:
+            print(
+                "[Error] Native input engine did not provide valid display geometry.",
+                file=sys.stderr,
+                flush=True,
+            )
+            ipc_client.disconnect()
+            return 4
+
     tracker = HybridTracker(camera_index=args.camera)
     if not tracker.start():
-        print(f"[Error] Could not open camera index {args.camera}", file=sys.stderr)
+        print(f"[Error] Could not open camera index {args.camera}", file=sys.stderr, flush=True)
+        if ipc_client is not None:
+            ipc_client.disconnect()
         return 1
 
     orchestrator = HybridOrchestrator(
+        mouse=mouse_adapter,
+        vision_only=args.vision_only,
         hand_speed=args.hand_speed,
         pinch_ratio=args.pinch_ratio,
         dwell_ms=dwell_ms,
@@ -762,7 +933,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         trace_path=args.trace,
     )
 
-    # Safety: release all held buttons on any exit path
+    if ipc_client is not None:
+        # Notify the Rust supervisor that the Python worker has established its
+        # native IPC session and is safely paused and operational (§13D).
+        print(
+            f"GLIDE_WORKER_READY session_id={ipc_client.session_id} "
+            f"backend={ipc_client.backend_name} state={ipc_client.session_state}",
+            flush=True,
+        )
+
     atexit.register(orchestrator.mouse.release_all)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: (orchestrator.mouse.release_all(), sys.exit(0)))
@@ -788,7 +967,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             perf_timer.tick()
 
             if args.show and tf.frame_bgr is not None:
-                import cv2 as _cv2   # lazy â€” only needed for HUD window
+                import cv2 as _cv2
                 hud = tf.frame_bgr.copy()
                 _cv2.putText(
                     hud,
@@ -830,6 +1009,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         orchestrator.close()
         tracker.stop()
+        if ipc_client is not None:
+            ipc_client.disconnect()
         if args.show:
             import cv2 as _cv2
             _cv2.destroyAllWindows()
@@ -839,4 +1020,3 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

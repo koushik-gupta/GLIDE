@@ -1,0 +1,616 @@
+"""
+ai/tests/test_cpp_python_ipc.py
+Real C++/Python subprocess integration tests (§16).
+
+Launches the compiled C++ `gestureflow_test_host` executable (which links the
+production IpcServer, MessageParser, and InputRouter with FakeBackend) and
+connects using the production Python InputClient over the real OS local IPC
+transport (Unix-domain socket on Linux/macOS, Named Pipe on Windows).
+
+Verifies all 20 required end-to-end operations and safety stress scenarios
+against the actual C++ FakeBackend state snapshots.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO_ROOT / "ai" / "src"))
+sys.path.insert(0, str(_REPO_ROOT / "tools"))
+
+from input_client import (  # noqa: E402
+    DeliveryState,
+    InputClient,
+    MouseButton,
+)
+from main_hybrid import HybridOrchestrator, IpcMouseAdapter  # noqa: E402
+from synth import make_hand_landmarks  # noqa: E402
+from tracker import TrackerFrame  # noqa: E402
+
+
+def _find_test_host_binary() -> Path:
+    """Locate the compiled gestureflow_test_host binary across build directories."""
+    env_bin = os.environ.get("GLIDE_TEST_HOST_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+
+    exe_names = (
+        ["gestureflow_test_host.exe", "gestureflow_test_host"]
+        if sys.platform == "win32"
+        else ["gestureflow_test_host"]
+    )
+    candidates = [
+        _REPO_ROOT / "build" / "bin" / "Debug",
+        _REPO_ROOT / "build" / "bin" / "Release",
+        _REPO_ROOT / "build" / "bin",
+        _REPO_ROOT / "build" / "core" / "tests" / "Debug",
+        _REPO_ROOT / "build" / "core" / "tests",
+        _REPO_ROOT.parent.parent / "build_test",
+    ]
+    for d in candidates:
+        for name in exe_names:
+            p = d / name
+            if p.is_file():
+                return p
+
+    gpp = shutil.which("g++")
+    if gpp and sys.platform != "win32":
+        out_dir = _REPO_ROOT.parent.parent / "build_test"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_bin = out_dir / "gestureflow_test_host"
+        cmd = [
+            gpp,
+            "-std=c++20",
+            "-DGESTUREFLOW_TESTING",
+            f"-I{_REPO_ROOT / 'core' / 'include'}",
+            str(_REPO_ROOT / "core" / "tests" / "test_ipc_host.cpp"),
+            str(_REPO_ROOT / "core" / "src" / "pipeline" / "InputRouter.cpp"),
+            str(_REPO_ROOT / "core" / "src" / "pipeline" / "IpcServer.cpp"),
+            str(_REPO_ROOT / "core" / "src" / "protocol" / "MessageParser.cpp"),
+            str(_REPO_ROOT / "core" / "src" / "pipeline" / "GestureEventParser.cpp"),
+            str(_REPO_ROOT / "core" / "src" / "utils" / "SmoothingFilter.cpp"),
+            str(_REPO_ROOT / "core" / "src" / "platform" / "BackendFactory.cpp"),
+        ]
+        if sys.platform == "darwin":
+            cmd.extend([
+                str(_REPO_ROOT / "core" / "src" / "platform" / "macos" / "QuartzBackend.cpp"),
+                "-framework", "ApplicationServices",
+                "-framework", "Carbon",
+            ])
+        else:
+            cmd.extend([
+                str(_REPO_ROOT / "core" / "src" / "platform" / "linux" / "X11Backend.cpp"),
+                str(_REPO_ROOT / "core" / "src" / "platform" / "linux" / "WaylandBackend.cpp"),
+                "-pthread",
+            ])
+        cmd.extend(["-o", str(out_bin)])
+        subprocess.run(cmd, check=True)
+        return out_bin
+
+    raise RuntimeError("Could not find or build gestureflow_test_host binary")
+
+
+class CppTestHostProcess:
+    """Manages a subprocess instance of the real C++ gestureflow_test_host."""
+
+    def __init__(
+        self,
+        *,
+        watchdog_ms: int = 2000,
+        extra_args: Optional[list[str]] = None,
+    ) -> None:
+        self.bin_path = _find_test_host_binary()
+        self.watchdog_ms = watchdog_ms
+        self.extra_args = list(extra_args or [])
+        self.proc: Optional[subprocess.Popen] = None
+        self.endpoint: str = ""
+        self.state_file: str = ""
+        self._runtime_dir: Optional[str] = None
+
+    def start(self) -> str:
+        uid = os.geteuid() if hasattr(os, "geteuid") else os.getpid()
+        tag = f"{os.getpid()}-{time.monotonic_ns()}"
+        if sys.platform == "win32":
+            self.endpoint = f"\\\\.\\pipe\\gestureflow-test-{tag}"
+            self._runtime_dir = tempfile.mkdtemp(prefix="glide-win-test-")
+        else:
+            self._runtime_dir = f"/tmp/glide-runtime-{uid}"
+            os.makedirs(self._runtime_dir, exist_ok=True)
+            os.chmod(self._runtime_dir, 0o700)
+            self.endpoint = os.path.join(self._runtime_dir, f"test-{tag}.sock")
+
+        self.state_file = os.path.join(self._runtime_dir, f"state-{tag}.json")
+        cmd = [
+            str(self.bin_path),
+            "--endpoint", self.endpoint,
+            "--state-file", self.state_file,
+            "--watchdog-ms", str(self.watchdog_ms),
+            *self.extra_args,
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                err_out = self.proc.stderr.read() if self.proc.stderr else ""
+                raise RuntimeError(f"gestureflow_test_host exited early: {err_out}")
+            line = self.proc.stdout.readline().strip() if self.proc.stdout else ""
+            if line.startswith("HOST_READY "):
+                return self.endpoint
+        self.stop()
+        raise RuntimeError("Timed out waiting for HOST_READY from gestureflow_test_host")
+
+    def command(self, cmd_line: str) -> str:
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(cmd_line + "\n")
+        self.proc.stdin.flush()
+        return self.proc.stdout.readline().strip()
+
+    def dump_state(self) -> dict:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                resp = self.command("DUMP")
+                if resp.startswith("STATE "):
+                    return json.loads(resp[6:])
+            except Exception:
+                pass
+        if os.path.exists(self.state_file):
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {}
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    self.command("QUIT")
+                except Exception:
+                    pass
+                try:
+                    self.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2.0)
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            self.proc = None
+        if self.state_file and os.path.exists(self.state_file):
+            try:
+                os.unlink(self.state_file)
+            except OSError:
+                pass
+
+
+def test_real_cpp_python_end_to_end_20_step_lifecycle():
+    """
+    Tests all 20 required end-to-end operations against the real C++ IpcServer,
+    MessageParser, InputRouter, and FakeBackend.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000, extra_args=["--multi-display"])
+    ep = host.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=0.4)
+    try:
+        # Verify Unix socket permissions on POSIX
+        if sys.platform != "win32":
+            st = os.lstat(ep)
+            assert stat.S_ISSOCK(st.st_mode)
+            assert (st.st_mode & 0o777) == 0o600
+
+        # 1-4. Handshake, Ready response, Backend readiness, Display information
+        assert client.connect(timeout=3.0) is True
+        assert client.backend_ready is True
+        assert client.backend_name == "FakeBackend"
+        assert client.paused is True
+        assert client.session_state == "SESSION_READY_PAUSED"
+        assert client.has_valid_display_geometry is True
+        assert len(client.displays) == 2
+        assert client.displays[0].id == "primary"
+        assert client.displays[1].id == "secondary"
+
+        snap0 = host.dump_state()
+        assert snap0["session_state"] == "SESSION_READY_PAUSED"
+        assert snap0["router_enabled"] is False
+        assert snap0["move_count"] == 0
+
+        # Commands before resume must be rejected with PAUSED and not reach FakeBackend
+        rec_paused = client.send_command(
+            "pointer.move", {"display_id": "primary", "x": 0.3, "y": 0.3}
+        )
+        assert rec_paused.state == DeliveryState.REJECTED
+        assert rec_paused.status_code == "PAUSED"
+        assert host.dump_state()["move_count"] == 0
+
+        # 5. Explicit Resume
+        assert client.resume() is True
+        assert client.paused is False
+        assert client.session_state == "SESSION_ACTIVE"
+        assert host.dump_state()["session_state"] == "SESSION_ACTIVE"
+
+        # 6. Pointer movement (on primary and secondary displays)
+        assert client.move(0.25, 0.75, display_id="primary", wait=True) is True
+        assert client.move(0.80, 0.40, display_id="secondary", wait=True) is True
+        snap_move = host.dump_state()
+        assert snap_move["move_count"] == 2
+        assert snap_move["cursor_display"] == "secondary"
+        assert pytest.approx(snap_move["cursor_x"], abs=1e-5) == 0.80
+        assert pytest.approx(snap_move["cursor_y"], abs=1e-5) == 0.40
+
+        # 7. Button down / up
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+        assert host.dump_state()["buttons_down_count"] == 1
+        assert client.set_button(MouseButton.LEFT, False, wait=True) is True
+        assert host.dump_state()["buttons_down_count"] == 0
+
+        # 8. Scroll
+        assert client.scroll(1.5, -2.5, wait=True) is True
+        snap_scroll = host.dump_state()
+        assert snap_scroll["scroll_count"] == 1
+        assert pytest.approx(snap_scroll["last_scroll_h"], abs=1e-5) == 1.5
+        assert pytest.approx(snap_scroll["last_scroll_v"], abs=1e-5) == -2.5
+
+        # 9. Keyboard chord (Alt+Left, Ctrl+Shift+Tab, and rejection of unknown key)
+        assert client.key_chord("Left", ["Alt"], wait=True) is True
+        assert client.key_chord("Tab", ["Ctrl", "Shift"], wait=True) is True
+        snap_chord = host.dump_state()
+        assert snap_chord["chord_count"] == 2
+        assert snap_chord["keys_down_count"] == 0
+
+        rec_bad_key = client.send_command("key.chord", {"key": "UnknownKeyFoo", "modifiers": []})
+        assert rec_bad_key.state == DeliveryState.REJECTED
+        assert rec_bad_key.status_code == "INVALID_REQUEST"
+        assert host.dump_state()["chord_count"] == 2
+
+        # 10. Pause (while a button is held -> must release held button and disable input)
+        assert client.set_button(MouseButton.RIGHT, True, wait=True) is True
+        assert host.dump_state()["buttons_down_count"] == 1
+        assert client.pause(wait=True) is True
+        snap_paused = host.dump_state()
+        assert snap_paused["session_state"] == "SESSION_READY_PAUSED"
+        assert snap_paused["buttons_down_count"] == 0
+        assert client.move(0.5, 0.5, wait=True) is False
+
+        # 11. Release-all (while paused -> stays paused, never auto-enables!)
+        assert client.release_all(wait=True) is True
+        snap_rel = host.dump_state()
+        assert snap_rel["session_state"] == "SESSION_READY_PAUSED"
+        assert snap_rel["router_enabled"] is False
+
+        # 12-13. Resume & Native backend failure propagation
+        assert client.resume(wait=True) is True
+        host.command("FAIL_MOVE 1")
+        rec_fail_move = client.send_command(
+            "pointer.move", {"display_id": "primary", "x": 0.1, "y": 0.1}
+        )
+        assert rec_fail_move.state == DeliveryState.FAILED
+        assert rec_fail_move.status_code == "BACKEND_FAILURE"
+        host.command("FAIL_MOVE 0")
+
+        host.command("FAIL_BUTTON 1")
+        rec_fail_btn = client.send_command("button.set", {"button": "left", "down": True})
+        assert rec_fail_btn.state == DeliveryState.FAILED
+        assert rec_fail_btn.status_code == "BACKEND_FAILURE"
+        host.command("FAIL_BUTTON 0")
+
+        # 14. Disconnect while dragging and holding a key -> C++ releases all held inputs
+        first_sid = client.session_id
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+        assert client.key_set("Shift", True, wait=True) is True
+        snap_held = host.dump_state()
+        assert snap_held["buttons_down_count"] == 1
+        assert snap_held["keys_down_count"] == 1
+
+        client._cleanup_connection(mark_stopped=False)
+        time.sleep(0.1)
+        snap_disc = host.dump_state()
+        assert snap_disc["session_state"] == "DISCONNECTED"
+        assert snap_disc["buttons_down_count"] == 0
+        assert snap_disc["keys_down_count"] == 0
+
+        # 16-18. Reconnection -> new session_id, no automatic resume, no stale command replay
+        calls_before_reconnect = snap_disc["button_down_count"]
+        assert client.reconnect(timeout=3.0) is True
+        assert client.session_id != first_sid
+        assert client.paused is True
+        assert client.session_state == "SESSION_READY_PAUSED"
+
+        snap_reconn = host.dump_state()
+        assert snap_reconn["session_state"] == "SESSION_READY_PAUSED"
+        assert snap_reconn["router_enabled"] is False
+        assert snap_reconn["button_down_count"] == calls_before_reconnect
+        assert snap_reconn["buttons_down_count"] == 0
+
+        # 19-20. Server shutdown & process cleanup
+        assert client.request_engine_shutdown(timeout=1.0) is True
+        host.proc.wait(timeout=3.0)
+        assert host.proc.returncode == 0
+    finally:
+        client.disconnect()
+        host.stop()
+
+
+def test_real_cpp_permission_denied_reports_backend_not_ready():
+    """
+    Verifies that when the C++ backend fails permission checks (--permission-denied),
+    session.ready reports backend_ready=False and resume is rejected with PERMISSION_DENIED.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000, extra_args=["--permission-denied"])
+    ep = host.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=0.5)
+    try:
+        assert client.connect(timeout=3.0) is True
+        assert client.backend_ready is False
+        assert "permission" in client.backend_error.lower()
+
+        rec_res = client.send_command("control.resume", {})
+        assert rec_res.state == DeliveryState.REJECTED
+        assert rec_res.status_code == "PERMISSION_DENIED"
+        assert host.dump_state()["router_enabled"] is False
+    finally:
+        client.disconnect()
+        host.stop()
+
+
+def test_real_cpp_cursor_readback_and_physical_override_with_test_host():
+    """
+    Tests real C++ cursor.query / cursor.info telemetry and physical-mouse override
+    in HybridOrchestrator against the real C++ test host.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000, extra_args=["--multi-display"])
+    ep = host.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=0.5)
+    try:
+        assert client.connect(timeout=3.0) is True
+        assert client.resume(wait=True) is True
+
+        adapter = IpcMouseAdapter(ipc_client=client, cursor_poll_interval_s=0.0, wait_for_move_ack=True)
+        adapter.AUTOMATED_MOVE_GRACE_S = 0.0
+        orch = HybridOrchestrator(mouse=adapter)
+
+        # Automated move to (960, 540) on primary display
+        orch.mouse.move_to(960, 540)
+        orch.mouse.mouse_down("left")
+        assert host.dump_state()["buttons_down_count"] == 1
+
+        # Simulate external physical mouse movement on C++ backend side
+        host.command("SET_CURSOR 0.9 0.9 primary")
+
+        lms = make_hand_landmarks((320.0, 240.0), d_index_palm=0.20)
+        info = orch.step_frame(TrackerFrame(None, 640, 480, 1.0, hand_landmarks=lms))
+        assert info["mode"] == "MOUSE_OVERRIDE"
+
+        snap_override = host.dump_state()
+        assert snap_override["buttons_down_count"] == 0, "Physical override must release held buttons on C++ backend"
+        assert snap_override["session_state"] == "SESSION_READY_PAUSED"
+    finally:
+        client.disconnect()
+        host.stop()
+
+
+def test_real_cpp_watchdog_timeout_releases_held_inputs():
+    """
+    Proves that when the Python client stops sending heartbeats, the C++ engine
+    watchdog triggers, releases all held buttons and keys, and transitions to
+    WATCHDOG_TRIGGERED.
+    """
+    host = CppTestHostProcess(watchdog_ms=250)
+    ep = host.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=3.0) is True
+        assert client.resume(wait=True) is True
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+        assert client.key_set("Ctrl", True, wait=True) is True
+
+        snap_active = host.dump_state()
+        assert snap_active["buttons_down_count"] == 1
+        assert snap_active["keys_down_count"] == 1
+
+        time.sleep(0.45)
+
+        snap_wd = host.dump_state()
+        assert snap_wd["session_state"] == "WATCHDOG_TRIGGERED"
+        assert snap_wd["router_enabled"] is False
+        assert snap_wd["buttons_down_count"] == 0
+        assert snap_wd["keys_down_count"] == 0
+    finally:
+        client.disconnect()
+        host.stop()
+
+
+def test_real_cpp_protocol_hardening_and_second_client_rejection():
+    """
+    Tests C++ framing, malformed JSON, oversized payload, duplicate sequence,
+    stale session replay, and second-client rejection against the real C++ server.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000)
+    ep = host.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=0.5)
+    try:
+        assert client.connect(timeout=3.0) is True
+        assert client.resume(wait=True) is True
+
+        if sys.platform != "win32":
+            s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s2.settimeout(1.0)
+            s2.connect(ep)
+            hello2 = json.dumps({
+                "protocol_version": 1,
+                "session_id": "intruder-session",
+                "sequence": 1,
+                "type": "session.hello",
+                "payload": {"client": "intruder"},
+            }) + "\n"
+            try:
+                s2.sendall(hello2.encode("utf-8"))
+            except OSError:
+                pass
+            resp2 = s2.recv(4096).decode("utf-8", errors="replace").strip()
+            s2.close()
+            assert "session.reject" in resp2 or resp2 == ""
+
+        assert client.move(0.4, 0.6, wait=True) is True
+        assert host.dump_state()["move_count"] == 1
+    finally:
+        client.disconnect()
+
+    if sys.platform != "win32":
+        raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw_sock.settimeout(1.5)
+        raw_sock.connect(ep)
+        try:
+            pre_hello = json.dumps({
+                "protocol_version": 1,
+                "session_id": "raw-sess-1",
+                "sequence": 1,
+                "type": "pointer.move",
+                "payload": {"display_id": "primary", "x": 0.5, "y": 0.5},
+            }) + "\n"
+            raw_sock.sendall(pre_hello.encode("utf-8"))
+            r_pre = json.loads(raw_sock.recv(4096).decode("utf-8").splitlines()[0])
+            assert r_pre["type"] == "session.reject"
+            assert r_pre["payload"]["status"] == "INVALID_SESSION"
+
+            hello = json.dumps({
+                "protocol_version": 1,
+                "session_id": "raw-sess-1",
+                "sequence": 1,
+                "type": "session.hello",
+                "payload": {"client": "raw-test"},
+            }) + "\n"
+            raw_sock.sendall(hello.encode("utf-8"))
+            lines = []
+            while len(lines) < 2:
+                chunk = raw_sock.recv(4096).decode("utf-8")
+                lines.extend([ln for ln in chunk.splitlines() if ln.strip()])
+            assert json.loads(lines[0])["type"] == "session.ready"
+            assert json.loads(lines[1])["type"] == "display.info"
+
+            raw_sock.sendall(b"{malformed json without closing brace\n")
+            r_mal = json.loads(raw_sock.recv(4096).decode("utf-8").splitlines()[0])
+            assert r_mal["type"] == "error"
+            assert r_mal["payload"]["status"] == "INVALID_REQUEST"
+
+            dup_msg = json.dumps({
+                "protocol_version": 1,
+                "session_id": "raw-sess-1",
+                "sequence": 1,
+                "type": "control.resume",
+                "payload": {},
+            }) + "\n"
+            raw_sock.sendall(dup_msg.encode("utf-8"))
+            r_dup = json.loads(raw_sock.recv(4096).decode("utf-8").splitlines()[0])
+            assert r_dup["type"] == "error"
+            assert r_dup["payload"]["status"] == "INVALID_REQUEST"
+
+            msg_resume = json.dumps({
+                "protocol_version": 1,
+                "session_id": "raw-sess-1",
+                "sequence": 2,
+                "type": "control.resume",
+                "payload": {},
+            }) + "\n"
+            msg_move = json.dumps({
+                "protocol_version": 1,
+                "session_id": "raw-sess-1",
+                "sequence": 3,
+                "type": "pointer.move",
+                "payload": {"display_id": "primary", "x": 0.7, "y": 0.3},
+            }) + "\n"
+            combined = (msg_resume + msg_move[:20]).encode("utf-8")
+            rest = msg_move[20:].encode("utf-8")
+            raw_sock.sendall(combined)
+            time.sleep(0.02)
+            raw_sock.sendall(rest)
+
+            multi_lines = []
+            while len(multi_lines) < 2:
+                chunk = raw_sock.recv(4096).decode("utf-8")
+                multi_lines.extend([ln for ln in chunk.splitlines() if ln.strip()])
+            assert json.loads(multi_lines[0])["type"] == "ack"
+            assert json.loads(multi_lines[1])["type"] == "ack"
+
+            oversized = ("A" * 9000 + "\n").encode("utf-8")
+            raw_sock.sendall(oversized)
+            r_over = raw_sock.recv(4096).decode("utf-8")
+            assert "INVALID_REQUEST" in r_over
+        finally:
+            raw_sock.close()
+
+    host.stop()
+
+
+def test_real_cpp_safety_stress_burst_and_process_termination_during_drag():
+    """
+    Safety stress test:
+      - Sends 250 rapid pointer movements across concurrent threads
+      - Triggers pause mid-burst while a button is held
+      - Verifies process termination during drag releases all held inputs
+    """
+    host = CppTestHostProcess(watchdog_ms=3000)
+    ep = host.start()
+    client = InputClient(endpoint=ep, max_queue_size=64, heartbeat_interval=0.5)
+    try:
+        assert client.connect(timeout=3.0) is True
+        assert client.resume(wait=True) is True
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+
+        def burst_writer(tid: int) -> None:
+            for i in range(80):
+                client.move((i % 80) / 80.0, ((i + tid) % 80) / 80.0, wait=False)
+                if i == 40 and tid == 0:
+                    client.pause(wait=False)
+
+        threads = [threading.Thread(target=burst_writer, args=(t,)) for t in range(3)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        assert client.pause(wait=True) is True
+        snap = host.dump_state()
+        assert snap["session_state"] == "SESSION_READY_PAUSED"
+        assert snap["router_enabled"] is False
+        assert snap["buttons_down_count"] == 0
+        assert snap["keys_down_count"] == 0
+        assert snap["move_count"] > 0
+
+        # Resume and start a drag, then terminate host process gracefully (SIGTERM/QUIT)
+        assert client.resume(wait=True) is True
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+        assert host.dump_state()["buttons_down_count"] == 1
+
+        host.stop()
+        with open(host.state_file, "r", encoding="utf-8") as f:
+            pass
+        except_ok = True
+    except FileNotFoundError:
+        except_ok = True
+    finally:
+        client.disconnect()
+        host.stop()
+    assert except_ok

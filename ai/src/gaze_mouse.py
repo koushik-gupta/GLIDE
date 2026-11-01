@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-from ctypes import wintypes
 import math
 import signal
 import sys
@@ -72,25 +71,32 @@ EAR6_R = (362, 385, 387, 263, 373, 380)
 # Win32 SendInput & Virtual Desktop Interface
 # ---------------------------------------------------------------------------
 ULONG_PTR = ctypes.c_size_t
+_LONG = ctypes.c_long
+_DWORD = ctypes.c_ulong
+_WORD = ctypes.c_ushort
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", _LONG), ("y", _LONG)]
 
 
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
+        ("dx", _LONG),
+        ("dy", _LONG),
+        ("mouseData", _DWORD),
+        ("dwFlags", _DWORD),
+        ("time", _DWORD),
         ("dwExtraInfo", ULONG_PTR),
     ]
 
 
 class KEYBDINPUT(ctypes.Structure):
     _fields_ = [
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
+        ("wVk", _WORD),
+        ("wScan", _WORD),
+        ("dwFlags", _DWORD),
+        ("time", _DWORD),
         ("dwExtraInfo", ULONG_PTR),
     ]
 
@@ -100,7 +106,7 @@ class _INPUTunion(ctypes.Union):
 
 
 class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTunion)]
+    _fields_ = [("type", _DWORD), ("u", _INPUTunion)]
 
 
 INPUT_MOUSE = 0
@@ -128,33 +134,19 @@ SM_CYVIRTUALSCREEN = 79
 
 
 def enable_dpi_awareness() -> None:
-    """Ensure physical pixel coordinates on Windows high-DPI displays."""
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        return
-    except Exception:
-        pass
-    try:
-        ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:
-        pass
+    """No-op in shared vision layer; native C++ engine owns DPI awareness."""
+    return
 
 
 class Win32Mouse:
     """
-    DPI-aware, virtual-desktop-aware mouse controller with sub-pixel accumulator
-    and GFLW extra-info tagging. Supports injecting a fake `user32` for testing.
+    Offline/test mouse adapter retained solely for synthetic unit tests with FakeUser32.
+    Production input must route exclusively through IpcMouseAdapter -> InputClient -> C++ Engine.
+    Never calls OS user32 APIs directly when user32 is None.
     """
 
     def __init__(self, user32: Optional[object] = None) -> None:
-        if user32 is None:
-            enable_dpi_awareness()
-            try:
-                self.user32 = ctypes.windll.user32
-            except AttributeError:
-                self.user32 = None
-        else:
-            self.user32 = user32
+        self.user32 = user32
 
         self.v_left = 0
         self.v_top = 0
@@ -193,7 +185,7 @@ class Win32Mouse:
     def get_cursor_pos(self) -> Tuple[int, int]:
         if self.user32 is None:
             return int(round(self.fx)), int(round(self.fy))
-        pt = wintypes.POINT()
+        pt = _POINT()
         self.user32.GetCursorPos(ctypes.byref(pt))
         return int(pt.x), int(pt.y)
 
@@ -231,7 +223,7 @@ class Win32Mouse:
                 mi=MOUSEINPUT(
                     dx=dx,
                     dy=dy,
-                    mouseData=wintypes.DWORD(mouse_data & 0xFFFFFFFF),
+                    mouseData=_DWORD(mouse_data & 0xFFFFFFFF),
                     dwFlags=flags,
                     time=0,
                     dwExtraInfo=GFLW_EXTRA_INFO,
@@ -601,6 +593,7 @@ class HandController:
         self.is_dragging: bool = False
         self._pinch_anchor_px: Optional[Tuple[float, float]] = None
         self._pinch_palm_len: float = 80.0
+        self._smooth_palm_len: Optional[float] = None
         self._release_t: float = -1e9
         self._last_click_t: float = -1e9
 
@@ -771,6 +764,7 @@ class HandController:
             self._ma_hist.clear()
             self._idle_since_t = None
             self._idle_ref_palm = None
+            self._smooth_palm_len = None
             return HandStepResult(
                 mode="GAZE",
                 dx=0.0,
@@ -817,44 +811,51 @@ class HandController:
 
         is_scroll_pose = pose == "SCROLL"
 
-        fx, fy, speed_palm_s = self.filter2d.filter(raw_x, raw_y, t, palm_len=palm_len)
-        ax, ay, ldx_px, ldy_px = self.leash.step(fx, fy, palm_len, speed_palm_s)
+        if self._smooth_palm_len is None or just_appeared:
+            self._smooth_palm_len = palm_len
+        else:
+            self._smooth_palm_len = 0.85 * self._smooth_palm_len + 0.15 * palm_len
+        stable_palm = max(20.0, self._smooth_palm_len)
 
-        norm_x = ax / palm_len
-        norm_y = ay / palm_len
-        self._ma_hist.append((t, norm_x, norm_y))
+        fx, fy, speed_palm_s = self.filter2d.filter(raw_x, raw_y, t, palm_len=stable_palm)
+        ax, ay, ldx_px, ldy_px = self.leash.step(fx, fy, stable_palm, speed_palm_s)
+
+        self._ma_hist.append((t, ax, ay))
         while self._ma_hist and (t - self._ma_hist[0][0]) > 0.80:
             self._ma_hist.popleft()
 
         ma_x = sum(p[1] for p in self._ma_hist) / len(self._ma_hist)
         ma_y = sum(p[2] for p in self._ma_hist) / len(self._ma_hist)
-        hp_disp = math.hypot(norm_x - ma_x, norm_y - ma_y)
+        hp_disp = math.hypot(ax - ma_x, ay - ma_y) / stable_palm
 
         # Mode arbitration: HAND vs GAZE
         if just_appeared:
             self.mode = "HAND"
             self._idle_since_t = t
-            self._idle_ref_palm = (norm_x, norm_y)
+            self._idle_ref_palm = (ax, ay)
         elif self.mode == "GAZE":
             if hp_disp > self.ACT_R or self.active_button is not None:
                 self.mode = "HAND"
                 self._idle_since_t = t
-                self._idle_ref_palm = (norm_x, norm_y)
+                self._idle_ref_palm = (ax, ay)
         else:
             if self.active_button is not None or d_index < self.approach_start:
                 self._idle_since_t = t
-                self._idle_ref_palm = (norm_x, norm_y)
+                self._idle_ref_palm = (ax, ay)
             else:
                 if self._idle_ref_palm is None:
-                    self._idle_ref_palm = (norm_x, norm_y)
+                    self._idle_ref_palm = (ax, ay)
                     self._idle_since_t = t
                 else:
-                    drift_from_idle = math.hypot(
-                        norm_x - self._idle_ref_palm[0],
-                        norm_y - self._idle_ref_palm[1],
+                    drift_from_idle = (
+                        math.hypot(
+                            ax - self._idle_ref_palm[0],
+                            ay - self._idle_ref_palm[1],
+                        )
+                        / stable_palm
                     )
                     if drift_from_idle > self.IDLE_R or hp_disp > self.ACT_R:
-                        self._idle_ref_palm = (norm_x, norm_y)
+                        self._idle_ref_palm = (ax, ay)
                         self._idle_since_t = t
                     elif (
                         self._idle_since_t is not None

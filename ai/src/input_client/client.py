@@ -1,35 +1,38 @@
 """
 ai/src/input_client/client.py
-Versioned IPC client for the GLIDE native input engine.
+Bidirectional versioned IPC client for the GLIDE native C++ input engine.
 
-Architecture A-7 requirements implemented here:
-  - Named pipe (Windows) or Unix-domain socket (macOS/Linux) transport.
-  - Versioned envelope: protocol_version, session_id, monotonic sequence.
-  - Typed message payloads: pointer.move, button.set, scroll, key.chord,
-    input.release_all, control.pause/resume, health.heartbeat.
-  - Session handshake: session.hello -> wait for session.ready (10 s timeout).
-  - Connection lifecycle and recovery (reconnect on disconnect).
-  - Explicit release_all on disconnect/shutdown.
-  - Safe on lost connections (no silent drops of button-up events).
-
-NO TCP fallback in the production path.
-  pywin32 is REQUIRED on Windows. If unavailable the connection fails with
-  a clear error rather than silently continuing via TCP.
-
-Zero ctypes / OS-specific mouse or keyboard APIs anywhere in this file.
+Implements Phase 2.1 §4, §5, §7, §8, §9, §10, §11, §12:
+  - Dedicated continuously running response reader thread consuming:
+    session.ready, session.reject, ack, error, health.status,
+    display.info, cursor.info, and disconnect notifications.
+  - Dedicated serialized writer thread with a bounded queue, consistent
+    sequence allocation/transmission ordering, and pointer.move coalescing
+    that never drops critical release, button-up, pause, or shutdown commands.
+  - Explicit command lifecycle states:
+    QUEUED, SENT, ACCEPTED, COMPLETED, REJECTED, FAILED, TIMED_OUT.
+  - Safe disconnect & reconnection policy:
+    never replays held buttons or keys, invalidates old session, generates a
+    new session_id on reconnect, starts paused, and requires explicit resume.
+  - Secure local IPC transport (Windows duplex Named Pipe via pywin32,
+    Linux/macOS private Unix-domain socket) with no silent TCP fallback.
 """
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass, field
 import enum
 import json
 import logging
+import math
 import os
 import socket
+import stat
 import sys
 import threading
 import time
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 import uuid
-from typing import Optional, Tuple
 
 log = logging.getLogger("gestureflow.input_client")
 
@@ -43,512 +46,1173 @@ class MouseButton(enum.Enum):
     MIDDLE = "middle"
 
 
-# ---------------------------------------------------------------------------
-# Transport helpers
-# ---------------------------------------------------------------------------
+class DeliveryState(enum.Enum):
+    QUEUED    = "QUEUED"
+    SENT      = "SENT"
+    ACCEPTED  = "ACCEPTED"
+    COMPLETED = "COMPLETED"
+    REJECTED  = "REJECTED"
+    FAILED    = "FAILED"
+    TIMED_OUT = "TIMED_OUT"
 
-def _get_pipe_path() -> str:
-    """Return the IPC endpoint path for the current OS.
 
-    Windows  : ``\\\\.\\pipe\\gestureflow-input-<username>``
-    Linux    : ``$XDG_RUNTIME_DIR/gestureflow-input.sock``
-              (fallback ``/tmp/gestureflow-input-<uid>.sock``)
-    macOS    : ``/tmp/gestureflow-input-<uid>.sock``
-    """
+@dataclass
+class DisplayGeometry:
+    id: str = "primary"
+    origin_x: float = 0.0
+    origin_y: float = 0.0
+    width: float = 0.0
+    height: float = 0.0
+    scale_factor: float = 1.0
+    primary: bool = True
+
+
+@dataclass
+class CursorInfo:
+    display_id: str = "primary"
+    x: float = 0.5
+    y: float = 0.5
+    pixel_x: float = 0.0
+    pixel_y: float = 0.0
+    timestamp_ms: int = 0
+    coordinate_space: str = "normalized"
+    ok: bool = False
+    status: str = "UNSUPPORTED_CAPABILITY"
+    error: str = ""
+    fresh: bool = False
+    age_ms: int = 0
+    received_monotonic: float = 0.0
+
+
+@dataclass
+class CommandRecord:
+    msg_type: str
+    payload: dict
+    critical: bool = True
+    coalesce_key: Optional[str] = None
+    sequence: int = -1
+    session_id: str = ""
+    state: DeliveryState = DeliveryState.QUEUED
+    status_code: str = ""
+    error_message: str = ""
+    response_payload: dict = field(default_factory=dict)
+    done_event: threading.Event = field(default_factory=threading.Event)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Secure Transport Helpers (§9)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _verify_private_unix_dir(dir_path: str) -> bool:
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        return False
+    if (st.st_mode & 0o077) != 0:
+        return False
+    return True
+
+
+def _get_default_ipc_endpoint() -> str:
+    """Return the secure local IPC endpoint path for the current OS."""
+    env_ep = os.environ.get("GLIDE_IPC_ENDPOINT", "").strip()
+    if env_ep:
+        return env_ep
+
     if sys.platform == "win32":
-        import ctypes
-        username_buf = ctypes.create_unicode_buffer(256)
-        size = ctypes.c_ulong(256)
-        ctypes.windll.advapi32.GetUserNameW(username_buf, ctypes.byref(size))
-        username = username_buf.value or "user"
-        return f"\\\\.\\pipe\\gestureflow-input-{username}"
-    elif sys.platform.startswith("linux"):
-        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
-        if runtime_dir:
-            return f"{runtime_dir}/gestureflow-input.sock"
-        uid = os.getuid()
-        return f"/tmp/gestureflow-input-{uid}.sock"
-    else:
-        # macOS and other POSIX
-        uid = os.getuid()
-        return f"/tmp/gestureflow-input-{uid}.sock"
-
-
-def _connect_pipe_or_socket(path: str, timeout: float) -> Optional[object]:
-    """
-    Connect to a named pipe (Windows) or Unix socket (macOS/Linux).
-    Returns a connected socket-like object or None on failure.
-
-    On Windows, pywin32 is REQUIRED. If not installed, returns None immediately
-    with a logged error — no TCP fallback.
-    """
-    if sys.platform == "win32":
+        username = os.environ.get("USERNAME") or "user"
         try:
-            import pywintypes  # noqa: F401 (import-error check)
-            import win32file
-            import win32pipe
+            import win32api
+            username = win32api.GetUserName() or username
+        except Exception:
+            pass
+        return f"\\\\.\\pipe\\gestureflow-input-{username}"
 
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                try:
-                    handle = win32file.CreateFile(
-                        path,
-                        win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                        0,
-                        None,
-                        win32file.OPEN_EXISTING,
-                        0,
-                        None,
-                    )
-                    win32pipe.SetNamedPipeHandleState(
-                        handle, win32pipe.PIPE_READMODE_BYTE, None, None
-                    )
-                    return _Win32PipeSocket(handle)
-                except pywintypes.error as e:
-                    if e.args[0] == 2:  # ERROR_FILE_NOT_FOUND — engine not yet ready
-                        time.sleep(0.2)
-                        continue
-                    if e.args[0] == 231:  # ERROR_PIPE_BUSY — all instances in use
-                        time.sleep(0.1)
-                        continue
-                    log.error(
-                        "Named pipe open failed (Win32 error %d): %s",
-                        e.args[0], e.args[2],
-                    )
-                    return None
-            log.error(
-                "Timed out waiting for named pipe '%s' after %.1f s. "
-                "Is the C++ engine running?",
-                path, timeout,
-            )
-            return None
-        except ImportError:
-            log.error(
-                "pywin32 is not installed. pywin32 is required for the GLIDE "
-                "native input engine on Windows. Install it with: "
-                "pip install pywin32. There is no TCP fallback in production."
-            )
-            return None
-    else:
-        # Unix domain socket (Linux / macOS)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(2.0)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                sock.connect(path)
-                sock.settimeout(None)
-                return sock
-            except (FileNotFoundError, ConnectionRefusedError):
-                time.sleep(0.2)
-            except OSError as e:
-                log.debug("Unix socket connect error: %s", e)
-                time.sleep(0.2)
-        sock.close()
-        log.error(
-            "Timed out waiting for Unix socket '%s' after %.1f s. "
-            "Is the C++ engine running?",
-            path, timeout,
-        )
-        return None
+    uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg and _verify_private_unix_dir(xdg):
+        sub = os.path.join(xdg, "glide")
+        if _verify_private_unix_dir(sub):
+            candidate = os.path.join(sub, "gestureflow-input.sock")
+            if len(candidate) < 104:
+                return candidate
+
+    return f"/tmp/glide-runtime-{uid}/gestureflow-input.sock"
 
 
 class _Win32PipeSocket:
-    """Minimal socket-like wrapper around a Win32 named-pipe handle (duplex)."""
+    """
+    Duplex socket-compatible wrapper around a synchronous Win32 named-pipe handle.
+    Uses PeekNamedPipe before ReadFile so reads never block concurrent WriteFile
+    calls on the same synchronous handle.
+    """
 
     def __init__(self, handle) -> None:
         self._handle = handle
+        self._closed = False
+        self._timeout: Optional[float] = 2.0
+        self._write_lock = threading.Lock()
+
+    def settimeout(self, timeout: Optional[float]) -> None:
+        self._timeout = timeout
 
     def sendall(self, data: bytes) -> None:
+        if self._closed:
+            raise BrokenPipeError("Named pipe is closed")
+        import pywintypes
         import win32file
-        win32file.WriteFile(self._handle, data)
 
-    def recv(self, size: int) -> bytes:
-        """Read up to *size* bytes from the pipe."""
-        import win32file
-        try:
-            _, data = win32file.ReadFile(self._handle, size)
-            return bytes(data)
-        except Exception:
+        view = memoryview(data)
+        total = len(view)
+        sent = 0
+        with self._write_lock:
+            while sent < total:
+                chunk = bytes(view[sent : min(total, sent + 65536)])
+                try:
+                    _err, written = win32file.WriteFile(self._handle, chunk)
+                except pywintypes.error as exc:
+                    raise BrokenPipeError(f"Win32 pipe WriteFile failed: {exc}") from exc
+                if written <= 0:
+                    raise BrokenPipeError("Win32 pipe WriteFile wrote 0 bytes")
+                sent += written
+
+    def recv(self, bufsize: int) -> bytes:
+        if self._closed:
             return b""
+        import pywintypes
+        import win32file
+        import win32pipe
+
+        deadline = None if self._timeout is None else (time.monotonic() + self._timeout)
+        while not self._closed:
+            try:
+                _buf, avail, _left = win32pipe.PeekNamedPipe(self._handle, 0)
+            except pywintypes.error as exc:
+                # ERROR_BROKEN_PIPE (109) or ERROR_PIPE_NOT_CONNECTED (233)
+                if exc.args and exc.args[0] in (109, 233, 6):
+                    return b""
+                raise OSError(f"Win32 PeekNamedPipe failed: {exc}") from exc
+
+            if avail > 0:
+                to_read = max(1, min(int(bufsize), int(avail)))
+                try:
+                    _hr, data = win32file.ReadFile(self._handle, to_read)
+                    return bytes(data)
+                except pywintypes.error as exc:
+                    if exc.args and exc.args[0] in (109, 233, 6):
+                        return b""
+                    raise OSError(f"Win32 ReadFile failed: {exc}") from exc
+
+            if deadline is not None and time.monotonic() >= deadline:
+                raise socket.timeout("Win32 named pipe read timed out")
+            time.sleep(0.005)
+        return b""
+
+    def shutdown(self, _how: int) -> None:
+        self._closed = True
 
     def close(self) -> None:
+        self._closed = True
         import win32file
+        h = self._handle
+        self._handle = None
+        if h is not None:
+            try:
+                win32file.CloseHandle(h)
+            except Exception:
+                pass
+
+
+def _connect_pipe_or_socket(path: str, timeout: float):
+    """
+    Connect to a synchronous duplex named pipe (Windows) or private Unix socket (macOS/Linux).
+    Never falls back to TCP.
+    """
+    if sys.platform == "win32":
         try:
-            win32file.CloseHandle(self._handle)
-        except Exception:
-            pass
+            import pywintypes
+            import win32file
+            import win32pipe
+        except ImportError as exc:
+            raise RuntimeError(
+                "pywin32 is required on Windows for secure named-pipe IPC. "
+                "Install it with: python -m pip install pywin32"
+            ) from exc
 
-    def shutdown(self, how) -> None:
-        pass  # Named pipes don't support SHUT_RDWR
+        deadline = time.monotonic() + max(0.05, timeout)
+        while time.monotonic() < deadline:
+            try:
+                handle = win32file.CreateFile(
+                    path,
+                    win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                    0,
+                    None,
+                    win32file.OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                win32pipe.SetNamedPipeHandleState(
+                    handle, win32pipe.PIPE_READMODE_BYTE, None, None
+                )
+                return _Win32PipeSocket(handle)
+            except pywintypes.error as exc:
+                err_code = exc.args[0] if exc.args else 0
+                # 2 = ERROR_FILE_NOT_FOUND, 231 = ERROR_PIPE_BUSY
+                if err_code in (2, 231):
+                    time.sleep(0.05)
+                    continue
+                raise OSError(f"Failed to open Windows named pipe '{path}': {exc}") from exc
+        return None
+
+    # POSIX Unix-domain socket
+    deadline = time.monotonic() + max(0.05, timeout)
+    while time.monotonic() < deadline:
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                raise PermissionError(f"IPC endpoint is not a valid socket: {path}")
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise PermissionError(f"IPC socket is not owned by current user: {path}")
+        except FileNotFoundError:
+            time.sleep(0.03)
+            continue
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(min(1.0, max(0.1, deadline - time.monotonic())))
+            sock.connect(path)
+            sock.settimeout(0.1)
+            return sock
+        except (FileNotFoundError, ConnectionRefusedError):
+            sock.close()
+            time.sleep(0.03)
+        except OSError as exc:
+            sock.close()
+            log.debug("Unix socket connect error: %s", exc)
+            time.sleep(0.03)
+    return None
 
 
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 # InputClient
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 
 class InputClient:
     """
-    Sends versioned input intents to the C++ native engine.
+    Bidirectional versioned IPC client for the C++ native input engine.
 
-    Usage::
-
-        client = InputClient()
-        if not client.connect():                 # call at startup, blocks up to 10 s
-            raise RuntimeError("Engine not ready")
-        client.move(0.5, 0.3)                    # pointer.move
-        client.click(MouseButton.LEFT)
-        client.release_all()                     # before shutdown
-        client.disconnect()
-
-    Display geometry
-    ----------------
-    After a successful handshake, the server sends a ``display.info`` message.
-    Call :meth:`display_size` to retrieve it (width, height in pixels).
+    Guarantees:
+      - Dedicated response reader thread correlating server responses with commands.
+      - Serialized bounded writer queue with pointer.move coalescing and zero
+        dropping of critical commands (release_all, button up, pause, shutdown).
+      - No automatic button/key state replay on reconnect.
+      - Fresh session_id on every connect/reconnect.
+      - Starts in SESSION_READY_PAUSED and requires explicit resume().
     """
 
-    RECONNECT_DELAY_S  = 2.0
-    HEARTBEAT_INTERVAL = 1.0   # seconds between heartbeats
-    SESSION_READY_TIMEOUT = 10.0  # seconds to wait for session.ready
+    RECONNECT_DELAY_S       = 0.5
+    HEARTBEAT_INTERVAL      = 0.5
+    DEFAULT_CMD_TIMEOUT_S   = 2.0
+    DEFAULT_MAX_QUEUE_SIZE  = 64
 
-    def __init__(self) -> None:
-        self._pipe_path      = _get_pipe_path()
+    def __init__(
+        self,
+        endpoint: Optional[str] = None,
+        *,
+        max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
+        command_timeout: float = DEFAULT_CMD_TIMEOUT_S,
+        auto_reconnect: bool = False,
+        heartbeat_interval: float = HEARTBEAT_INTERVAL,
+        on_disconnect: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._pipe_path = endpoint or _get_default_ipc_endpoint()
+        self._max_queue_size = max(4, int(max_queue_size))
+        self._command_timeout = float(command_timeout)
+        self._auto_reconnect = bool(auto_reconnect)
+        self.HEARTBEAT_INTERVAL = float(heartbeat_interval)
+        self._on_disconnect_cb = on_disconnect
 
         self._sock: Optional[object] = None
-        self._lock           = threading.Lock()
-        self._connected      = False
-        self._stopped        = False
+        self._lock = threading.RLock()
+        self._connected = False
+        self._stopped = False
+        self._reconnecting = False
 
-        self._session_id     = str(uuid.uuid4())
-        self._sequence       = 0
+        # Session & safety state tracked from truthful server responses
+        self._session_id: str = ""
+        self._sequence: int = 0
+        self._session_state: str = "STOPPED"
+        self._paused: bool = True
+        self._backend_name: str = "Unknown"
+        self._backend_ready: bool = False
+        self._backend_error: str = ""
+        self._capabilities: Dict[str, bool] = {}
+        self._permissions: Dict[str, str] = {}
 
-        # Cached display geometry received from the server
-        self._display_w: int = 1920
-        self._display_h: int = 1080
-        self._display_ready  = False
+        # Display geometry & cursor telemetry
+        self._displays: List[DisplayGeometry] = []
+        self._display_event = threading.Event()
+        self._last_cursor: Optional[CursorInfo] = None
 
-        # Track held buttons for safety release on disconnect
+        # Local held-input tracking (cleared on disconnect, never replayed)
         self._buttons_down: set[str] = set()
-        self._lock_buttons   = threading.Lock()
+        self._keys_down: set[str] = set()
+        self._lock_buttons = threading.Lock()
 
-        # Heartbeat thread
+        # Bounded serialized writer queue & pending response correlation map
+        self._queue_cond = threading.Condition(self._lock)
+        self._send_queue: Deque[CommandRecord] = deque()
+        self._pending: Dict[int, CommandRecord] = {}
+        self._handshake_event = threading.Event()
+        self._handshake_ok = False
+        self._handshake_error = ""
+        self._coalesced_moves_count = 0
+
+        # Background threads
+        self._reader_thread: Optional[threading.Thread] = None
+        self._writer_thread: Optional[threading.Thread] = None
         self._hb_thread: Optional[threading.Thread] = None
 
-        # Read buffer for incoming server messages
-        self._read_buf = b""
+    # ── Properties ────────────────────────────────────────────────────────────
 
-    # -----------------------------------------------------------------------
-    # Connection lifecycle
-    # -----------------------------------------------------------------------
+    @property
+    def endpoint(self) -> str:
+        return self._pipe_path
+
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            return self._connected
+
+    @property
+    def session_id(self) -> str:
+        with self._lock:
+            return self._session_id
+
+    @property
+    def session_state(self) -> str:
+        with self._lock:
+            return self._session_state
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused or self._session_state != "SESSION_ACTIVE"
+
+    @property
+    def backend_ready(self) -> bool:
+        with self._lock:
+            return self._backend_ready
+
+    @property
+    def backend_name(self) -> str:
+        with self._lock:
+            return self._backend_name
+
+    @property
+    def backend_error(self) -> str:
+        with self._lock:
+            return self._backend_error
+
+    @property
+    def capabilities(self) -> Dict[str, bool]:
+        with self._lock:
+            return dict(self._capabilities)
+
+    @property
+    def displays(self) -> List[DisplayGeometry]:
+        with self._lock:
+            return list(self._displays)
+
+    @property
+    def primary_display(self) -> Optional[DisplayGeometry]:
+        with self._lock:
+            for d in self._displays:
+                if d.primary or d.id == "primary":
+                    return d
+            return self._displays[0] if self._displays else None
+
+    @property
+    def has_valid_display_geometry(self) -> bool:
+        with self._lock:
+            return any(d.width > 0 and d.height > 0 for d in self._displays)
+
+    @property
+    def coalesced_moves_count(self) -> int:
+        with self._lock:
+            return self._coalesced_moves_count
+
+    # ── Connection Lifecycle ──────────────────────────────────────────────────
 
     def connect(self, timeout: float = 10.0) -> bool:
-        """Connect to the C++ engine and complete the session handshake.
-
-        Returns True only after the server sends ``session.ready``.
-        Returns False (with a logged error) if the transport is unavailable or
-        the handshake times out.
-
-        This method MUST be called before any input methods.
         """
-        self._stopped = False
-        sock = _connect_pipe_or_socket(self._pipe_path, timeout)
+        Establish transport connection, start reader/writer threads, complete
+        session.hello -> session.ready handshake, and remain safely paused.
+        """
+        self._cleanup_connection(mark_stopped=False)
 
+        sock = _connect_pipe_or_socket(self._pipe_path, timeout)
         if sock is None:
-            log.error(
-                "Native input engine is unavailable at '%s'. "
-                "Start the C++ engine before the Python worker.",
-                self._pipe_path,
-            )
+            log.error("Could not connect to native engine at %s within %.1fs", self._pipe_path, timeout)
             return False
 
         with self._lock:
-            self._sock      = sock
+            self._stopped = False
+            self._sock = sock
             self._connected = True
-            self._sequence  = 0
-            self._read_buf  = b""
+            self._session_id = str(uuid.uuid4())
+            self._sequence = 0
+            self._session_state = "WAITING_FOR_SESSION"
+            self._paused = True
+            self._backend_ready = False
+            self._backend_error = ""
+            self._displays.clear()
+            self._display_event.clear()
+            self._handshake_event.clear()
+            self._handshake_ok = False
+            self._handshake_error = ""
+            self._send_queue.clear()
+            self._pending.clear()
+            with self._lock_buttons:
+                self._buttons_down.clear()
+                self._keys_down.clear()
 
-        log.info("Transport connected to native engine (session=%s)", self._session_id)
+        # Start dedicated reader and writer threads before sending session.hello
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, name="glide-ipc-reader", daemon=True
+        )
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop, name="glide-ipc-writer", daemon=True
+        )
+        self._reader_thread.start()
+        self._writer_thread.start()
 
-        # Send session.hello
-        ok = self._send_message("session.hello", {
-            "client": "python-interaction-layer",
-            "protocol_version": PROTOCOL_VERSION,
-        })
-        if not ok:
-            log.error("Failed to send session.hello.")
-            self._close_socket()
+        # Perform session.hello handshake and wait for session.ready / session.reject
+        rec = self._enqueue_command(
+            "session.hello",
+            {
+                "client": "python-interaction-layer",
+                "protocol_version": PROTOCOL_VERSION,
+            },
+            critical=True,
+        )
+        if rec is None:
+            self._cleanup_connection(mark_stopped=False)
             return False
 
-        # Wait for session.ready (or session.reject)
-        if not self._wait_for_session_ready(timeout=self.SESSION_READY_TIMEOUT):
+        wait_s = min(max(1.0, timeout), max(2.0, self._command_timeout))
+        if not self._handshake_event.wait(timeout=wait_s) or not self._handshake_ok:
             log.error(
-                "session.ready not received within %.1f s. "
-                "Check that the C++ engine is running and accepting connections.",
-                self.SESSION_READY_TIMEOUT,
+                "IPC session handshake failed or timed out (error=%s)",
+                self._handshake_error or rec.error_message or "timeout",
             )
-            self._close_socket()
+            self._cleanup_connection(mark_stopped=False)
             return False
 
-        log.info("Session handshake complete — engine is ready.")
+        # Wait briefly for initial display.info pushed by the server right after session.ready
+        self._display_event.wait(timeout=0.5)
+
+        # Start heartbeat thread
         self._start_heartbeat()
+        log.info(
+            "Connected to native engine (session=%s, backend=%s, ready=%s, state=%s)",
+            self._session_id,
+            self._backend_name,
+            self._backend_ready,
+            self._session_state,
+        )
         return True
 
     def disconnect(self) -> None:
         """Gracefully disconnect, releasing all held inputs first."""
-        self._stopped = True
-        self.release_all()
-        # Give the OS a moment to flush the release_all message through the
-        # transport before we close the socket.
-        time.sleep(0.05)
-        self._close_socket()
+        if self.connected:
+            try:
+                self.release_all(wait=True, timeout=0.5)
+            except Exception:
+                pass
+        self._cleanup_connection(mark_stopped=True)
         log.info("Input client disconnected.")
 
-    @property
-    def connected(self) -> bool:
-        return self._connected
-
-    def display_size(self) -> Tuple[int, int]:
-        """Return (width, height) in pixels from the last display.info message.
-
-        Defaults to 1920×1080 until the server sends display geometry.
-        """
-        return (self._display_w, self._display_h)
-
-    # -----------------------------------------------------------------------
-    # Internal: session handshake
-    # -----------------------------------------------------------------------
-
-    def _recv_line(self, timeout: float) -> Optional[str]:
-        """Read one newline-delimited JSON line from the server.
-
-        Returns None on timeout or error.
-        """
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if b"\n" in self._read_buf:
-                idx = self._read_buf.index(b"\n")
-                line = self._read_buf[:idx]
-                self._read_buf = self._read_buf[idx + 1:]
-                try:
-                    return line.decode("utf-8")
-                except UnicodeDecodeError:
-                    log.debug("Non-UTF-8 data from server; skipping line.")
-                    continue
-
-            # Read more data
-            try:
-                with self._lock:
-                    sock = self._sock
-                if sock is None:
-                    return None
-
-                if hasattr(sock, "recv"):
-                    chunk = sock.recv(4096)
-                else:
-                    return None  # socket not readable
-
-                if not chunk:
-                    return None  # connection closed
-                self._read_buf += chunk
-            except (OSError, AttributeError) as e:
-                log.debug("recv error: %s", e)
-                return None
-
-        return None  # timeout
-
-    def _wait_for_session_ready(self, timeout: float) -> bool:
-        """Block until ``session.ready`` or ``session.reject`` received."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            remaining = deadline - time.time()
-            line = self._recv_line(timeout=min(1.0, remaining))
-            if line is None:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                log.debug("Ignoring non-JSON server message: %r", line[:80])
-                continue
-
-            msg_type = msg.get("type", "")
-            if msg_type == "session.ready":
-                log.info("session.ready received from engine.")
-                return True
-            elif msg_type == "session.reject":
-                reason = msg.get("payload", {}).get("reason", "unknown")
-                log.error("session.reject from engine: %s", reason)
-                return False
-            elif msg_type == "display.info":
-                self._handle_display_info(msg)
-            else:
-                log.debug("Ignoring server message during handshake: %s", msg_type)
-
-        return False
-
-    def _handle_display_info(self, msg: dict) -> None:
-        """Update cached display geometry from a display.info server message."""
-        try:
-            displays = msg.get("payload", {}).get("displays") or msg.get("displays", [])
-            if displays:
-                primary = displays[0]
-                self._display_w = int(primary.get("width", self._display_w))
-                self._display_h = int(primary.get("height", self._display_h))
-                self._display_ready = True
-                log.info(
-                    "Display geometry from engine: %dx%d",
-                    self._display_w, self._display_h,
-                )
-        except (TypeError, ValueError, KeyError) as e:
-            log.debug("Failed to parse display.info: %s", e)
-
-    # -----------------------------------------------------------------------
-    # Connection internals
-    # -----------------------------------------------------------------------
-
-    def _close_socket(self) -> None:
+    def _cleanup_connection(self, mark_stopped: bool) -> None:
         with self._lock:
-            sock = self._sock
-            self._sock      = None
+            if mark_stopped:
+                self._stopped = True
+            was_connected = self._connected
             self._connected = False
+            self._paused = True
+            self._session_state = "STOPPED" if mark_stopped else "DISCONNECTED"
+            sock = self._sock
+            self._sock = None
+
+            # Clear local held input state — never replay across sessions
+            with self._lock_buttons:
+                self._buttons_down.clear()
+                self._keys_down.clear()
+
+            # Fail any queued or pending commands so callers never hang
+            while self._send_queue:
+                cmd = self._send_queue.popleft()
+                cmd.state = DeliveryState.FAILED
+                cmd.status_code = "DISCONNECTED"
+                cmd.error_message = "Connection closed before transmission"
+                cmd.done_event.set()
+
+            for seq, cmd in list(self._pending.items()):
+                if not cmd.done_event.is_set():
+                    cmd.state = DeliveryState.FAILED
+                    cmd.status_code = "DISCONNECTED"
+                    cmd.error_message = "Connection closed while awaiting response"
+                    cmd.done_event.set()
+            self._pending.clear()
+            self._handshake_event.set()
+            self._queue_cond.notify_all()
+
         if sock is not None:
             try:
                 if hasattr(sock, "shutdown"):
                     sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
                 sock.close()
-            except OSError:
+            except Exception:
                 pass
 
-    def _reconnect(self) -> None:
-        """Background reconnect — called when a send fails."""
-        log.info("Attempting reconnect to native engine...")
-        if self.connect(timeout=60.0):
-            # Re-send button states if any were held
-            with self._lock_buttons:
-                for btn in list(self._buttons_down):
-                    self._send_button(btn, True, _skip_track=True)
-        else:
-            log.error("Reconnect failed. Held inputs may not be released by the engine.")
+        # Join worker threads if called from outside them
+        cur = threading.current_thread()
+        for th in (self._writer_thread, self._reader_thread):
+            if th is not None and th is not cur and th.is_alive():
+                th.join(timeout=1.0)
+
+        if was_connected and not mark_stopped and self._on_disconnect_cb is not None:
+            try:
+                self._on_disconnect_cb(self._session_id)
+            except Exception:
+                pass
+
+    def _handle_unexpected_disconnect(self, reason: str) -> None:
+        with self._lock:
+            if not self._connected:
+                return
+            log.warning("Unexpected IPC transport disconnect: %s", reason)
+        self._cleanup_connection(mark_stopped=False)
+        if self._auto_reconnect and not self._stopped:
+            self._schedule_reconnect()
+
+    def _schedule_reconnect(self) -> None:
+        with self._lock:
+            if self._reconnecting or self._stopped:
+                return
+            self._reconnecting = True
+        threading.Thread(target=self._reconnect, name="glide-ipc-reconnect", daemon=True).start()
+
+    def _reconnect(self) -> bool:
+        """
+        Controlled recovery policy (§4, §7):
+          1. Old session is invalidated and local held state is already cleared.
+          2. Establishes a fresh session_id.
+          3. Completes handshake.
+          4. Remains in SESSION_READY_PAUSED (never auto-resumes or replays held buttons/keys).
+        """
+        try:
+            if self._stopped:
+                return False
+            time.sleep(self.RECONNECT_DELAY_S)
+            if self._stopped:
+                return False
+            ok = self.connect(timeout=5.0)
+            return ok
+        finally:
+            with self._lock:
+                self._reconnecting = False
+
+    def reconnect(self, timeout: float = 5.0) -> bool:
+        """Explicit synchronous reconnect helper establishing a brand-new paused session."""
+        return self.connect(timeout=timeout)
+
+    # ── Dedicated Writer & Reader Loops (§4) ──────────────────────────────────
+
+    def _enqueue_command(
+        self,
+        msg_type: str,
+        payload: dict,
+        *,
+        critical: bool = True,
+        coalesce_key: Optional[str] = None,
+    ) -> Optional[CommandRecord]:
+        with self._queue_cond:
+            if not self._connected or self._stopped:
+                return None
+
+            # Coalesce low-priority commands (such as pointer.move) if one is already queued
+            if not critical and coalesce_key is not None:
+                for existing in self._send_queue:
+                    if existing.coalesce_key == coalesce_key and existing.state == DeliveryState.QUEUED:
+                        existing.payload = payload
+                        self._coalesced_moves_count += 1
+                        self._queue_cond.notify()
+                        return existing
+
+            # Backpressure management when queue is full
+            if len(self._send_queue) >= self._max_queue_size:
+                # Try evicting the oldest non-critical queued item first
+                evicted = False
+                for idx, item in enumerate(self._send_queue):
+                    if not item.critical:
+                        del self._send_queue[idx]
+                        item.state = DeliveryState.COMPLETED
+                        item.status_code = "COALESCED"
+                        item.done_event.set()
+                        self._coalesced_moves_count += 1
+                        evicted = True
+                        break
+
+                if not evicted:
+                    if not critical:
+                        # Drop incoming non-critical move rather than overflowing queue
+                        rec = CommandRecord(
+                            msg_type=msg_type,
+                            payload=payload,
+                            critical=False,
+                            coalesce_key=coalesce_key,
+                            state=DeliveryState.REJECTED,
+                            status_code="QUEUE_FULL",
+                            error_message="Send queue saturated; low-priority command dropped",
+                        )
+                        rec.done_event.set()
+                        return rec
+                    # For critical commands (release_all, button-up, pause, shutdown),
+                    # wait briefly for writer thread to drain a slot
+                    self._queue_cond.wait(timeout=0.2)
+                    if not self._connected or self._stopped:
+                        return None
+
+            rec = CommandRecord(
+                msg_type=msg_type,
+                payload=payload,
+                critical=critical,
+                coalesce_key=coalesce_key,
+                session_id=self._session_id,
+                state=DeliveryState.QUEUED,
+            )
+            self._send_queue.append(rec)
+            self._queue_cond.notify()
+            return rec
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._queue_cond:
+                while self._connected and not self._stopped and not self._send_queue:
+                    self._queue_cond.wait(timeout=0.1)
+                if not self._connected or self._stopped:
+                    return
+                cmd = self._send_queue.popleft()
+                # Allocate monotonic sequence strictly in transmission order!
+                self._sequence += 1
+                seq = self._sequence
+                cmd.sequence = seq
+                cmd.session_id = self._session_id
+                self._pending[seq] = cmd
+                sock = self._sock
+                self._queue_cond.notify_all()
+
+            envelope = {
+                "protocol_version": PROTOCOL_VERSION,
+                "session_id": cmd.session_id,
+                "sequence": seq,
+                "type": cmd.msg_type,
+                "payload": cmd.payload,
+            }
+
+            try:
+                data = (json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                with self._lock:
+                    self._pending.pop(seq, None)
+                cmd.state = DeliveryState.FAILED
+                cmd.status_code = "INVALID_REQUEST"
+                cmd.error_message = f"Failed to serialize message: {exc}"
+                cmd.done_event.set()
+                continue
+
+            if len(data) > MAX_MESSAGE_BYTES:
+                with self._lock:
+                    self._pending.pop(seq, None)
+                cmd.state = DeliveryState.REJECTED
+                cmd.status_code = "INVALID_REQUEST"
+                cmd.error_message = f"Serialized message exceeds {MAX_MESSAGE_BYTES} bytes"
+                cmd.done_event.set()
+                continue
+
+            try:
+                if sock is None:
+                    raise BrokenPipeError("Socket is None")
+                sock.sendall(data)
+                with self._lock:
+                    if cmd.state == DeliveryState.QUEUED:
+                        cmd.state = DeliveryState.SENT
+            except (BrokenPipeError, OSError, AttributeError) as exc:
+                cmd.state = DeliveryState.FAILED
+                cmd.status_code = "TRANSPORT_ERROR"
+                cmd.error_message = str(exc)
+                cmd.done_event.set()
+                self._handle_unexpected_disconnect(f"Writer send failed: {exc}")
+                return
+
+    def _reader_loop(self) -> None:
+        buf = b""
+        while True:
+            with self._lock:
+                if not self._connected or self._stopped or self._sock is None:
+                    return
+                sock = self._sock
+
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            except (BlockingIOError, InterruptedError):
+                continue
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                self._handle_unexpected_disconnect(f"Reader recv error: {exc}")
+                return
+
+            if not chunk:
+                self._handle_unexpected_disconnect("Server closed connection (EOF)")
+                return
+
+            buf += chunk
+            if len(buf) > MAX_MESSAGE_BYTES * 4:
+                self._handle_unexpected_disconnect("Server response exceeded buffer limit")
+                return
+
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                self._process_server_message(line)
+
+    def _process_server_message(self, line: str) -> None:
+        try:
+            msg = json.loads(line)
+        except ValueError as exc:
+            log.warning("Invalid JSON from server: %s", exc)
+            return
+
+        if not isinstance(msg, dict):
+            return
+
+        msg_type = str(msg.get("type", ""))
+        seq = msg.get("sequence")
+        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+        status_str = str(payload.get("status", "SUCCESS" if payload.get("ok", True) else "BACKEND_FAILURE"))
+        ok_flag = bool(payload.get("ok", status_str == "SUCCESS"))
+        err_msg = str(payload.get("error") or payload.get("message") or "")
+
+        with self._lock:
+            if "session_state" in payload and isinstance(payload["session_state"], str):
+                self._session_state = payload["session_state"]
+                self._paused = (self._session_state != "SESSION_ACTIVE")
+
+            if msg_type == "session.ready":
+                self._backend_name = str(payload.get("backend", "Unknown"))
+                self._backend_ready = bool(payload.get("backend_ready", False))
+                self._backend_error = str(payload.get("error", ""))
+                self._session_state = str(payload.get("session_state", "SESSION_READY_PAUSED"))
+                self._paused = bool(payload.get("paused", True))
+                if isinstance(payload.get("capabilities"), dict):
+                    self._capabilities = {str(k): bool(v) for k, v in payload["capabilities"].items()}
+                if isinstance(payload.get("permissions"), dict):
+                    self._permissions = {str(k): str(v) for k, v in payload["permissions"].items()}
+                self._handshake_ok = True
+                self._handshake_event.set()
+
+            elif msg_type == "session.reject":
+                self._handshake_ok = False
+                self._handshake_error = err_msg or "Session rejected by server"
+                self._session_state = "DISCONNECTED"
+                self._paused = True
+                self._handshake_event.set()
+
+            elif msg_type == "display.info":
+                raw_displays = payload.get("displays")
+                if isinstance(raw_displays, list) and ok_flag:
+                    parsed_displays: List[DisplayGeometry] = []
+                    for d in raw_displays:
+                        if not isinstance(d, dict):
+                            continue
+                        w = float(d.get("width", 0.0))
+                        h = float(d.get("height", 0.0))
+                        if w > 0.0 and h > 0.0:
+                            parsed_displays.append(
+                                DisplayGeometry(
+                                    id=str(d.get("id", "primary")),
+                                    origin_x=float(d.get("origin_x", 0.0)),
+                                    origin_y=float(d.get("origin_y", 0.0)),
+                                    width=w,
+                                    height=h,
+                                    scale_factor=float(d.get("scale_factor", 1.0)),
+                                    primary=bool(d.get("primary", False)),
+                                )
+                            )
+                    if parsed_displays:
+                        self._displays = parsed_displays
+                        self._display_event.set()
+
+            elif msg_type == "cursor.info":
+                self._last_cursor = CursorInfo(
+                    display_id=str(payload.get("display_id", "primary")),
+                    x=float(payload.get("x", 0.5)),
+                    y=float(payload.get("y", 0.5)),
+                    pixel_x=float(payload.get("pixel_x", 0.0)),
+                    pixel_y=float(payload.get("pixel_y", 0.0)),
+                    timestamp_ms=int(payload.get("timestamp_ms", 0)),
+                    coordinate_space=str(payload.get("coordinate_space", "normalized")),
+                    ok=ok_flag,
+                    status=status_str,
+                    error=err_msg,
+                    fresh=bool(payload.get("fresh", ok_flag)),
+                    age_ms=int(payload.get("age_ms", 0)),
+                    received_monotonic=time.monotonic(),
+                )
+
+            elif msg_type == "health.status":
+                self._backend_name = str(payload.get("backend", self._backend_name))
+                self._backend_ready = bool(payload.get("backend_ready", self._backend_ready))
+                if "session_state" in payload:
+                    self._session_state = str(payload["session_state"])
+                    self._paused = (self._session_state != "SESSION_ACTIVE")
+
+            # Correlate with pending command by sequence
+            if isinstance(seq, int) and seq in self._pending:
+                # Note: display.info is also pushed asynchronously right after session.ready
+                # using the session.hello sequence; only pop if the command matches or is non-hello.
+                cmd = self._pending.get(seq)
+                if cmd is not None:
+                    if msg_type == "display.info" and cmd.msg_type == "session.hello":
+                        return
+                    self._pending.pop(seq, None)
+                    cmd.response_payload = payload
+                    cmd.status_code = status_str
+                    cmd.error_message = err_msg
+                    if ok_flag and status_str == "SUCCESS":
+                        cmd.state = DeliveryState.COMPLETED
+                    elif status_str in (
+                        "INVALID_REQUEST",
+                        "INVALID_SESSION",
+                        "PAUSED",
+                        "UNSUPPORTED_CAPABILITY",
+                        "PERMISSION_DENIED",
+                        "RATE_LIMITED",
+                        "EMERGENCY_STOPPED",
+                    ):
+                        cmd.state = DeliveryState.REJECTED
+                    elif status_str == "TIMEOUT":
+                        cmd.state = DeliveryState.TIMED_OUT
+                    else:
+                        cmd.state = DeliveryState.FAILED
+                    cmd.done_event.set()
 
     def _start_heartbeat(self) -> None:
         if self._hb_thread and self._hb_thread.is_alive():
             return
-        self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._hb_thread = threading.Thread(
+            target=self._heartbeat_loop, name="glide-ipc-heartbeat", daemon=True
+        )
         self._hb_thread.start()
 
     def _heartbeat_loop(self) -> None:
-        while not self._stopped and self._connected:
+        while not self._stopped and self.connected:
             time.sleep(self.HEARTBEAT_INTERVAL)
-            if self._connected:
-                self._send_message("health.heartbeat", {})
+            if self.connected and not self._stopped:
+                self._enqueue_command("health.heartbeat", {}, critical=True)
 
-    # -----------------------------------------------------------------------
-    # Public input API
-    # -----------------------------------------------------------------------
+    # ── Command Execution & Verification Helpers ──────────────────────────────
 
-    def move(self, nx: float, ny: float, display_id: str = "primary",
-             source: str = "hand") -> bool:
+    def send_command(
+        self,
+        msg_type: str,
+        payload: dict,
+        *,
+        critical: bool = True,
+        coalesce_key: Optional[str] = None,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> CommandRecord:
+        rec = self._enqueue_command(
+            msg_type, payload, critical=critical, coalesce_key=coalesce_key
+        )
+        if rec is None:
+            failed = CommandRecord(
+                msg_type=msg_type,
+                payload=payload,
+                critical=critical,
+                state=DeliveryState.FAILED,
+                status_code="DISCONNECTED",
+                error_message="Client is not connected",
+            )
+            failed.done_event.set()
+            return failed
+
+        if not wait:
+            return rec
+
+        wait_s = self._command_timeout if timeout is None else float(timeout)
+        if not rec.done_event.wait(timeout=wait_s):
+            with self._lock:
+                self._pending.pop(rec.sequence, None)
+                if rec.state in (DeliveryState.QUEUED, DeliveryState.SENT, DeliveryState.ACCEPTED):
+                    rec.state = DeliveryState.TIMED_OUT
+                    rec.status_code = "TIMEOUT"
+                    rec.error_message = f"Timed out waiting {wait_s:.2f}s for server acknowledgement"
+        return rec
+
+    # ── Public Input & Control API ────────────────────────────────────────────
+
+    def move(
+        self,
+        nx: float,
+        ny: float,
+        display_id: str = "primary",
+        source: str = "hand",
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
         """
         Send a pointer.move intent. nx, ny are normalized [0.0, 1.0].
-        Returns True if sent successfully.
+        Returns True only when accepted/completed by the server (when wait=True)
+        or queued/coalesced cleanly (when wait=False).
         """
-        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
-            log.debug("move: coordinates out of range (%.4f, %.4f)", nx, ny)
+        if not (math.isfinite(nx) and math.isfinite(ny) and 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            log.debug("move: coordinates out of range (%s, %s)", nx, ny)
             return False
-        return self._send_message("pointer.move", {
-            "display_id": display_id,
-            "x": float(nx),
-            "y": float(ny),
-            "source": source,
-        })
 
-    def set_button(self, button: MouseButton, down: bool) -> bool:
-        """Press or release a mouse button."""
-        return self._send_button(button.value, down)
+        rec = self.send_command(
+            "pointer.move",
+            {
+                "display_id": display_id,
+                "x": float(nx),
+                "y": float(ny),
+                "source": source,
+            },
+            critical=False,
+            coalesce_key=f"move:{display_id}",
+            wait=wait,
+            timeout=timeout,
+        )
+        if not wait:
+            return rec.state in (DeliveryState.QUEUED, DeliveryState.SENT, DeliveryState.COMPLETED)
+        return rec.state == DeliveryState.COMPLETED
+
+    def set_button(
+        self,
+        button: MouseButton,
+        down: bool,
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Press or release a mouse button. Never dropped by pointer coalescing."""
+        return self._send_button(button.value, bool(down), wait=wait, timeout=timeout)
 
     def click(self, button: MouseButton = MouseButton.LEFT) -> bool:
         """Atomic click: press then release."""
-        ok = self.set_button(button, True)
-        ok = self.set_button(button, False) and ok
-        return ok
+        ok_down = self.set_button(button, True, wait=True)
+        ok_up = self.set_button(button, False, wait=True)
+        return ok_down and ok_up
 
-    def scroll(self, horizontal: float = 0.0, vertical: float = 0.0) -> bool:
-        """Send a scroll event. Positive vertical = scroll up."""
+    def scroll(
+        self,
+        horizontal: float = 0.0,
+        vertical: float = 0.0,
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Send a bounded scroll event."""
+        if not (math.isfinite(horizontal) and math.isfinite(vertical)):
+            return False
         h = max(-10.0, min(10.0, float(horizontal)))
         v = max(-10.0, min(10.0, float(vertical)))
-        return self._send_message("scroll", {"horizontal": h, "vertical": v})
+        rec = self.send_command(
+            "scroll",
+            {"horizontal": h, "vertical": v},
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
 
-    def key_chord(self, key: str, modifiers: list[str] | None = None) -> bool:
-        """Send a semantic key action (allow-listed keys only)."""
-        return self._send_message("key.chord", {
-            "key": key,
-            "modifiers": modifiers or [],
-        })
+    def key_chord(
+        self,
+        key: str,
+        modifiers: list[str] | None = None,
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Send an atomic semantic key chord (presses modifiers, presses+releases key, releases modifiers)."""
+        if not key or not isinstance(key, str):
+            return False
+        rec = self.send_command(
+            "key.chord",
+            {
+                "key": key,
+                "modifiers": list(modifiers) if modifiers else [],
+            },
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
 
-    def release_all(self) -> bool:
-        """Release all held inputs. Call before disconnect or on any error path."""
+    def key_set(
+        self,
+        key: str,
+        down: bool,
+        modifiers: list[str] | None = None,
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """Press or release a tracked key explicitly."""
+        if not key or not isinstance(key, str):
+            return False
+        with self._lock_buttons:
+            if down:
+                self._keys_down.add(key)
+            else:
+                self._keys_down.discard(key)
+        rec = self.send_command(
+            "key.set",
+            {
+                "key": key,
+                "down": bool(down),
+                "modifiers": list(modifiers) if modifiers else [],
+            },
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        if wait and rec.state != DeliveryState.COMPLETED and down:
+            with self._lock_buttons:
+                self._keys_down.discard(key)
+        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
+
+    def release_all(self, *, wait: bool = True, timeout: Optional[float] = None) -> bool:
+        """Release all held inputs. Critical command — never dropped."""
         with self._lock_buttons:
             self._buttons_down.clear()
-        return self._send_message("input.release_all", {})
+            self._keys_down.clear()
+        rec = self.send_command(
+            "input.release_all",
+            {},
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
 
-    def pause(self) -> bool:
-        """Ask the native engine to pause automated input."""
-        return self._send_message("control.pause", {})
+    def pause(self, *, wait: bool = True, timeout: Optional[float] = None) -> bool:
+        """Ask the native engine to pause automated input and release held state."""
+        with self._lock_buttons:
+            self._buttons_down.clear()
+            self._keys_down.clear()
+        rec = self.send_command(
+            "control.pause",
+            {},
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
 
-    def resume(self) -> bool:
-        """Ask the native engine to resume automated input."""
-        return self._send_message("control.resume", {})
+    def resume(self, *, wait: bool = True, timeout: Optional[float] = None) -> bool:
+        """Explicitly ask the native engine to activate input for the current session."""
+        rec = self.send_command(
+            "control.resume",
+            {},
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        return rec.state == DeliveryState.COMPLETED if wait else (rec.state != DeliveryState.FAILED)
 
-    # -----------------------------------------------------------------------
-    # Internal send helpers
-    # -----------------------------------------------------------------------
+    def query_displays(self, *, timeout: Optional[float] = None) -> List[DisplayGeometry]:
+        """Request current display geometry list from the native engine."""
+        rec = self.send_command("display.query", {}, critical=True, wait=True, timeout=timeout)
+        if rec.state == DeliveryState.COMPLETED:
+            return self.displays
+        return []
 
-    def _send_button(self, button_str: str, down: bool, _skip_track: bool = False) -> bool:
-        if not _skip_track:
-            with self._lock_buttons:
-                if down:
-                    self._buttons_down.add(button_str)
-                else:
-                    self._buttons_down.discard(button_str)
-        return self._send_message("button.set", {"button": button_str, "down": down})
-
-    def _send_message(self, msg_type: str, payload: dict) -> bool:
-        if not self._connected:
-            return False
-
+    def query_cursor(
+        self,
+        *,
+        max_age_s: float = 0.0,
+        timeout: Optional[float] = None,
+    ) -> Optional[CursorInfo]:
+        """
+        Query current OS cursor position via the native engine.
+        If max_age_s > 0 and a cached sample is newer than max_age_s, returns cached sample.
+        """
         with self._lock:
-            self._sequence += 1
-            seq = self._sequence
+            if (
+                max_age_s > 0.0
+                and self._last_cursor is not None
+                and self._last_cursor.ok
+                and (time.monotonic() - self._last_cursor.received_monotonic) <= max_age_s
+            ):
+                return self._last_cursor
 
-        envelope = {
-            "protocol_version": PROTOCOL_VERSION,
-            "session_id":       self._session_id,
-            "sequence":         seq,
-            "type":             msg_type,
-            "payload":          payload,
-        }
+        rec = self.send_command("cursor.query", {}, critical=True, wait=True, timeout=timeout)
+        if rec.state != DeliveryState.COMPLETED:
+            return None
+        with self._lock:
+            return self._last_cursor
 
-        try:
-            data = (json.dumps(envelope) + "\n").encode("utf-8")
-        except (TypeError, ValueError) as e:
-            log.error("Failed to serialize message: %s", e)
-            return False
+    def query_health(self, *, timeout: Optional[float] = None) -> Optional[dict]:
+        """Query engine health and safety state."""
+        rec = self.send_command("health.status", {}, critical=True, wait=True, timeout=timeout)
+        if rec.state == DeliveryState.COMPLETED:
+            return rec.response_payload
+        return None
 
-        if len(data) > MAX_MESSAGE_BYTES:
-            log.error("Message too large (%d bytes): %s", len(data), msg_type)
-            return False
+    def request_engine_shutdown(self, *, timeout: float = 1.0) -> bool:
+        """Ask the native engine to close the session and shut down."""
+        rec = self.send_command("session.shutdown", {}, critical=True, wait=True, timeout=timeout)
+        return rec.state == DeliveryState.COMPLETED
 
-        try:
-            with self._lock:
-                sock = self._sock
-            if sock is None:
-                return False
-            sock.sendall(data)
-            return True
-        except (BrokenPipeError, OSError, AttributeError) as e:
-            log.warning("Send failed: %s. Scheduling reconnect.", e)
-            self._connected = False
-            # Do not drop button-up events silently — the reconnect will
-            # re-send held button states and the engine will release on disconnect.
-            if not self._stopped:
-                threading.Thread(target=self._reconnect, daemon=True).start()
-            return False
+    # ── Internal Helpers ──────────────────────────────────────────────────────
+
+    def _send_button(
+        self,
+        button_str: str,
+        down: bool,
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        with self._lock_buttons:
+            if down:
+                self._buttons_down.add(button_str)
+            else:
+                self._buttons_down.discard(button_str)
+
+        rec = self.send_command(
+            "button.set",
+            {"button": button_str, "down": bool(down)},
+            critical=True,
+            wait=wait,
+            timeout=timeout,
+        )
+        ok = (rec.state == DeliveryState.COMPLETED) if wait else (rec.state != DeliveryState.FAILED)
+        if not ok and down:
+            with self._lock_buttons:
+                self._buttons_down.discard(button_str)
+        return ok

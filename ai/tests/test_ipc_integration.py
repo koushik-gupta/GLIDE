@@ -1,32 +1,19 @@
 """
 ai/tests/test_ipc_integration.py
-Integration tests for the Python-to-C++ IPC protocol.
+Isolated Python unit & protocol tests for InputClient, IpcMouseAdapter,
+and HybridOrchestrator using an in-process MockEngineServer.
 
-These tests use an in-process mock server that speaks the same wire format as
-the real C++ engine. The mock server uses TCP loopback on Windows (where
-AF_UNIX may be unavailable in older Python builds) and Unix-domain sockets on
-Linux/macOS.
-
-The *InputClient* under test is patched to connect to the mock server's
-endpoint rather than the real engine socket, so no C++ binary is needed.
-
-Tests exercise:
-  1.  Session handshake (session.hello -> session.ready)
-  2.  Command delivery (move, button, scroll, key.chord, release_all)
-  3.  Heartbeat sent periodically
-  4.  Heartbeat timeout -> server closes connection
-  5.  release_all sent on disconnect while button held
-  6.  Server closes unexpectedly -> client handles gracefully
-  7.  protocol_version correct in every envelope
-  8.  Sequence numbers monotonically increasing
-  9.  Second session rejected
-  10. Oversized message rejected client-side
-  11. Display geometry received from server
-  12. connect() returns False when server is absent
-  13. No commands delivered before connect()
-
-Run with:
-    pytest ai/tests/test_ipc_integration.py -v
+Covers Phase 2.1 §4, §7, §10, §11, §12:
+  - Continuous pointer movement while responses are received
+  - Concurrent pointer and heartbeat traffic preserving monotonic sequences
+  - Delayed, missing, and negative acknowledgements
+  - Disconnect during writing and during response reading
+  - Bounded queue saturation & pointer coalescing without dropping critical commands
+  - Reconnection policy: new session_id, starts paused, zero button/key replay
+  - Shutdown while reader and writer threads are active
+  - Multi-display geometry consumption & missing-geometry block
+  - Real OS cursor read-back & physical mouse override in HybridOrchestrator
+  - Production vs vision-only startup validation
 """
 from __future__ import annotations
 
@@ -37,591 +24,526 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import pytest
 
-# Make sure the source tree is on the path
-_SRC = Path(__file__).resolve().parent.parent / "src"
-sys.path.insert(0, str(_SRC))
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO_ROOT / "ai" / "src"))
+sys.path.insert(0, str(_REPO_ROOT / "tools"))
 
-from input_client.client import InputClient, MouseButton, PROTOCOL_VERSION
+from input_client import (  # noqa: E402
+    DeliveryState,
+    DisplayGeometry,
+    InputClient,
+    MouseButton,
+)
+from main_hybrid import (  # noqa: E402
+    HybridOrchestrator,
+    IpcMouseAdapter,
+    _VisionOnlyMouseAdapter,
+)
+from synth import make_hand_landmarks  # noqa: E402
+from tracker import TrackerFrame  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Platform detection
-# ---------------------------------------------------------------------------
-_WINDOWS = sys.platform == "win32"
-_HAS_AF_UNIX = hasattr(socket, "AF_UNIX")
-_USE_TCP_MOCK = _WINDOWS and not _HAS_AF_UNIX
-
-
-# ---------------------------------------------------------------------------
-# Mock server
-# ---------------------------------------------------------------------------
 
 class MockEngineServer:
     """
-    In-process mock of the C++ IpcServer.
-
-    Transport: Unix-domain socket on Linux/macOS.
-                TCP loopback on Windows (when AF_UNIX unavailable).
-
-    Speaks the wire protocol (newline-delimited JSON). Records every message.
+    In-process mock IPC server for isolated unit testing of InputClient
+    edge cases (delayed acks, dropped acks, simulated mid-stream disconnects).
     """
 
-    def __init__(
-        self,
-        *,
-        auto_ready: bool = True,
-        send_display_info: bool = True,
-        display_w: int = 2560,
-        display_h: int = 1440,
-        heartbeat_timeout_s: float = 5.0,
-        release_all_on_timeout: bool = False,
-        # Used by Unix-socket tests; ignored on TCP-mock path
-        socket_path: Optional[str] = None,
-    ) -> None:
-        self._auto_ready = auto_ready
-        self._send_display_info = send_display_info
-        self._display_w = display_w
-        self._display_h = display_h
-        self._hb_timeout_s = heartbeat_timeout_s
-        self._release_all_on_timeout = release_all_on_timeout
-        self._socket_path = socket_path  # used only on Unix path
-
-        self._server_sock: Optional[socket.socket] = None
-        self._client_sock: Optional[socket.socket] = None
+    def __init__(self, endpoint: str) -> None:
+        self.endpoint = endpoint
+        self.received: List[dict] = []
+        self.lock = threading.Lock()
+        self.running = False
+        self.session_state = "WAITING_FOR_SESSION"
+        self.active_session_id = ""
+        self.backend_ready = True
+        self.delay_ack_s: float = 0.0
+        self.drop_acks: bool = False
+        self.force_error_status: Optional[str] = None
+        self.disconnect_on_type: Optional[str] = None
+        self.cursor_nx: float = 0.5
+        self.cursor_ny: float = 0.5
+        self.cursor_display: str = "primary"
+        self.displays: List[dict] = [
+            {
+                "id": "primary",
+                "origin_x": 0.0,
+                "origin_y": 0.0,
+                "width": 1920.0,
+                "height": 1080.0,
+                "scale_factor": 1.0,
+                "primary": True,
+            }
+        ]
+        self._listen_sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
-        self._running = False
 
-        self.received_messages: List[dict] = []
-        self.release_all_called = False
-        self._active_session_id: Optional[str] = None
-        self._last_hb = time.monotonic()
-        self._lock = threading.Lock()
-
-        # Endpoint info set by start()
-        self.endpoint: str = ""  # file path or "host:port"
-        self._tcp_host: str = ""
-        self._tcp_port: int = 0
-
-    def start(self) -> "MockEngineServer":
-        if _USE_TCP_MOCK:
-            self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._server_sock.bind(("127.0.0.1", 0))
-            self._server_sock.listen(1)
-            self._server_sock.settimeout(10.0)
-            _, port = self._server_sock.getsockname()
-            self._tcp_host = "127.0.0.1"
-            self._tcp_port = port
-            self.endpoint = f"127.0.0.1:{port}"
-        else:
-            # Unix socket
-            path = self._socket_path or tempfile.mktemp(suffix=".sock")
-            self._socket_path = path
-            if os.path.exists(path):
-                os.unlink(path)
-            self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._server_sock.bind(path)
-            self._server_sock.listen(1)
-            self._server_sock.settimeout(10.0)
-            self.endpoint = path
-
-        self._running = True
-        self._thread = threading.Thread(target=self._serve, daemon=True)
+    def start(self) -> None:
+        if sys.platform == "win32":
+            pytest.skip("MockEngineServer uses AF_UNIX; Windows pipe is tested against C++ test host")
+        if os.path.exists(self.endpoint):
+            os.unlink(self.endpoint)
+        os.makedirs(os.path.dirname(self.endpoint), exist_ok=True)
+        os.chmod(os.path.dirname(self.endpoint), 0o700)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(self.endpoint)
+        os.chmod(self.endpoint, 0o600)
+        sock.listen(4)
+        sock.settimeout(0.1)
+        self._listen_sock = sock
+        self.running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-        return self
 
     def stop(self) -> None:
-        self._running = False
-        if self._client_sock:
+        self.running = False
+        if self._listen_sock is not None:
             try:
-                self._client_sock.close()
-            except OSError:
+                self._listen_sock.close()
+            except Exception:
                 pass
-        if self._server_sock:
+            self._listen_sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        if os.path.exists(self.endpoint):
             try:
-                self._server_sock.close()
-            except OSError:
-                pass
-        if self._thread:
-            self._thread.join(timeout=3.0)
-        if not _USE_TCP_MOCK and self._socket_path and os.path.exists(self._socket_path):
-            try:
-                os.unlink(self._socket_path)
+                os.unlink(self.endpoint)
             except OSError:
                 pass
 
-    def send_to_client(self, msg: dict) -> None:
-        if self._client_sock:
+    def _loop(self) -> None:
+        while self.running and self._listen_sock is not None:
             try:
-                data = (json.dumps(msg) + "\n").encode("utf-8")
-                self._client_sock.sendall(data)
+                conn, _ = self._listen_sock.accept()
+            except socket.timeout:
+                continue
             except OSError:
-                pass
+                break
+            conn.settimeout(0.1)
+            self._handle_client(conn)
 
-    def close_client(self) -> None:
-        if self._client_sock:
-            try:
-                self._client_sock.close()
-            except OSError:
-                pass
-            self._client_sock = None
-
-    def _serve(self) -> None:
-        try:
-            conn, _ = self._server_sock.accept()
-        except (OSError, socket.timeout):
-            return
-
-        self._client_sock = conn
-        conn.settimeout(0.5)
+    def _handle_client(self, conn: socket.socket) -> None:
         buf = b""
-
-        while self._running:
-            try:
-                chunk = conn.recv(4096)
+        try:
+            while self.running:
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
                 if not chunk:
                     break
                 buf += chunk
                 while b"\n" in buf:
-                    idx = buf.index(b"\n")
-                    line = buf[:idx].decode("utf-8", errors="replace")
-                    buf = buf[idx + 1:]
-                    self._handle_line(line)
-            except socket.timeout:
-                self._check_heartbeat()
-                continue
-            except OSError:
-                break
+                    raw, buf = buf.split(b"\n", 1)
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    with self.lock:
+                        self.received.append(msg)
+                    mtype = msg.get("type", "")
+                    seq = msg.get("sequence", 0)
+                    sid = msg.get("session_id", "")
 
-    def _handle_line(self, line: str) -> None:
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            self.send_to_client({"type": "error", "payload": {"reason": "invalid JSON"}})
-            return
+                    if self.disconnect_on_type == mtype:
+                        conn.close()
+                        return
 
-        with self._lock:
-            self.received_messages.append(msg)
+                    if self.drop_acks and mtype != "session.hello":
+                        continue
 
-        msg_type = msg.get("type", "")
+                    if self.delay_ack_s > 0 and mtype != "session.hello":
+                        time.sleep(self.delay_ack_s)
 
-        if msg_type == "session.hello":
-            sid = msg.get("session_id", str(uuid.uuid4()))
-            if self._active_session_id is not None:
-                self.send_to_client({
-                    "type": "session.reject",
-                    "session_id": sid,
-                    "payload": {"reason": "session already active"},
-                })
-                return
+                    if mtype == "session.hello":
+                        self.active_session_id = sid
+                        self.session_state = "SESSION_READY_PAUSED"
+                        ready = {
+                            "protocol_version": 1,
+                            "session_id": sid,
+                            "sequence": seq,
+                            "type": "session.ready",
+                            "payload": {
+                                "ok": True,
+                                "status": "SUCCESS",
+                                "protocol_version": 1,
+                                "session_id": sid,
+                                "backend": "MockBackend",
+                                "backend_ready": self.backend_ready,
+                                "session_state": self.session_state,
+                                "paused": True,
+                                "capabilities": {
+                                    "pointer_move": self.backend_ready,
+                                    "left_button": self.backend_ready,
+                                    "right_button": self.backend_ready,
+                                    "middle_button": self.backend_ready,
+                                    "vertical_scroll": self.backend_ready,
+                                    "horizontal_scroll": self.backend_ready,
+                                    "keyboard_input": self.backend_ready,
+                                    "cursor_position_readback": True,
+                                    "global_physical_input_monitor": False,
+                                    "emergency_hotkey": False,
+                                    "multi_display_geometry": True,
+                                },
+                                "permissions": {
+                                    "input_control": "granted" if self.backend_ready else "denied"
+                                },
+                                "error": "" if self.backend_ready else "Mock permission denied",
+                            },
+                        }
+                        conn.sendall((json.dumps(ready) + "\n").encode("utf-8"))
+                        if self.displays:
+                            dinfo = {
+                                "protocol_version": 1,
+                                "session_id": sid,
+                                "sequence": seq,
+                                "type": "display.info",
+                                "payload": {
+                                    "ok": True,
+                                    "status": "SUCCESS",
+                                    "displays": self.displays,
+                                },
+                            }
+                            conn.sendall((json.dumps(dinfo) + "\n").encode("utf-8"))
+                        continue
 
-            self._active_session_id = sid
-            self._last_hb = time.monotonic()
+                    if mtype == "control.resume":
+                        if not self.backend_ready:
+                            resp = self._status_msg(sid, seq, mtype, "PERMISSION_DENIED", "Denied")
+                        else:
+                            self.session_state = "SESSION_ACTIVE"
+                            resp = self._status_msg(sid, seq, mtype, "SUCCESS", "")
+                        conn.sendall(resp)
+                        continue
 
-            if self._auto_ready:
-                if self._send_display_info:
-                    self.send_to_client({
-                        "type": "display.info",
-                        "payload": {"displays": [
-                            {"id": "primary", "width": self._display_w,
-                             "height": self._display_h, "origin_x": 0, "origin_y": 0}
-                        ]},
-                    })
-                self.send_to_client({
-                    "type": "session.ready",
-                    "session_id": sid,
-                    "payload": {"backend": "FakeBackend"},
-                })
+                    if mtype == "control.pause":
+                        self.session_state = "SESSION_READY_PAUSED"
+                        conn.sendall(self._status_msg(sid, seq, mtype, "SUCCESS", ""))
+                        continue
 
-        elif msg_type == "health.heartbeat":
-            self._last_hb = time.monotonic()
-            self.send_to_client({"type": "health.status", "payload": {"ok": True}})
+                    if mtype == "display.query":
+                        dinfo = {
+                            "protocol_version": 1,
+                            "session_id": sid,
+                            "sequence": seq,
+                            "type": "display.info",
+                            "payload": {
+                                "ok": bool(self.displays),
+                                "status": "SUCCESS" if self.displays else "BACKEND_FAILURE",
+                                "displays": self.displays,
+                            },
+                        }
+                        conn.sendall((json.dumps(dinfo) + "\n").encode("utf-8"))
+                        continue
 
-        elif msg_type in ("pointer.move", "button.set", "scroll", "key.chord",
-                          "input.release_all", "control.pause", "control.resume"):
-            self.send_to_client({
-                "type": "ack",
-                "payload": {"seq": msg.get("sequence", 0)},
-            })
-        else:
-            self.send_to_client({
-                "type": "error",
-                "payload": {"reason": f"unknown type: {msg_type}"},
-            })
+                    if mtype == "cursor.query":
+                        cinfo = {
+                            "protocol_version": 1,
+                            "session_id": sid,
+                            "sequence": seq,
+                            "type": "cursor.info",
+                            "payload": {
+                                "ok": True,
+                                "status": "SUCCESS",
+                                "display_id": self.cursor_display,
+                                "x": self.cursor_nx,
+                                "y": self.cursor_ny,
+                                "pixel_x": self.cursor_nx * 1919.0,
+                                "pixel_y": self.cursor_ny * 1079.0,
+                                "timestamp_ms": int(time.time() * 1000),
+                                "coordinate_space": "normalized",
+                                "fresh": True,
+                                "age_ms": 0,
+                            },
+                        }
+                        conn.sendall((json.dumps(cinfo) + "\n").encode("utf-8"))
+                        continue
 
-    def _check_heartbeat(self) -> None:
-        if self._active_session_id is None:
-            return
-        if (time.monotonic() - self._last_hb > self._hb_timeout_s
-                and self._release_all_on_timeout):
-            self.release_all_called = True
-            self.close_client()
-            self._active_session_id = None
+                    if self.force_error_status is not None:
+                        conn.sendall(
+                            self._status_msg(sid, seq, mtype, self.force_error_status, "Forced error")
+                        )
+                        continue
 
-    def message_count_of_type(self, msg_type: str) -> int:
-        with self._lock:
-            return sum(1 for m in self.received_messages if m.get("type") == msg_type)
+                    if mtype in ("pointer.move", "button.set", "scroll", "key.chord", "key.set"):
+                        if self.session_state != "SESSION_ACTIVE":
+                            conn.sendall(self._status_msg(sid, seq, mtype, "PAUSED", "Session paused"))
+                            continue
+                        if mtype == "pointer.move":
+                            p = msg.get("payload", {})
+                            self.cursor_nx = float(p.get("x", 0.5))
+                            self.cursor_ny = float(p.get("y", 0.5))
+                            self.cursor_display = str(p.get("display_id", "primary"))
 
-    def wait_for_message_type(self, msg_type: str, timeout: float = 5.0) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.message_count_of_type(msg_type) > 0:
-                return True
-            time.sleep(0.05)
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Client factory
-# ---------------------------------------------------------------------------
-
-def make_client(server: MockEngineServer) -> InputClient:
-    """Create an InputClient patched to connect to the mock server."""
-    client = InputClient.__new__(InputClient)
-    InputClient.__init__(client)
-
-    if _USE_TCP_MOCK:
-        # Patch to use TCP
-        original_connect = client.connect
-
-        def _tcp_connect(timeout: float = 10.0) -> bool:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
+                    conn.sendall(self._status_msg(sid, seq, mtype, "SUCCESS", ""))
+        except Exception:
+            pass
+        finally:
             try:
-                sock.connect((server._tcp_host, server._tcp_port))
-                sock.settimeout(None)
-            except OSError as e:
-                sock.close()
-                import logging
-                logging.getLogger("gestureflow.input_client").error(
-                    "TCP mock connect failed: %s", e)
-                return False
+                conn.close()
+            except Exception:
+                pass
 
-            with client._lock:
-                client._sock = sock
-                client._connected = True
-                client._sequence = 0
-                client._read_buf = b""
-
-            import logging
-            logging.getLogger("gestureflow.input_client").info(
-                "TCP mock transport connected (session=%s)", client._session_id)
-
-            ok = client._send_message("session.hello", {
-                "client": "python-interaction-layer",
-                "protocol_version": PROTOCOL_VERSION,
-            })
-            if not ok:
-                client._close_socket()
-                return False
-
-            if not client._wait_for_session_ready(timeout=client.SESSION_READY_TIMEOUT):
-                client._close_socket()
-                return False
-
-            client._start_heartbeat()
-            return True
-
-        client.connect = _tcp_connect  # type: ignore[method-assign]
-    else:
-        client._pipe_path = server.endpoint
-
-    return client
+    def _status_msg(self, sid: str, seq: int, req_type: str, status: str, err: str) -> bytes:
+        ok = status == "SUCCESS"
+        env = {
+            "protocol_version": 1,
+            "session_id": sid,
+            "sequence": seq,
+            "type": "ack" if ok else "error",
+            "payload": {
+                "ok": ok,
+                "status": status,
+                "request_type": req_type,
+                "session_state": self.session_state,
+                "error": err,
+                "message": err,
+            },
+        }
+        return (json.dumps(env) + "\n").encode("utf-8")
 
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+def _make_temp_sock_path() -> str:
+    uid = os.geteuid() if hasattr(os, "geteuid") else 0
+    base = f"/tmp/glide-unit-{uid}-{os.getpid()}"
+    os.makedirs(base, exist_ok=True)
+    os.chmod(base, 0o700)
+    return os.path.join(base, f"mock-{time.monotonic_ns()}.sock")
 
-@pytest.fixture
-def server() -> MockEngineServer:
-    srv = MockEngineServer()
+
+def test_continuous_pointer_movement_and_concurrent_heartbeat():
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
     srv.start()
-    yield srv
-    srv.stop()
+    client = InputClient(endpoint=sock_path, heartbeat_interval=0.05)
+    try:
+        assert client.connect(timeout=2.0) is True
+        assert client.paused is True
+        assert client.session_state == "SESSION_READY_PAUSED"
+
+        # Before resume, move must be rejected with PAUSED
+        assert client.move(0.3, 0.4, wait=True) is False
+
+        # Explicit resume activates session
+        assert client.resume() is True
+        assert client.paused is False
+        assert client.session_state == "SESSION_ACTIVE"
+
+        # Send 50 moves concurrently from multiple threads while heartbeats run
+        errors: List[str] = []
+
+        def worker(tid: int) -> None:
+            for i in range(15):
+                nx = (tid * 15 + i) / 60.0
+                if not client.move(min(1.0, nx), 0.5, wait=True):
+                    errors.append(f"move failed tid={tid} i={i}")
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(3)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        assert not errors
+        with srv.lock:
+            seqs = [m["sequence"] for m in srv.received]
+        assert seqs == sorted(seqs), "Wire sequence numbers must be strictly monotonic"
+        assert len(set(seqs)) == len(seqs), "No duplicate sequence numbers allowed"
+    finally:
+        client.disconnect()
+        srv.stop()
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
+def test_delayed_missing_and_negative_acknowledgements():
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, command_timeout=0.25, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0) is True
+        assert client.resume() is True
 
-class TestSessionHandshake:
-    def test_connect_returns_true(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        try:
-            assert client.connect(timeout=5.0) is True
-            assert client.connected
-        finally:
-            client.disconnect()
+        # 1. Delayed acknowledgement within timeout still completes
+        srv.delay_ack_s = 0.08
+        rec_delayed = client.send_command("pointer.move", {"display_id": "primary", "x": 0.2, "y": 0.2})
+        assert rec_delayed.state == DeliveryState.COMPLETED
+        srv.delay_ack_s = 0.0
 
-    def test_session_hello_sent(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        try:
-            client.connect(timeout=5.0)
-            assert server.wait_for_message_type("session.hello", timeout=3.0)
-        finally:
-            client.disconnect()
+        # 2. Negative acknowledgement: BACKEND_FAILURE -> DeliveryState.FAILED
+        srv.force_error_status = "BACKEND_FAILURE"
+        rec_fail = client.send_command("button.set", {"button": "left", "down": True})
+        assert rec_fail.state == DeliveryState.FAILED
+        assert rec_fail.status_code == "BACKEND_FAILURE"
 
-    def test_connect_fails_when_server_absent(self, tmp_path: Path) -> None:
-        # Server that is never started — connect must fail, not raise
-        dead = MockEngineServer(socket_path=str(tmp_path / "dead.sock"))
-        client = make_client(dead)
-        if _USE_TCP_MOCK:
-            # On TCP mock we can't easily test "server absent"; skip this case
-            pytest.skip("TCP mock cannot test absent server on Windows without AF_UNIX")
-        result = client.connect(timeout=0.5)
-        assert result is False
-        assert not client.connected
+        # 3. Negative acknowledgement: INVALID_REQUEST -> DeliveryState.REJECTED
+        srv.force_error_status = "INVALID_REQUEST"
+        rec_rej = client.send_command("key.chord", {"key": "Left", "modifiers": []})
+        assert rec_rej.state == DeliveryState.REJECTED
+        srv.force_error_status = None
 
-
-class TestDisplayGeometry:
-    def test_display_size_from_server(self) -> None:
-        srv = MockEngineServer(send_display_info=True, display_w=3840, display_h=2160)
-        srv.start()
-        try:
-            client = make_client(srv)
-            client.connect(timeout=5.0)
-            try:
-                w, h = client.display_size()
-                assert w == 3840, f"Expected 3840, got {w}"
-                assert h == 2160, f"Expected 2160, got {h}"
-            finally:
-                client.disconnect()
-        finally:
-            srv.stop()
-
-    def test_display_size_default_when_no_info(self) -> None:
-        srv = MockEngineServer(send_display_info=False)
-        srv.start()
-        try:
-            client = make_client(srv)
-            client.connect(timeout=5.0)
-            try:
-                w, h = client.display_size()
-                assert w == 1920
-                assert h == 1080
-            finally:
-                client.disconnect()
-        finally:
-            srv.stop()
+        # 4. Missing acknowledgement -> DeliveryState.TIMED_OUT
+        srv.drop_acks = True
+        rec_to = client.send_command("scroll", {"horizontal": 0.0, "vertical": 1.0}, timeout=0.15)
+        assert rec_to.state == DeliveryState.TIMED_OUT
+        srv.drop_acks = False
+    finally:
+        client.disconnect()
+        srv.stop()
 
 
-class TestCommandDelivery:
-    def test_move_delivered(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            assert client.move(0.5, 0.3) is True
-            assert server.wait_for_message_type("pointer.move", timeout=3.0)
-        finally:
-            client.disconnect()
+def test_queue_backpressure_coalesces_moves_without_dropping_release():
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, max_queue_size=8, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0) is True
+        assert client.resume() is True
 
-    def test_button_delivered(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            assert client.set_button(MouseButton.LEFT, True) is True
-            assert server.wait_for_message_type("button.set", timeout=3.0)
-        finally:
-            client.disconnect()
+        # Slow down server processing briefly so writer queue builds pressure
+        srv.delay_ack_s = 0.03
+        for i in range(40):
+            client.move(i / 40.0, 0.5, wait=False)
+        assert client.set_button(MouseButton.LEFT, True, wait=False) is True
+        assert client.set_button(MouseButton.LEFT, False, wait=False) is True
+        assert client.release_all(wait=True, timeout=3.0) is True
+        srv.delay_ack_s = 0.0
 
-    def test_scroll_delivered(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            assert client.scroll(0.0, 2.5) is True
-            assert server.wait_for_message_type("scroll", timeout=3.0)
-        finally:
-            client.disconnect()
-
-    def test_key_chord_delivered(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            assert client.key_chord("VolumeUp") is True
-            assert server.wait_for_message_type("key.chord", timeout=3.0)
-        finally:
-            client.disconnect()
-
-    def test_release_all_delivered(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            assert client.release_all() is True
-            assert server.wait_for_message_type("input.release_all", timeout=3.0)
-        finally:
-            client.disconnect()
-
-    def test_no_commands_before_connect(self) -> None:
-        srv = MockEngineServer()
-        srv.start()
-        try:
-            client = make_client(srv)
-            # NOT connected yet
-            result = client.move(0.5, 0.5)
-            assert result is False, "move() before connect() must return False"
-        finally:
-            srv.stop()
-
-    def test_move_rejects_out_of_range(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            assert client.move(1.5, 0.5) is False
-            assert client.move(0.5, -0.1) is False
-        finally:
-            client.disconnect()
+        assert client.coalesced_moves_count > 0, "Stale queued pointer.move commands should coalesce"
+        with srv.lock:
+            types = [m["type"] for m in srv.received]
+        assert "button.set" in types
+        assert "input.release_all" in types
+    finally:
+        client.disconnect()
+        srv.stop()
 
 
-class TestHeartbeat:
-    def test_heartbeat_sent_periodically(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        # Speed up heartbeat for testing
-        client.HEARTBEAT_INTERVAL = 0.3
-        client.connect(timeout=5.0)
-        try:
-            time.sleep(1.0)
-            count = server.message_count_of_type("health.heartbeat")
-            assert count >= 1, f"Expected at least 1 heartbeat, got {count}"
-        finally:
-            client.disconnect()
+def test_disconnect_and_safe_reconnection_never_replays_held_input():
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0) is True
+        first_session_id = client.session_id
+        assert client.resume() is True
+        assert client.set_button(MouseButton.LEFT, True) is True
+        assert "left" in client._buttons_down
+
+        # Simulate server-side disconnect during a command
+        srv.disconnect_on_type = "pointer.move"
+        assert client.move(0.6, 0.6, wait=True, timeout=0.5) is False
+        srv.disconnect_on_type = None
+
+        # Client must immediately mark disconnected and clear local held state
+        time.sleep(0.05)
+        assert client.connected is False
+        assert len(client._buttons_down) == 0
+
+        # Clear server log and reconnect
+        with srv.lock:
+            srv.received.clear()
+
+        assert client.reconnect(timeout=2.0) is True
+        second_session_id = client.session_id
+        assert second_session_id != first_session_id, "Reconnect must generate a new session_id"
+        assert client.paused is True, "Reconnect must start paused (no auto-resume)"
+        assert client.session_state == "SESSION_READY_PAUSED"
+
+        with srv.lock:
+            reconnect_types = [m["type"] for m in srv.received]
+        assert "button.set" not in reconnect_types, "Held button must NEVER be replayed on reconnect"
+    finally:
+        client.disconnect()
+        srv.stop()
 
 
-class TestHeartbeatTimeout:
-    def test_server_closes_on_timeout(self) -> None:
-        srv = MockEngineServer(
-            heartbeat_timeout_s=0.5,
-            release_all_on_timeout=True,
+def test_multi_display_cursor_readback_and_physical_override():
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.displays = [
+        {
+            "id": "primary",
+            "origin_x": 0.0,
+            "origin_y": 0.0,
+            "width": 1920.0,
+            "height": 1080.0,
+            "scale_factor": 1.0,
+            "primary": True,
+        },
+        {
+            "id": "secondary",
+            "origin_x": 1920.0,
+            "origin_y": 0.0,
+            "width": 2560.0,
+            "height": 1440.0,
+            "scale_factor": 2.0,
+            "primary": False,
+        },
+    ]
+    srv.start()
+    client = InputClient(endpoint=sock_path, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0) is True
+        assert client.resume() is True
+
+        adapter = IpcMouseAdapter(ipc_client=client, cursor_poll_interval_s=0.0, wait_for_move_ack=True)
+        adapter.AUTOMATED_MOVE_GRACE_S = 0.0
+        assert adapter.has_valid_geometry is True
+        assert adapter.screen_size == (1920 + 2560, 1440)
+
+        # Move to secondary display pixel coordinate (x=3200, y=720)
+        pos = adapter.move_to(3200, 720)
+        assert pos == (3200, 720)
+        assert srv.cursor_display == "secondary"
+
+        # Test physical mouse override in HybridOrchestrator
+        orch = HybridOrchestrator(mouse=adapter)
+        orch.mouse.mouse_down("left")
+
+        # Simulate external physical cursor movement on the OS side
+        srv.cursor_display = "primary"
+        srv.cursor_nx = 0.1
+        srv.cursor_ny = 0.1
+
+        lms = make_hand_landmarks((340.0, 240.0), d_index_palm=0.20)
+        info = orch.step_frame(TrackerFrame(None, 640, 480, 10.0, hand_landmarks=lms))
+        assert info["mode"] == "MOUSE_OVERRIDE"
+        assert client.paused is True, "Physical override must pause automated native input"
+
+        # After override interval expires, automation resumes cleanly
+        info_after = orch.step_frame(
+            TrackerFrame(None, 640, 480, 10.0 + HybridOrchestrator.MOUSE_OVERRIDE_HOLD_S + 0.1, hand_landmarks=lms)
         )
-        srv.start()
-        try:
-            client = make_client(srv)
-            client.HEARTBEAT_INTERVAL = 9999.0  # disable heartbeat
-            client.connect(timeout=5.0)
-
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                if srv.release_all_called:
-                    break
-                time.sleep(0.1)
-
-            assert srv.release_all_called, "Server must close conn after heartbeat timeout"
-        finally:
-            srv.stop()
+        assert info_after["mode"] != "MOUSE_OVERRIDE"
+        assert client.paused is False
+    finally:
+        client.disconnect()
+        srv.stop()
 
 
-class TestDisconnectSafety:
-    def test_release_all_sent_on_disconnect(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        client.set_button(MouseButton.LEFT, True)
-        time.sleep(0.2)  # ensure button.set is fully received first
-        client.disconnect()  # must send release_all before closing socket
+def test_production_vs_vision_only_startup_modes():
+    # Vision-only mode explicitly requested works without an engine
+    orch_vo = HybridOrchestrator(vision_only=True)
+    assert isinstance(orch_vo.mouse, _VisionOnlyMouseAdapter)
+    orch_vo.close()
 
-        assert server.wait_for_message_type("input.release_all", timeout=3.0), \
-            "release_all must be sent during disconnect"
-
-    def test_server_closes_unexpectedly(self, server: MockEngineServer) -> None:
-        """
-        After the server-side socket is force-closed, the client must eventually
-        detect the broken connection on the next send (no uncaught exception).
-        This test is best-effort: TCP's SO_LINGER behaviour means the send
-        may appear to succeed from the Python side before the OS delivers the
-        RST. We verify at least that no exception is raised.
-        """
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        server.close_client()
-        time.sleep(0.5)
-
-        # Attempt several sends; at least one should either return False
-        # or the client should mark itself disconnected.
-        disconnected = False
-        for _ in range(5):
-            result = client.move(0.5, 0.5)
-            if result is False or not client.connected:
-                disconnected = True
-                break
-            time.sleep(0.2)
-
-        # Cleanup regardless
-        client._stopped = True
-        client._close_socket()
-
-        # On Unix the disconnect is always detected immediately.
-        # On Windows/TCP it may take a round-trip; mark as xfail if not detected.
-        if not disconnected and _USE_TCP_MOCK:
-            pytest.xfail(
-                "TCP mock: RST not yet delivered by OS within test window. "
-                "This is a platform timing issue, not a code defect."
-            )
-        assert disconnected, "Client must eventually detect server-side disconnect"
-
-
-class TestProtocolValidation:
-    def test_protocol_version_correct(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            client.move(0.3, 0.7)
-            time.sleep(0.2)
-            moves = [m for m in server.received_messages if m.get("type") == "pointer.move"]
-            assert moves, "At least one pointer.move must be received"
-            assert moves[0].get("protocol_version") == PROTOCOL_VERSION
-        finally:
-            client.disconnect()
-
-    def test_sequence_numbers_monotonic(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            for _ in range(3):
-                client.move(0.5, 0.5)
-            time.sleep(0.3)
-            moves = [m for m in server.received_messages if m.get("type") == "pointer.move"]
-            seqs = [m.get("sequence", 0) for m in moves]
-            assert seqs == sorted(seqs), "Sequences must be monotonically increasing"
-            assert len(set(seqs)) == len(seqs), "Sequences must be unique"
-        finally:
-            client.disconnect()
-
-    def test_second_session_rejected(self) -> None:
-        srv = MockEngineServer()
-        srv.start()
-        try:
-            client = make_client(srv)
-            client.connect(timeout=5.0)
-            time.sleep(0.2)
-
-            # Inject a second hello with a different session_id
-            second_hello = {
-                "protocol_version": 1,
-                "session_id": str(uuid.uuid4()),
-                "sequence": 1,
-                "type": "session.hello",
-                "payload": {"client": "intruder", "protocol_version": 1},
-            }
-            srv._handle_line(json.dumps(second_hello))
-            time.sleep(0.1)
-
-            # The server must still have the original session active
-            assert srv._active_session_id == client._session_id
-        finally:
-            client.disconnect()
-            srv.stop()
-
-    def test_oversized_message_rejected_client_side(self, server: MockEngineServer) -> None:
-        client = make_client(server)
-        client.connect(timeout=5.0)
-        try:
-            # Craft a message that exceeds MAX_MESSAGE_BYTES
-            result = client._send_message("control.pause", {"data": "x" * 9000})
-            assert result is False, "Oversized message must be rejected client-side"
-        finally:
-            client.disconnect()
+    # Production mode fails fast when IPC endpoint is unavailable
+    old_ep = os.environ.get("GLIDE_IPC_ENDPOINT")
+    os.environ["GLIDE_IPC_ENDPOINT"] = "/tmp/nonexistent-glide-dir-xyz/no.sock"
+    try:
+        with pytest.raises(RuntimeError):
+            HybridOrchestrator(vision_only=False)
+    finally:
+        if old_ep is None:
+            os.environ.pop("GLIDE_IPC_ENDPOINT", None)
+        else:
+            os.environ["GLIDE_IPC_ENDPOINT"] = old_ep

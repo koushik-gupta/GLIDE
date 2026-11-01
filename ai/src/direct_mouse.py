@@ -1,15 +1,3 @@
-﻿# =============================================================================
-# LEGACY DEV TOOL - NOT USED IN PRODUCTION
-# =============================================================================
-# This file controls the mouse via Win32 ctypes and was the original
-# implementation before the C++ native input engine was introduced.
-#
-# In production, ALL pointer and key injection is handled exclusively by:
-#   ai/src/main_hybrid.py -> IpcMouseAdapter -> InputClient -> C++ engine -> OS
-#
-# This file is preserved as a historical reference and for standalone debugging.
-# DO NOT import or use Win32Mouse from production code paths.
-# =============================================================================
 """
 GestureFlow - Direct Mouse Control v4
 ======================================
@@ -19,21 +7,21 @@ v4: Velocity-Adaptive Smoothing + Eye+Hand Hybrid Architecture
 --------------------------------------------------------------
 
 PROBLEM SOLVED: Speed vs Stability tradeoff
-  High speed â†’ jittery (tremor amplified).
-  Low speed  â†’ requires large hand movements (fatigue).
+  High speed → jittery (tremor amplified).
+  Low speed  → requires large hand movements (fatigue).
 
 FIX: Velocity-Adaptive Alpha
   The smoothing factor (alpha) is NOT fixed.
-  - When your hand is nearly still (small delta) â†’ high smoothing â†’ stable cursor
-  - When your hand sweeps fast (large delta)     â†’ low smoothing  â†’ responsive
+  - When your hand is nearly still (small delta) → high smoothing → stable cursor
+  - When your hand sweeps fast (large delta)     → low smoothing  → responsive
   Formula: alpha = clamp(min_alpha + speed_factor * |velocity|, min_alpha, max_alpha)
   This is how real gaming mice work (acceleration curve, but inverted for smoothing).
 
-ARCHITECTURE: Eye+Hand Hybrid (Phase 2 â€” see EYE_TRACKING block below)
+ARCHITECTURE: Eye+Hand Hybrid (Phase 2 — see EYE_TRACKING block below)
   Inspired by Apple Vision Pro:
-  - Eye gaze  â†’ COARSE positioning (large screen traversal, zero hand movement)
-  - Hand delta â†’ FINE positioning  (precision adjustment within gaze region)
-  - Pinch      â†’ Click
+  - Eye gaze  → COARSE positioning (large screen traversal, zero hand movement)
+  - Hand delta → FINE positioning  (precision adjustment within gaze region)
+  - Pinch      → Click
   Result: hand barely needs to move at all. Fatigue eliminated.
   Eye tracking uses MediaPipe FaceMesh iris landmarks (no extra hardware).
 
@@ -42,11 +30,11 @@ GHOST-PINCH FIX (from v2):
   Two-stage pinch: APPROACHING state freezes cursor before click fires.
 
 Gestures:
-  - Open hand / any fingers up â†’ cursor moves (delta * adaptive speed)
-  - Approaching pinch (pd<0.42) â†’ cursor FREEZES (no ghost drop)
-  - Full pinch (pd<0.28)        â†’ left click / hold
-  - Fist (5 frames)             â†’ pause
-  - Q in window                 â†’ quit
+  - Open hand / any fingers up → cursor moves (delta * adaptive speed)
+  - Approaching pinch (pd<0.42) → cursor FREEZES (no ghost drop)
+  - Full pinch (pd<0.28)        → left click / hold
+  - Fist (5 frames)             → pause
+  - Q in window                 → quit
 
 Run:
   .venv\\Scripts\\python.exe ai\\src\\direct_mouse.py [--speed 5.0]
@@ -82,10 +70,10 @@ log = logging.getLogger("gestureflow.direct")
 logging.getLogger("mediapipe").setLevel(logging.ERROR)
 logging.getLogger("absl").setLevel(logging.ERROR)
 
-# â”€â”€ Win32 â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-user32   = ctypes.windll.user32
-SCREEN_W = user32.GetSystemMetrics(0)
-SCREEN_H = user32.GetSystemMetrics(1)
+# ── Win32 (isolated for standalone Windows dev tool only; never used in production) ──
+user32   = getattr(ctypes, "windll", None).user32 if hasattr(ctypes, "windll") else None
+SCREEN_W = user32.GetSystemMetrics(0) if user32 is not None else 1920
+SCREEN_H = user32.GetSystemMetrics(1) if user32 is not None else 1080
 
 MOUSEEVENTF_MOVE     = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -113,7 +101,7 @@ def click_down():
 def click_up():
     user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
-# â”€â”€ Geometry â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Geometry ──────────────────────────────────────────────────────────────────
 def dist2d(a, b) -> float:
     return math.sqrt((a.x - b.x)**2 + (a.y - b.y)**2)
 
@@ -123,12 +111,12 @@ def palm_size(lm) -> float:
 def finger_up(lm, tip, pip) -> bool:
     return lm[tip].y < lm[pip].y
 
-# â”€â”€ Velocity-Adaptive Smoother â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Velocity-Adaptive Smoother ────────────────────────────────────────────────
 class AdaptiveSmoother:
     """
     Smoothing factor adapts to movement speed:
-      - Tiny hand tremor  â†’ heavy smoothing (alpha near min_alpha) â†’ stable
-      - Fast deliberate sweep â†’ light smoothing (alpha near max_alpha) â†’ responsive
+      - Tiny hand tremor  → heavy smoothing (alpha near min_alpha) → stable
+      - Fast deliberate sweep → light smoothing (alpha near max_alpha) → responsive
 
     This eliminates the speed-vs-stability tradeoff of a fixed alpha.
     The 'sensitivity' parameter controls how quickly alpha ramps up with velocity.
@@ -146,7 +134,7 @@ class AdaptiveSmoother:
         """Feed raw pixel-delta. Returns smoothed (dx, dy)."""
         # Velocity magnitude in pixels
         velocity = math.sqrt(raw_dx**2 + raw_dy**2)
-        # Ramp alpha: 0 velocity â†’ min_alpha, large velocity â†’ max_alpha
+        # Ramp alpha: 0 velocity → min_alpha, large velocity → max_alpha
         alpha = self.min_alpha + self.sensitivity * velocity / (
             self.sensitivity * velocity + 100.0  # Softplus-style ramp
         ) * (self.max_alpha - self.min_alpha)
@@ -162,14 +150,14 @@ class AdaptiveSmoother:
     def reset(self):
         self.sx = self.sy = None
 
-# â”€â”€ Gesture States â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Gesture States ────────────────────────────────────────────────────────────
 STATE_TRACKING = "TRACKING"
 STATE_APPROACH = "APPROACHING"
 STATE_PINCH    = "PINCH-CLICK"
 STATE_FIST     = "FIST-PAUSED"
 STATE_NO_HAND  = "No Hand"
 
-# â”€â”€ Main â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     import argparse
     p = argparse.ArgumentParser(description="GestureFlow v4 - Adaptive cursor control")
@@ -252,7 +240,7 @@ def main():
 
             state = new_state
 
-            # Anchor = INDEX_MCP (knuckle) â€” immune to finger bending
+            # Anchor = INDEX_MCP (knuckle) — immune to finger bending
             ax = lm[INDEX_MCP].x
             ay = lm[INDEX_MCP].y
 
@@ -328,4 +316,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
