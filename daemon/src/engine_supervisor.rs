@@ -1949,8 +1949,19 @@ for line in sys.stdin:
         // within the requested bound rather than hanging indefinitely.
         use std::os::unix::net::UnixListener;
 
-        let root = make_temp_dir("stalled-ipc");
-        let sock_path = root.join("stalled.sock");
+        // Keep the AF_UNIX path comfortably below macOS sockaddr_un::sun_path
+        // limits. macOS temp_dir() may be a long /var/folders/... path, which
+        // makes an otherwise valid short socket filename fail at bind().
+        let root = PathBuf::from(format!(
+            "/tmp/glide-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let sock_path = root.join("s.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let server_thread = thread::spawn(move || {
