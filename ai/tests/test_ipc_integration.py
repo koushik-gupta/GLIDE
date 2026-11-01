@@ -538,7 +538,12 @@ def test_production_vs_vision_only_startup_modes():
 
     # Production mode fails fast when IPC endpoint is unavailable
     old_ep = os.environ.get("GLIDE_IPC_ENDPOINT")
-    os.environ["GLIDE_IPC_ENDPOINT"] = "/tmp/nonexistent-glide-dir-xyz/no.sock"
+    if sys.platform == "win32":
+        # Windows IPC endpoints are named pipes, not POSIX filesystem paths.
+        missing_endpoint = rf"\\.\pipe\glide-nonexistent-{os.getpid()}-{threading.get_ident()}"
+    else:
+        missing_endpoint = "/tmp/nonexistent-glide-dir-xyz/no.sock"
+    os.environ["GLIDE_IPC_ENDPOINT"] = missing_endpoint
     try:
         with pytest.raises(RuntimeError):
             HybridOrchestrator(vision_only=False)
