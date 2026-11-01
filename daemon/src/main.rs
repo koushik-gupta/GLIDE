@@ -1,4 +1,4 @@
-//! GestureFlow Daemon — Entry Point
+﻿//! GestureFlow Daemon â€” Entry Point
 //!
 //! This daemon is responsible for:
 //!   1. System tray icon (the app's real entry point)
@@ -12,13 +12,13 @@
 //! The two halves of this process have opposite requirements, so the process
 //! starts them on opposite threads:
 //!
-//!   · tokio (the API server, and later engine supervision) wants an async
+//!   Â· tokio (the API server, and later engine supervision) wants an async
 //!     runtime and does not care which thread it lives on;
-//!   · Win32 requires the thread that creates a window to pump that window's
+//!   Â· Win32 requires the thread that creates a window to pump that window's
 //!     message loop, and the tray icon shares the same rule.
 //!
-//! So the async runtime goes on a worker thread and the UI — tray plus WebView2
-//! window — owns the main thread. Getting this backwards produces the classic
+//! So the async runtime goes on a worker thread and the UI â€” tray plus WebView2
+//! window â€” owns the main thread. Getting this backwards produces the classic
 //! "window opens and never responds" bug, because the message loop is starved
 //! by the runtime.
 //!
@@ -31,6 +31,7 @@
 
 mod autostart;
 mod config;
+mod engine_supervisor;
 mod ipc;
 mod ui_host;
 
@@ -41,6 +42,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::AppConfig;
+use crate::engine_supervisor::{resolve_engine_path, EngineProcess, PythonWorker, run_supervisor};
 
 /// Hide the console window attached to this process, if any.
 ///
@@ -65,7 +67,7 @@ fn hide_console() {
 fn hide_console() {}
 
 fn main() -> Result<()> {
-    // ── Logging ───────────────────────────────────────────────────────────────
+    // â”€â”€ Logging â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -87,11 +89,11 @@ fn main() -> Result<()> {
         if start_hidden { "tray" } else { "interactive" }
     );
 
-    // ── Config ────────────────────────────────────────────────────────────────
+    // â”€â”€ Config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     let config = Arc::new(RwLock::new(AppConfig::load_or_default()));
     info!("Config loaded.");
 
-    // ── Async half, on its own thread ─────────────────────────────────────────
+    // â”€â”€ Async half, on its own thread â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     let api_config = Arc::clone(&config);
     let runtime_thread = std::thread::Builder::new()
         .name("gestureflow-runtime".into())
@@ -112,6 +114,43 @@ fn main() -> Result<()> {
 
                 info!("Settings API server started on http://127.0.0.1:{port}");
 
+                // --- Engine supervisor ---
+                // Start C++ engine then Python worker.
+                // If either fails, input is disabled but the daemon keeps running.
+                match resolve_engine_path() {
+                    Err(e) => error!(
+                        "Cannot locate C++ engine: {}. Input disabled. Set GLIDE_ENGINE_PATH.",
+                        e
+                    ),
+                    Ok(engine_path) => match EngineProcess::start(&engine_path).await {
+                        Err(e) => error!("Failed to start C++ engine: {}. Input disabled.", e),
+                        Ok(engine) => {
+                            let python_exe = std::env::var("GLIDE_PYTHON_EXE")
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|_| std::path::PathBuf::from(
+                                    if cfg!(windows) { "python.exe" } else { "python3" }
+                                ));
+                            let script_path = std::env::var("GLIDE_WORKER_SCRIPT")
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|_| {
+                                    engine.engine_path()
+                                        .parent()
+                                        .unwrap_or(std::path::Path::new("."))
+                                        .join("../../ai/src/main_hybrid.py")
+                                });
+                            match PythonWorker::start(&python_exe, &script_path).await {
+                                Err(e) => {
+                                    error!("Failed to start Python worker: {}", e);
+                                    let _ = engine.stop().await;
+                                }
+                                Ok(worker) => {
+                                    tokio::spawn(run_supervisor(engine, worker));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Keep the runtime alive; the daemon ends when the tray says so.
                 tokio::signal::ctrl_c().await.ok();
                 Ok(())
@@ -119,7 +158,7 @@ fn main() -> Result<()> {
         })
         .expect("failed to spawn the runtime thread");
 
-    // ── UI half, on the main thread ───────────────────────────────────────────
+    // â”€â”€ UI half, on the main thread â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     info!("Starting tray and settings window...");
     ui_host::run(Arc::clone(&config), !start_hidden)?;
 

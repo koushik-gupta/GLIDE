@@ -60,6 +60,7 @@ public:
     void route_move(const platform::PointerTarget& target);
     void route_button(platform::MouseButton btn, bool down);
     void route_scroll(double horizontal, double vertical);
+    void route_key(const platform::KeyAction& action);
 
     void set_sensitivity(float sensitivity);
     void set_enabled(bool enabled);

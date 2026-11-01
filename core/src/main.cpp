@@ -96,6 +96,12 @@ int main() {
         router.route(event);
     };
 
+    // Release-all path: triggered on client disconnect or heartbeat timeout
+    cbs.on_release_all = [&router]() {
+        router.set_enabled(false);
+        router.set_enabled(true);
+    };
+
     // New versioned message path
     cbs.on_message = [&router](const gestureflow::protocol::MessageEnvelope& env) {
         using Type = gestureflow::protocol::MessageType;
@@ -119,6 +125,35 @@ int main() {
             case Type::Scroll:
                 router.route_scroll(env.scroll.horizontal, env.scroll.vertical);
                 break;
+            case Type::KeyChord: {
+                using namespace gestureflow::platform;
+                // Map string key names to SemanticKey
+                auto parse_key = [](const std::string& s) -> SemanticKey {
+                    if (s == "VirtualDesktopNext") return SemanticKey::VirtualDesktopNext;
+                    if (s == "VirtualDesktopPrev") return SemanticKey::VirtualDesktopPrev;
+                    if (s == "WindowSwitcher")     return SemanticKey::WindowSwitcher;
+                    if (s == "ShowDesktop")        return SemanticKey::ShowDesktop;
+                    if (s == "TaskView")           return SemanticKey::TaskView;
+                    if (s == "WindowClose")        return SemanticKey::WindowClose;
+                    if (s == "Screenshot")         return SemanticKey::Screenshot;
+                    if (s == "VolumeUp")           return SemanticKey::VolumeUp;
+                    if (s == "VolumeDown")         return SemanticKey::VolumeDown;
+                    if (s == "VolumeMute")         return SemanticKey::VolumeMute;
+                    if (s == "MediaPlayPause")     return SemanticKey::MediaPlayPause;
+                    if (s == "MediaNext")          return SemanticKey::MediaNext;
+                    if (s == "MediaPrev")          return SemanticKey::MediaPrev;
+                    return SemanticKey::Escape; // safe fallback
+                };
+                KeyAction ka{};
+                ka.key  = parse_key(env.key_chord.key);
+                ka.down = true;
+                // Modifiers
+                for (const auto& ms : env.key_chord.modifiers) {
+                    ka.modifiers.push_back(parse_key(ms));
+                }
+                router.route_key(ka);
+                break;
+            }
             case Type::InputReleaseAll:
                 router.set_enabled(false);
                 router.set_enabled(true);
@@ -136,46 +171,11 @@ int main() {
         }
     };
 
-    // Start with primary transport; fall back to TCP if primary fails
-    gestureflow::pipeline::IpcServer ipc_server(cbs, false);
+    gestureflow::pipeline::IpcServer ipc_server(cbs);
     if (!ipc_server.start()) {
-        // Primary failed — try legacy TCP
-        gestureflow::pipeline::IpcServer tcp_server(cbs, true);
-        if (!tcp_server.start()) {
-            std::cerr << "[GestureFlow Engine] Failed to start any IPC server.\n";
-            router.set_enabled(false);
-            return 1;
-        }
-        std::cout << "[GestureFlow Engine] IPC endpoint: " << tcp_server.endpoint() << "\n";
-
-        // Run on TCP server
-        std::cout << "[GestureFlow Engine] Ready (legacy TCP mode).\n";
-        while (g_running.load()) {
-#if defined(_WIN32)
-            MSG msg{};
-            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) { g_running.store(false); break; }
-                if (msg.message == WM_HOTKEY) {
-                    if (msg.wParam == HOTKEY_PAUSE) {
-                        const bool was_enabled = router.is_enabled();
-                        router.set_enabled(!was_enabled);
-                        std::cout << "[GestureFlow Engine] "
-                                  << (router.is_enabled() ? "RESUMED" : "PAUSED") << "\n";
-                    } else if (msg.wParam == HOTKEY_STOP) {
-                        g_running.store(false); break;
-                    }
-                }
-            }
-            Sleep(10);
-#else
-            struct timespec ts{0, 10'000'000}; // 10ms
-            nanosleep(&ts, nullptr);
-#endif
-        }
-        std::cout << "[GestureFlow Engine] Shutting down (TCP mode)...\n";
+        std::cerr << "[GestureFlow Engine] Failed to start IPC server.\n";
         router.set_enabled(false);
-        tcp_server.stop();
-        return 0;
+        return 1;
     }
 
     std::cout << "[GestureFlow Engine] IPC endpoint: " << ipc_server.endpoint() << "\n";

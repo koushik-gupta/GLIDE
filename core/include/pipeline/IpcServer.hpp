@@ -2,12 +2,10 @@
  * @file pipeline/IpcServer.hpp
  * @brief Platform-neutral IPC server for versioned GestureFlow input messages.
  *
- * On Windows: uses a named pipe (\\.\pipe\gestureflow-input-<user>).
- * On macOS/Linux: uses a Unix-domain socket in a private per-user directory.
+ * Windows:      synchronous duplex named pipe, user-scoped SDDL security.
+ * macOS/Linux:  private Unix-domain socket (XDG_RUNTIME_DIR on Linux).
  *
- * Falls back to the legacy TCP socket for backwards compatibility when
- * use_legacy_tcp is set, so the old Python client continues to work.
- *
+ * NO TCP fallback in the production path.
  * NO OS-specific headers in this file.
  */
 
@@ -19,6 +17,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -27,29 +26,26 @@
 namespace gestureflow {
 namespace pipeline {
 
-/// Callbacks the IpcServer delivers to the engine.
+/// Callbacks delivered by IpcServer to the engine.
 struct IpcServerCallbacks {
     /// Called for a valid legacy GestureEvent (backwards compat).
     std::function<void(gesture::GestureEvent)> on_gesture_event;
     /// Called for a versioned envelope message.
     std::function<void(protocol::MessageEnvelope)> on_message;
+    /// Called when a client disconnects or heartbeat times out.
+    /// The engine must call release_all() in this callback.
+    std::function<void()> on_release_all;
 };
 
 class IpcServer {
 public:
-    static constexpr int         DEFAULT_TCP_PORT    = 7878;
-    static constexpr std::size_t MAX_MESSAGE_BYTES   = 8192;
-    static constexpr long        POLL_INTERVAL_MS    = 200;
-    static constexpr const char* PIPE_NAME_PREFIX    = "\\\\.\\pipe\\gestureflow-input-";
-    static constexpr const char* UNIX_SOCKET_PREFIX  = "/tmp/gestureflow-input-";
+    static constexpr std::size_t MAX_MESSAGE_BYTES    = 8192;
+    static constexpr long        POLL_INTERVAL_MS     = 200;
+    static constexpr long        HEARTBEAT_TIMEOUT_MS = 5000;
+    static constexpr const char* PIPE_NAME_PREFIX     = "\\\\.\\pipe\\gestureflow-input-";
+    static constexpr const char* UNIX_SOCKET_PREFIX   = "/tmp/gestureflow-input-";
 
-    /// @param callbacks   Event and message delivery.
-    /// @param use_legacy_tcp  If true, fall back to TCP on 127.0.0.1:port.
-    explicit IpcServer(
-        IpcServerCallbacks callbacks,
-        bool use_legacy_tcp = false,
-        int  tcp_port       = DEFAULT_TCP_PORT
-    );
+    explicit IpcServer(IpcServerCallbacks callbacks, int /*reserved*/ = 0);
     ~IpcServer();
 
     IpcServer(const IpcServer&)            = delete;
@@ -58,8 +54,8 @@ public:
     bool start();
     void stop();
     bool is_running() const noexcept { return m_running.load(); }
+    bool session_active() const noexcept { return m_session_active.load(); }
 
-    /// Returns the IPC endpoint path or address for client connection.
     std::string endpoint() const { return m_endpoint; }
 
 private:
@@ -67,16 +63,20 @@ private:
     void handle_client_data(const char* buf, std::size_t len, std::string& accumulator,
                             std::string& session_id, int64_t& last_seq);
     void dispatch_message(const protocol::MessageEnvelope& env);
+    void send_response(const std::string& json_line);
 
-    IpcServerCallbacks   m_callbacks;
-    bool                 m_use_legacy_tcp;
-    int                  m_tcp_port;
-    std::string          m_endpoint;
-    std::thread          m_thread;
-    std::atomic<bool>    m_running{false};
+    IpcServerCallbacks      m_callbacks;
+    std::string             m_endpoint;
+    std::thread             m_thread;
+    std::thread             m_watchdog_thread;
+    std::atomic<bool>       m_running{false};
+    std::atomic<bool>       m_session_active{false};
+    std::atomic<int64_t>    m_last_heartbeat_ms{0};
 
-    // OS-specific socket handle storage (opaque void* to avoid OS headers here)
-    void* m_listen_handle = nullptr;
+    // OS-specific handles (opaque void* to avoid OS headers in this file)
+    void*                   m_listen_handle      = nullptr;
+    std::atomic<void*>      m_client_write_handle{nullptr};
+    std::mutex              m_write_mutex;
 };
 
 } // namespace pipeline

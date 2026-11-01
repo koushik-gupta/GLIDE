@@ -46,6 +46,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "1"
 
+# Used in engine_supervisor.rs for Unix signal delivery
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Used only to hide the console window when the daemon is started at login.
 # The executable keeps the console subsystem so that running it from a terminal
 # still prints logs; the boot entry hides the window it would otherwise open.

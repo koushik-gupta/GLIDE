@@ -2,15 +2,19 @@
 ai/src/input_client/client.py
 Versioned IPC client for the GLIDE native input engine.
 
-Architecture §7 requirements implemented here:
+Architecture A-7 requirements implemented here:
   - Named pipe (Windows) or Unix-domain socket (macOS/Linux) transport.
   - Versioned envelope: protocol_version, session_id, monotonic sequence.
   - Typed message payloads: pointer.move, button.set, scroll, key.chord,
     input.release_all, control.pause/resume, health.heartbeat.
+  - Session handshake: session.hello -> wait for session.ready (10 s timeout).
   - Connection lifecycle and recovery (reconnect on disconnect).
   - Explicit release_all on disconnect/shutdown.
   - Safe on lost connections (no silent drops of button-up events).
-  - Supports legacy TCP fallback for old C++ engine.
+
+NO TCP fallback in the production path.
+  pywin32 is REQUIRED on Windows. If unavailable the connection fails with
+  a clear error rather than silently continuing via TCP.
 
 Zero ctypes / OS-specific mouse or keyboard APIs anywhere in this file.
 """
@@ -20,13 +24,12 @@ import enum
 import json
 import logging
 import os
-import platform
 import socket
 import sys
 import threading
 import time
 import uuid
-from typing import Optional
+from typing import Optional, Tuple
 
 log = logging.getLogger("gestureflow.input_client")
 
@@ -40,12 +43,18 @@ class MouseButton(enum.Enum):
     MIDDLE = "middle"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 # Transport helpers
-# ─────────────────────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 
 def _get_pipe_path() -> str:
-    """Return the IPC endpoint path for the current OS."""
+    """Return the IPC endpoint path for the current OS.
+
+    Windows  : ``\\\\.\\pipe\\gestureflow-input-<username>``
+    Linux    : ``$XDG_RUNTIME_DIR/gestureflow-input.sock``
+              (fallback ``/tmp/gestureflow-input-<uid>.sock``)
+    macOS    : ``/tmp/gestureflow-input-<uid>.sock``
+    """
     if sys.platform == "win32":
         import ctypes
         username_buf = ctypes.create_unicode_buffer(256)
@@ -53,23 +62,29 @@ def _get_pipe_path() -> str:
         ctypes.windll.advapi32.GetUserNameW(username_buf, ctypes.byref(size))
         username = username_buf.value or "user"
         return f"\\\\.\\pipe\\gestureflow-input-{username}"
+    elif sys.platform.startswith("linux"):
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+        if runtime_dir:
+            return f"{runtime_dir}/gestureflow-input.sock"
+        uid = os.getuid()
+        return f"/tmp/gestureflow-input-{uid}.sock"
     else:
+        # macOS and other POSIX
         uid = os.getuid()
         return f"/tmp/gestureflow-input-{uid}.sock"
 
 
-def _connect_pipe_or_socket(path: str, timeout: float) -> Optional[socket.socket]:
+def _connect_pipe_or_socket(path: str, timeout: float) -> Optional[object]:
     """
     Connect to a named pipe (Windows) or Unix socket (macOS/Linux).
-    Returns a connected socket object or None on failure.
+    Returns a connected socket-like object or None on failure.
+
+    On Windows, pywin32 is REQUIRED. If not installed, returns None immediately
+    with a logged error — no TCP fallback.
     """
     if sys.platform == "win32":
-        # On Windows, named pipes can be opened as files but are easiest
-        # to access via the win32pipe / pywin32 API. We use a socket-compatible
-        # wrapper so the rest of the code stays platform-neutral.
-        # Fall back to TCP if pywin32 is not available.
         try:
-            import pywintypes
+            import pywintypes  # noqa: F401 (import-error check)
             import win32file
             import win32pipe
 
@@ -78,7 +93,7 @@ def _connect_pipe_or_socket(path: str, timeout: float) -> Optional[socket.socket
                 try:
                     handle = win32file.CreateFile(
                         path,
-                        win32file.GENERIC_WRITE,
+                        win32file.GENERIC_READ | win32file.GENERIC_WRITE,
                         0,
                         None,
                         win32file.OPEN_EXISTING,
@@ -88,19 +103,34 @@ def _connect_pipe_or_socket(path: str, timeout: float) -> Optional[socket.socket
                     win32pipe.SetNamedPipeHandleState(
                         handle, win32pipe.PIPE_READMODE_BYTE, None, None
                     )
-                    # Wrap in a socket-like object for uniform read/write
                     return _Win32PipeSocket(handle)
                 except pywintypes.error as e:
-                    if e.args[0] == 2:  # ERROR_FILE_NOT_FOUND
+                    if e.args[0] == 2:  # ERROR_FILE_NOT_FOUND — engine not yet ready
                         time.sleep(0.2)
                         continue
-                    raise
+                    if e.args[0] == 231:  # ERROR_PIPE_BUSY — all instances in use
+                        time.sleep(0.1)
+                        continue
+                    log.error(
+                        "Named pipe open failed (Win32 error %d): %s",
+                        e.args[0], e.args[2],
+                    )
+                    return None
+            log.error(
+                "Timed out waiting for named pipe '%s' after %.1f s. "
+                "Is the C++ engine running?",
+                path, timeout,
+            )
             return None
         except ImportError:
-            log.debug("pywin32 not available; falling back to TCP transport")
+            log.error(
+                "pywin32 is not installed. pywin32 is required for the GLIDE "
+                "native input engine on Windows. Install it with: "
+                "pip install pywin32. There is no TCP fallback in production."
+            )
             return None
     else:
-        # Unix domain socket
+        # Unix domain socket (Linux / macOS)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(2.0)
         deadline = time.time() + timeout
@@ -115,17 +145,32 @@ def _connect_pipe_or_socket(path: str, timeout: float) -> Optional[socket.socket
                 log.debug("Unix socket connect error: %s", e)
                 time.sleep(0.2)
         sock.close()
+        log.error(
+            "Timed out waiting for Unix socket '%s' after %.1f s. "
+            "Is the C++ engine running?",
+            path, timeout,
+        )
         return None
 
 
 class _Win32PipeSocket:
-    """Minimal socket-like wrapper around a Win32 named-pipe handle."""
-    def __init__(self, handle):
+    """Minimal socket-like wrapper around a Win32 named-pipe handle (duplex)."""
+
+    def __init__(self, handle) -> None:
         self._handle = handle
 
     def sendall(self, data: bytes) -> None:
         import win32file
         win32file.WriteFile(self._handle, data)
+
+    def recv(self, size: int) -> bytes:
+        """Read up to *size* bytes from the pipe."""
+        import win32file
+        try:
+            _, data = win32file.ReadFile(self._handle, size)
+            return bytes(data)
+        except Exception:
+            return b""
 
     def close(self) -> None:
         import win32file
@@ -135,38 +180,38 @@ class _Win32PipeSocket:
             pass
 
     def shutdown(self, how) -> None:
-        pass  # Named pipes don't have SHUT_RDWR
+        pass  # Named pipes don't support SHUT_RDWR
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 # InputClient
-# ─────────────────────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 
 class InputClient:
     """
     Sends versioned input intents to the C++ native engine.
 
-    Usage:
+    Usage::
+
         client = InputClient()
-        client.connect()            # call at startup
-        client.move(0.5, 0.3)       # send pointer.move
+        if not client.connect():                 # call at startup, blocks up to 10 s
+            raise RuntimeError("Engine not ready")
+        client.move(0.5, 0.3)                    # pointer.move
         client.click(MouseButton.LEFT)
-        client.release_all()        # before shutdown
+        client.release_all()                     # before shutdown
         client.disconnect()
+
+    Display geometry
+    ----------------
+    After a successful handshake, the server sends a ``display.info`` message.
+    Call :meth:`display_size` to retrieve it (width, height in pixels).
     """
 
     RECONNECT_DELAY_S  = 2.0
     HEARTBEAT_INTERVAL = 1.0   # seconds between heartbeats
+    SESSION_READY_TIMEOUT = 10.0  # seconds to wait for session.ready
 
-    def __init__(
-        self,
-        use_legacy_tcp: bool = False,
-        tcp_host: str  = "127.0.0.1",
-        tcp_port: int  = 7878,
-    ) -> None:
-        self._use_legacy_tcp = use_legacy_tcp
-        self._tcp_host       = tcp_host
-        self._tcp_port       = tcp_port
+    def __init__(self) -> None:
         self._pipe_path      = _get_pipe_path()
 
         self._sock: Optional[object] = None
@@ -177,6 +222,11 @@ class InputClient:
         self._session_id     = str(uuid.uuid4())
         self._sequence       = 0
 
+        # Cached display geometry received from the server
+        self._display_w: int = 1920
+        self._display_h: int = 1080
+        self._display_ready  = False
+
         # Track held buttons for safety release on disconnect
         self._buttons_down: set[str] = set()
         self._lock_buttons   = threading.Lock()
@@ -184,50 +234,62 @@ class InputClient:
         # Heartbeat thread
         self._hb_thread: Optional[threading.Thread] = None
 
-    # ── Connection lifecycle ──────────────────────────────────────────────────
+        # Read buffer for incoming server messages
+        self._read_buf = b""
+
+    # -----------------------------------------------------------------------
+    # Connection lifecycle
+    # -----------------------------------------------------------------------
 
     def connect(self, timeout: float = 10.0) -> bool:
-        """Connect to the C++ engine. Returns True on success."""
+        """Connect to the C++ engine and complete the session handshake.
+
+        Returns True only after the server sends ``session.ready``.
+        Returns False (with a logged error) if the transport is unavailable or
+        the handshake times out.
+
+        This method MUST be called before any input methods.
+        """
         self._stopped = False
-        sock = None
-
-        if not self._use_legacy_tcp:
-            sock = _connect_pipe_or_socket(self._pipe_path, timeout)
-            if sock is None:
-                log.debug("Primary transport failed; trying TCP fallback")
+        sock = _connect_pipe_or_socket(self._pipe_path, timeout)
 
         if sock is None:
-            # Legacy TCP fallback
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                try:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.settimeout(2.0)
-                    s.connect((self._tcp_host, self._tcp_port))
-                    s.settimeout(None)
-                    sock = s
-                    break
-                except (ConnectionRefusedError, OSError):
-                    time.sleep(self.RECONNECT_DELAY_S)
-
-        if sock is None:
-            log.error("Could not connect to native engine within %.1fs", timeout)
+            log.error(
+                "Native input engine is unavailable at '%s'. "
+                "Start the C++ engine before the Python worker.",
+                self._pipe_path,
+            )
             return False
 
         with self._lock:
             self._sock      = sock
             self._connected = True
             self._sequence  = 0
+            self._read_buf  = b""
 
-        log.info("Connected to native engine (session=%s)", self._session_id)
+        log.info("Transport connected to native engine (session=%s)", self._session_id)
 
         # Send session.hello
-        self._send_message("session.hello", {
+        ok = self._send_message("session.hello", {
             "client": "python-interaction-layer",
             "protocol_version": PROTOCOL_VERSION,
         })
+        if not ok:
+            log.error("Failed to send session.hello.")
+            self._close_socket()
+            return False
 
-        # Start heartbeat thread
+        # Wait for session.ready (or session.reject)
+        if not self._wait_for_session_ready(timeout=self.SESSION_READY_TIMEOUT):
+            log.error(
+                "session.ready not received within %.1f s. "
+                "Check that the C++ engine is running and accepting connections.",
+                self.SESSION_READY_TIMEOUT,
+            )
+            self._close_socket()
+            return False
+
+        log.info("Session handshake complete — engine is ready.")
         self._start_heartbeat()
         return True
 
@@ -235,8 +297,113 @@ class InputClient:
         """Gracefully disconnect, releasing all held inputs first."""
         self._stopped = True
         self.release_all()
+        # Give the OS a moment to flush the release_all message through the
+        # transport before we close the socket.
+        time.sleep(0.05)
         self._close_socket()
         log.info("Input client disconnected.")
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def display_size(self) -> Tuple[int, int]:
+        """Return (width, height) in pixels from the last display.info message.
+
+        Defaults to 1920×1080 until the server sends display geometry.
+        """
+        return (self._display_w, self._display_h)
+
+    # -----------------------------------------------------------------------
+    # Internal: session handshake
+    # -----------------------------------------------------------------------
+
+    def _recv_line(self, timeout: float) -> Optional[str]:
+        """Read one newline-delimited JSON line from the server.
+
+        Returns None on timeout or error.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if b"\n" in self._read_buf:
+                idx = self._read_buf.index(b"\n")
+                line = self._read_buf[:idx]
+                self._read_buf = self._read_buf[idx + 1:]
+                try:
+                    return line.decode("utf-8")
+                except UnicodeDecodeError:
+                    log.debug("Non-UTF-8 data from server; skipping line.")
+                    continue
+
+            # Read more data
+            try:
+                with self._lock:
+                    sock = self._sock
+                if sock is None:
+                    return None
+
+                if hasattr(sock, "recv"):
+                    chunk = sock.recv(4096)
+                else:
+                    return None  # socket not readable
+
+                if not chunk:
+                    return None  # connection closed
+                self._read_buf += chunk
+            except (OSError, AttributeError) as e:
+                log.debug("recv error: %s", e)
+                return None
+
+        return None  # timeout
+
+    def _wait_for_session_ready(self, timeout: float) -> bool:
+        """Block until ``session.ready`` or ``session.reject`` received."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            line = self._recv_line(timeout=min(1.0, remaining))
+            if line is None:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                log.debug("Ignoring non-JSON server message: %r", line[:80])
+                continue
+
+            msg_type = msg.get("type", "")
+            if msg_type == "session.ready":
+                log.info("session.ready received from engine.")
+                return True
+            elif msg_type == "session.reject":
+                reason = msg.get("payload", {}).get("reason", "unknown")
+                log.error("session.reject from engine: %s", reason)
+                return False
+            elif msg_type == "display.info":
+                self._handle_display_info(msg)
+            else:
+                log.debug("Ignoring server message during handshake: %s", msg_type)
+
+        return False
+
+    def _handle_display_info(self, msg: dict) -> None:
+        """Update cached display geometry from a display.info server message."""
+        try:
+            displays = msg.get("payload", {}).get("displays") or msg.get("displays", [])
+            if displays:
+                primary = displays[0]
+                self._display_w = int(primary.get("width", self._display_w))
+                self._display_h = int(primary.get("height", self._display_h))
+                self._display_ready = True
+                log.info(
+                    "Display geometry from engine: %dx%d",
+                    self._display_w, self._display_h,
+                )
+        except (TypeError, ValueError, KeyError) as e:
+            log.debug("Failed to parse display.info: %s", e)
+
+    # -----------------------------------------------------------------------
+    # Connection internals
+    # -----------------------------------------------------------------------
 
     def _close_socket(self) -> None:
         with self._lock:
@@ -274,11 +441,9 @@ class InputClient:
             if self._connected:
                 self._send_message("health.heartbeat", {})
 
-    # ── Public input API ──────────────────────────────────────────────────────
-
-    @property
-    def connected(self) -> bool:
-        return self._connected
+    # -----------------------------------------------------------------------
+    # Public input API
+    # -----------------------------------------------------------------------
 
     def move(self, nx: float, ny: float, display_id: str = "primary",
              source: str = "hand") -> bool:
@@ -307,7 +472,7 @@ class InputClient:
         return ok
 
     def scroll(self, horizontal: float = 0.0, vertical: float = 0.0) -> bool:
-        """Send a scroll event. positive vertical = scroll up."""
+        """Send a scroll event. Positive vertical = scroll up."""
         h = max(-10.0, min(10.0, float(horizontal)))
         v = max(-10.0, min(10.0, float(vertical)))
         return self._send_message("scroll", {"horizontal": h, "vertical": v})
@@ -321,7 +486,6 @@ class InputClient:
 
     def release_all(self) -> bool:
         """Release all held inputs. Call before disconnect or on any error path."""
-        # Also reset local button tracking
         with self._lock_buttons:
             self._buttons_down.clear()
         return self._send_message("input.release_all", {})
@@ -334,7 +498,9 @@ class InputClient:
         """Ask the native engine to resume automated input."""
         return self._send_message("control.resume", {})
 
-    # ── Internal send helpers ─────────────────────────────────────────────────
+    # -----------------------------------------------------------------------
+    # Internal send helpers
+    # -----------------------------------------------------------------------
 
     def _send_button(self, button_str: str, down: bool, _skip_track: bool = False) -> bool:
         if not _skip_track:

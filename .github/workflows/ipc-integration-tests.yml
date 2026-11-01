@@ -1,0 +1,133 @@
+name: IPC Integration Tests
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "ai/src/input_client/**"
+      - "ai/tests/test_ipc_integration.py"
+      - "core/src/pipeline/IpcServer.cpp"
+      - "core/include/pipeline/IpcServer.hpp"
+      - ".github/workflows/ipc-integration-tests.yml"
+  pull_request:
+    paths:
+      - "ai/src/input_client/**"
+      - "ai/tests/test_ipc_integration.py"
+      - "core/src/pipeline/IpcServer.cpp"
+      - "core/include/pipeline/IpcServer.hpp"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Linux: Unix-domain socket transport
+  # ---------------------------------------------------------------------------
+  ipc-tests-linux:
+    name: IPC Tests (Linux / Unix socket)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-timeout
+          # Install ai package in editable mode if setup.py exists
+          if [ -f ai/setup.py ] || [ -f ai/pyproject.toml ]; then
+            pip install -e ai/
+          else
+            pip install -r ai/requirements.txt || true
+          fi
+
+      - name: Run IPC integration tests
+        run: |
+          cd "${{ github.workspace }}"
+          python -m pytest ai/tests/test_ipc_integration.py \
+            -v \
+            --timeout=30 \
+            --tb=short \
+            -x
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ai/src
+
+  # ---------------------------------------------------------------------------
+  # Windows: Named-pipe transport (requires pywin32)
+  # ---------------------------------------------------------------------------
+  ipc-tests-windows:
+    name: IPC Tests (Windows / named pipe)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-timeout pywin32
+          if (Test-Path ai/setup.py) -or (Test-Path ai/pyproject.toml) {
+            pip install -e ai/
+          } else {
+            pip install -r ai/requirements.txt 2>$null
+          }
+        shell: pwsh
+
+      - name: Run IPC integration tests
+        # On Windows the Unix-socket tests still run (sockets are used for
+        # mock servers in all tests). Only the named-pipe Windows-specific
+        # test additionally exercises the pipe transport.
+        run: |
+          python -m pytest ai/tests/test_ipc_integration.py `
+            -v `
+            --timeout=30 `
+            --tb=short `
+            -x
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ai/src
+        shell: pwsh
+
+  # ---------------------------------------------------------------------------
+  # macOS: Unix-domain socket transport
+  # ---------------------------------------------------------------------------
+  ipc-tests-macos:
+    name: IPC Tests (macOS / Unix socket)
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-timeout
+          if [ -f ai/setup.py ] || [ -f ai/pyproject.toml ]; then
+            pip install -e ai/
+          else
+            pip install -r ai/requirements.txt || true
+          fi
+
+      - name: Run IPC integration tests
+        run: |
+          python -m pytest ai/tests/test_ipc_integration.py \
+            -v \
+            --timeout=30 \
+            --tb=short \
+            -x
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ai/src

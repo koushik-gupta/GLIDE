@@ -127,6 +127,12 @@ void InputRouter::route_scroll(double horizontal, double vertical) {
     m_backend->scroll(horizontal, vertical);
 }
 
+void InputRouter::route_key(const platform::KeyAction& action) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_enabled || !m_backend) return;
+    m_backend->key_action(action);
+}
+
 bool InputRouter::is_enabled() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_enabled;

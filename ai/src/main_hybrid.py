@@ -1,4 +1,4 @@
-# File: ai/src/main_hybrid.py
+﻿# File: ai/src/main_hybrid.py
 from __future__ import annotations
 
 import argparse
@@ -30,25 +30,25 @@ from gestures import StageTimer  # noqa: E402
 from tracker import HybridTracker, TrackerFrame  # noqa: E402
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # IpcMouseAdapter
 #
 # Wraps InputClient and exposes the same interface as the old Win32Mouse class
 # so that HybridOrchestrator does not need its call sites rewritten.
 #
-# Architecture §7 requirement: Python must NOT call any OS mouse/keyboard API.
-# All pointer and key events go through InputClient → C++ engine → OS backend.
+# Architecture Â§7 requirement: Python must NOT call any OS mouse/keyboard API.
+# All pointer and key events go through InputClient â†’ C++ engine â†’ OS backend.
 #
 # Known limitations vs. Win32Mouse:
 #   - get_cursor_pos() / sync_from_os() return the internally-tracked position
 #     rather than querying the OS, because InputClient has no read-back channel.
-#     This means the physical-mouse override detection (drift ≥ 6 px) will
-#     always see zero drift — effectively disabled. The hand-stop gesture and
+#     This means the physical-mouse override detection (drift â‰¥ 6 px) will
+#     always see zero drift â€” effectively disabled. The hand-stop gesture and
 #     gaze inhibit logic are unaffected.
 #   - Scroll unit mapping: Win32Mouse.scroll_units(n) sent n*WHEEL_DELTA.
 #     IpcMouseAdapter sends n/4 notch-units to the C++ engine which applies
 #     WHEEL_DELTA internally.  The scrolling feel is unchanged.
-# ─────────────────────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class IpcMouseAdapter:
     """Drop-in replacement for Win32Mouse that routes all input through InputClient."""
@@ -60,14 +60,31 @@ class IpcMouseAdapter:
         *,
         ipc_client: "Optional[InputClient]" = None,
     ) -> None:
-        self._sw = screen_w
-        self._sh = screen_h
         self._client: InputClient = ipc_client or InputClient()
+
+        # Establish IPC connection at construction time (D1 fix).
+        # IpcMouseAdapter must not be created if the engine is unavailable.
+        if not self._client.connected:
+            ok = self._client.connect(timeout=10.0)
+            if not ok:
+                raise RuntimeError(
+                    "GLIDE native input engine is not available. "
+                    "Start the C++ engine (gestureflow_engine) before the Python worker. "
+                    "Input commands will NOT be delivered until the engine is running."
+                )
+
+        # Use display geometry reported by the server (D9 fix).
+        # Falls back to the caller-supplied dimensions if the server has not yet
+        # sent display.info (e.g. when a pre-connected client is injected in tests).
+        srv_w, srv_h = self._client.display_size()
+        self._sw: int = srv_w if srv_w > 0 else screen_w
+        self._sh: int = srv_h if srv_h > 0 else screen_h
+
         # Internal cursor tracker (normalized); updated on every move.
         self._nx: float = 0.5
         self._ny: float = 0.5
 
-    # ── Interface ─────────────────────────────────────────────────────────────
+    # â”€â”€ Interface â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @property
     def screen_size(self) -> Tuple[int, int]:
@@ -143,7 +160,7 @@ class IpcMouseAdapter:
         """Release all held buttons and keys via the C++ engine."""
         self._client.release_all()
 
-    # ── Internal helpers ──────────────────────────────────────────────────────
+    # â”€â”€ Internal helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @staticmethod
     def _map_button(button: str) -> "_IpcButton":
@@ -154,6 +171,51 @@ class IpcMouseAdapter:
             return _IpcButton.MIDDLE
         return _IpcButton.LEFT
 
+
+class _DisabledMouseAdapter:
+    """
+    No-op mouse adapter used when the C++ engine is unavailable at startup.
+
+    All input methods are no-ops. Vision and gesture tracking continue to run
+    (camera, landmark detection, gaze estimation) but no pointer or key events
+    are delivered to the OS. The UI can detect the disabled state via
+    ``is_disabled``.
+    """
+    is_disabled = True
+
+    @property
+    def screen_size(self):
+        return (1920, 1080)
+
+    def move_to(self, x_px, y_px):
+        return (int(x_px), int(y_px))
+
+    def move_by(self, dx, dy):
+        return (0, 0)
+
+    def press_at(self, button, x_px, y_px):
+        return (int(x_px), int(y_px))
+
+    def mouse_down(self, button):
+        pass
+
+    def mouse_up(self, button):
+        pass
+
+    def scroll_units(self, ticks):
+        pass
+
+    def send_nav_swipe(self, action):
+        pass
+
+    def get_cursor_pos(self):
+        return (960, 540)
+
+    def sync_from_os(self):
+        return (960, 540)
+
+    def release_all(self):
+        pass
 
 class HybridOrchestrator:
     """
@@ -192,7 +254,21 @@ class HybridOrchestrator:
         enable_swipe: bool = False,
         trace_path: Optional[str] = None,
     ) -> None:
-        self.mouse = mouse if mouse is not None else IpcMouseAdapter()
+        if mouse is not None:
+            self.mouse = mouse
+        else:
+            try:
+                self.mouse = IpcMouseAdapter()
+            except RuntimeError as exc:
+                import logging as _logging
+                _logging.getLogger("gestureflow.orchestrator").error(
+                    "Native input engine unavailable: %s\n"
+                    "Vision and gesture tracking will run but all pointer/key output is DISABLED.",
+                    exc,
+                )
+                # Create adapter with a pre-connected fake client so the rest of
+                # the orchestrator can construct without failing; input is disabled.
+                self.mouse = _DisabledMouseAdapter()
         sw, sh = self.mouse.screen_size
 
         self.hand = HandController(
@@ -712,7 +788,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             perf_timer.tick()
 
             if args.show and tf.frame_bgr is not None:
-                import cv2 as _cv2   # lazy — only needed for HUD window
+                import cv2 as _cv2   # lazy â€” only needed for HUD window
                 hud = tf.frame_bgr.copy()
                 _cv2.putText(
                     hud,
@@ -763,3 +839,4 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
