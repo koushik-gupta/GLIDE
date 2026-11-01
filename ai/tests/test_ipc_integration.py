@@ -703,6 +703,51 @@ def test_disconnect_and_safe_reconnection_never_replays_held_input():
         srv.stop()
 
 
+
+def test_stale_heartbeat_generation_cannot_write_to_reconnected_session():
+    """An old heartbeat worker must never inject traffic into a fresh session."""
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0) is True
+        old_session_id = client.session_id
+        old_generation = client._connection_generation
+
+        # Tear down and immediately create a fresh session while the previous
+        # heartbeat worker is still sleeping on its long interval.
+        client._cleanup_connection(mark_stopped=False)
+        assert client.reconnect(timeout=2.0) is True
+        assert client.session_id != old_session_id
+        assert client._connection_generation != old_generation
+
+        with srv.lock:
+            srv.received.clear()
+
+        stale_thread = threading.Thread(
+            target=client._heartbeat_loop,
+            args=(old_generation, old_session_id),
+            daemon=True,
+        )
+        stale_thread.start()
+        stale_thread.join(timeout=0.5)
+        assert not stale_thread.is_alive(), "Stale heartbeat worker must exit promptly"
+
+        with srv.lock:
+            stale_session_messages = [
+                msg for msg in srv.received
+                if msg.get("type") == "health.heartbeat"
+            ]
+        assert stale_session_messages == [], (
+            "A heartbeat belonging to the old connection must never be sent "
+            "over the newly connected session"
+        )
+    finally:
+        client.disconnect()
+        srv.stop()
+
+
 def test_daemon_to_worker_control_bridge_unit():
     """
     Phase 2.2 §4 & §10:
