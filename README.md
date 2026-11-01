@@ -112,7 +112,7 @@ GLIDE is a work in progress. The repository contains multiple components, but th
 | Voice commands | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
 | Persistent gaze calibration | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
 
-**Important:** the currently runnable controller is <code>ai/src/main_hybrid.py</code>. It sends input directly through Python's Windows input layer. The C++ engine has its own IPC server and input routing, but the active Python controller does not yet send events through it. Launching both processes does not connect them.
+**Important:** the currently runnable controller is <code>ai/src/main_hybrid.py</code>. It sends input directly through Python's Windows input layer; this is a prototype implementation detail, not the target architecture. The C++ engine has its own IPC server and input routing, but the active Python controller does not yet send events through it. The approved migration is to make the shared Python worker send versioned intents through user-scoped local IPC to the C++ native input engine, with Win32, Quartz/CoreGraphics, XTest and Portal + EIS/libei backends. Launching both processes does not connect them.
 
 ## Quick start — current Windows prototype
 
@@ -257,7 +257,7 @@ For the complete design—including IPC contracts, permission handling, coordina
 |---|---|---|
 | Vision and control | Python, MediaPipe, OpenCV, NumPy | Capture, landmark tracking and hand/gaze interpretation |
 | Native input engine | C++20, CMake | Shared routing and safety; Win32 is the current implementation baseline, with Quartz/CoreGraphics, XTest and Portal + EIS/libei as target backends |
-| Desktop service | Rust, Tokio, Axum, WebView2 | Local service and desktop lifecycle foundation |
+| Desktop service | Rust, TAO/WRY, Tokio, Axum | Shared desktop shell/service foundation; WRY uses the platform webview provided by each OS |
 | Interface | React 19, Vite, Tailwind CSS | Settings interface |
 | Tests and automation | pytest, CTest, GitHub Actions | Regression checks and Windows C++ build/test workflow |
 
@@ -323,7 +323,7 @@ The current Windows prototype can move the real Windows pointer and send mouse-b
 - Do not test while unsaved work or sensitive forms are open.
 - Exit with <kbd>Q</kbd>, <kbd>Esc</kbd>, or <kbd>Ctrl</kbd> + <kbd>C</kbd>.
 
-The Python runtime attempts to release held mouse buttons during shutdown. The C++ engine has its own pause and emergency-stop hotkeys; those apply to the standalone C++ process, not to the active Python controller.
+The Python runtime attempts to release held mouse buttons during shutdown. The standalone C++ prototype has its own pause/emergency controls; their global-shortcut integration is platform-dependent and they do not currently protect the active Python controller.
 
 ## Explore the project
 
