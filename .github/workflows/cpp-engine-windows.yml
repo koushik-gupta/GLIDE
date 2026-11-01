@@ -32,3 +32,9 @@ jobs:
 
       - name: Run C++ regression tests
         run: ctest --test-dir build -C Debug --output-on-failure
+        # Tests included:
+        #   smoothing_filter        -- platform-independent
+        #   gesture_event_parser    -- platform-independent
+        #   input_backend           -- FakeBackend contract tests (platform-independent)
+        #                             Win32Backend is compiled in but FakeBackend is used
+        #                             so no physical mouse movement occurs in CI.

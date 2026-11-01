@@ -3,30 +3,36 @@ project(GestureFlow VERSION 0.1.0 LANGUAGES CXX)
 
 include(CTest)
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Global C++ Standard
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Output directories
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
-# ─────────────────────────────────────────────
-# Platform check (Windows only for now)
-# ─────────────────────────────────────────────
-if(NOT WIN32)
-    message(FATAL_ERROR "GestureFlow currently targets Windows only.")
+# ---------------------------------------------
+# Platform detection
+# ---------------------------------------------
+if(WIN32)
+    message(STATUS "GestureFlow: targeting Windows (Win32 backend)")
+elseif(APPLE)
+    message(STATUS "GestureFlow: targeting macOS (Quartz backend)")
+elseif(UNIX)
+    message(STATUS "GestureFlow: targeting Linux (X11/Wayland backend)")
+else()
+    message(WARNING "GestureFlow: unknown platform -- shared/fake-backend tests only")
 endif()
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Compiler flags
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 if(MSVC)
     add_compile_options(
         /W4         # High warning level
@@ -43,10 +49,10 @@ if(MSVC)
     )
 endif()
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Find packages
-# ─────────────────────────────────────────────
-# OpenCV — vision processing on C++ side
+# ---------------------------------------------
+# OpenCV -- vision processing on C++ side
 find_package(OpenCV QUIET)
 if(OpenCV_FOUND)
     message(STATUS "OpenCV found: ${OpenCV_VERSION}")
@@ -54,21 +60,21 @@ else()
     message(WARNING "OpenCV not found. Vision components will be disabled.")
 endif()
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Include project headers globally
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 include_directories(
     ${CMAKE_SOURCE_DIR}/core/include
 )
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Subdirectories
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 add_subdirectory(core)
 
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # Installation rules (for packaging later)
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 install(TARGETS gestureflow_core
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib

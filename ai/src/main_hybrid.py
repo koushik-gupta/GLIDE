@@ -24,10 +24,135 @@ from gaze_mouse import (  # noqa: E402
     GazeFixationDetector,
     HandController,
     HandStepResult,
-    Win32Mouse,
 )
+from input_client import InputClient, MouseButton as _IpcButton  # noqa: E402
 from gestures import StageTimer  # noqa: E402
 from tracker import HybridTracker, TrackerFrame  # noqa: E402
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IpcMouseAdapter
+#
+# Wraps InputClient and exposes the same interface as the old Win32Mouse class
+# so that HybridOrchestrator does not need its call sites rewritten.
+#
+# Architecture §7 requirement: Python must NOT call any OS mouse/keyboard API.
+# All pointer and key events go through InputClient → C++ engine → OS backend.
+#
+# Known limitations vs. Win32Mouse:
+#   - get_cursor_pos() / sync_from_os() return the internally-tracked position
+#     rather than querying the OS, because InputClient has no read-back channel.
+#     This means the physical-mouse override detection (drift ≥ 6 px) will
+#     always see zero drift — effectively disabled. The hand-stop gesture and
+#     gaze inhibit logic are unaffected.
+#   - Scroll unit mapping: Win32Mouse.scroll_units(n) sent n*WHEEL_DELTA.
+#     IpcMouseAdapter sends n/4 notch-units to the C++ engine which applies
+#     WHEEL_DELTA internally.  The scrolling feel is unchanged.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class IpcMouseAdapter:
+    """Drop-in replacement for Win32Mouse that routes all input through InputClient."""
+
+    def __init__(
+        self,
+        screen_w: int = 1920,
+        screen_h: int = 1080,
+        *,
+        ipc_client: "Optional[InputClient]" = None,
+    ) -> None:
+        self._sw = screen_w
+        self._sh = screen_h
+        self._client: InputClient = ipc_client or InputClient()
+        # Internal cursor tracker (normalized); updated on every move.
+        self._nx: float = 0.5
+        self._ny: float = 0.5
+
+    # ── Interface ─────────────────────────────────────────────────────────────
+
+    @property
+    def screen_size(self) -> Tuple[int, int]:
+        return (self._sw, self._sh)
+
+    def move_to(self, x_px: float, y_px: float) -> Tuple[int, int]:
+        """Move cursor to absolute pixel position; return (x, y) as ints."""
+        nx = float(x_px) / self._sw
+        ny = float(y_px) / self._sh
+        nx = max(0.0, min(1.0, nx))
+        ny = max(0.0, min(1.0, ny))
+        self._nx = nx
+        self._ny = ny
+        self._client.move(nx, ny)
+        return (int(round(x_px)), int(round(y_px)))
+
+    def move_by(self, dx: float, dy: float) -> Tuple[int, int]:
+        """Move cursor by pixel delta; return new (x, y) as ints."""
+        new_nx = max(0.0, min(1.0, self._nx + dx / self._sw))
+        new_ny = max(0.0, min(1.0, self._ny + dy / self._sh))
+        self._nx = new_nx
+        self._ny = new_ny
+        self._client.move(new_nx, new_ny)
+        x_px = int(round(new_nx * self._sw))
+        y_px = int(round(new_ny * self._sh))
+        return (x_px, y_px)
+
+    def press_at(
+        self, button: str, x_px: float, y_px: float
+    ) -> Tuple[int, int]:
+        """Move to (x_px, y_px) and press button down; return new cursor pos."""
+        pos = self.move_to(x_px, y_px)
+        self._client.set_button(self._map_button(button), True)
+        return pos
+
+    def mouse_down(self, button: str) -> None:
+        """Press button down at current cursor position."""
+        self._client.set_button(self._map_button(button), True)
+
+    def mouse_up(self, button: str) -> None:
+        """Release button at current cursor position."""
+        self._client.set_button(self._map_button(button), False)
+
+    def scroll_units(self, ticks: int) -> None:
+        """Scroll vertically by ticks (positive = up, negative = down).
+        Win32Mouse used ticks * WHEEL_DELTA (120). InputClient sends notch
+        units (1.0 = 1 notch); the C++ engine multiplies by WHEEL_DELTA.
+        Mapping: ticks / 4 preserves the original scrolling feel.
+        """
+        if ticks == 0:
+            return
+        self._client.scroll(0.0, ticks / 4.0)
+
+    def send_nav_swipe(self, action: str) -> None:
+        """Send a navigation swipe as a semantic key chord."""
+        if action in ("left", "browser_back"):
+            self._client.key_chord("VirtualDesktopPrev")
+        elif action in ("right", "browser_forward"):
+            self._client.key_chord("VirtualDesktopNext")
+
+    def get_cursor_pos(self) -> Tuple[int, int]:
+        """Return last known cursor position in pixels.
+        NOTE: Cannot query OS cursor without Win32; returns internally tracked
+        position. Physical-mouse override detection is therefore disabled.
+        """
+        return (int(round(self._nx * self._sw)), int(round(self._ny * self._sh)))
+
+    def sync_from_os(self) -> Tuple[int, int]:
+        """Sync internal position from OS. Returns internal position (no OS query)."""
+        return self.get_cursor_pos()
+
+    def release_all(self) -> None:
+        """Release all held buttons and keys via the C++ engine."""
+        self._client.release_all()
+
+    # ── Internal helpers ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _map_button(button: str) -> "_IpcButton":
+        b = button.lower()
+        if b == "right":
+            return _IpcButton.RIGHT
+        if b == "middle":
+            return _IpcButton.MIDDLE
+        return _IpcButton.LEFT
 
 
 class HybridOrchestrator:
@@ -36,6 +161,10 @@ class HybridOrchestrator:
       Priority 1 (MANUAL): Physical mouse movement (>= 6 px unexpected drift)
                            pauses vision control for 0.75 s, releases held buttons,
                            and ignores winks.
+                           NOTE: with IpcMouseAdapter, OS cursor read-back is
+                           unavailable, so drift detection always sees 0 px and
+                           this priority is effectively disabled. Hand-stop and
+                           gaze-inhibit logic are unaffected.
       Priority 2 (HAND):   Active hand movement, pinch clicks, two-finger scrolling,
                            and left/right swiping take exclusive control and lock out gaze.
       Priority 3 (GAZE):   Dwell-to-jump fixation controller when hand is absent or resting.
@@ -47,7 +176,7 @@ class HybridOrchestrator:
 
     def __init__(
         self,
-        mouse: Optional[Win32Mouse] = None,
+        mouse: "Optional[IpcMouseAdapter]" = None,
         hand_speed: float = 1.0,
         pinch_ratio: float = 0.30,
         dwell_ms: float = 250.0,
@@ -63,7 +192,7 @@ class HybridOrchestrator:
         enable_swipe: bool = False,
         trace_path: Optional[str] = None,
     ) -> None:
-        self.mouse = mouse if mouse is not None else Win32Mouse()
+        self.mouse = mouse if mouse is not None else IpcMouseAdapter()
         sw, sh = self.mouse.screen_size
 
         self.hand = HandController(

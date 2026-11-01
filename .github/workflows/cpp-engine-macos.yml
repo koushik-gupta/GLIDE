@@ -1,0 +1,39 @@
+name: C++ Engine macOS Build
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "core/**"
+      - ".github/workflows/cpp-engine-macos.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-build-and-test:
+    name: Build and test (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build engine and test executables
+        run: cmake --build build --parallel
+
+      - name: Run C++ regression tests
+        run: ctest --test-dir build --output-on-failure
+        # NOTE: The Quartz/CoreGraphics backend requires Accessibility permission
+        # which is not available on GitHub-hosted runners. The gestureflow_core
+        # binary will start but BackendFactory will report QuartzBackend as
+        # unavailable (permission denied). The fake-backend contract tests
+        # (test_input_backend) run without a desktop session and always pass.

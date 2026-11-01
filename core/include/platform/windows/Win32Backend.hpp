@@ -1,0 +1,59 @@
+/**
+ * @file platform/windows/Win32Backend.hpp
+ * @brief Win32 implementation of IInputBackend.
+ *
+ * This header is only included on Windows. All Win32 types are private
+ * to this class — they do NOT appear in IInputBackend.hpp or InputRouter.hpp.
+ */
+
+#pragma once
+
+#ifdef _WIN32
+
+#include "platform/IInputBackend.hpp"
+#include <mutex>
+#include <unordered_set>
+#include <cstdint>
+
+namespace gestureflow {
+namespace platform {
+namespace windows {
+
+class Win32Backend final : public IInputBackend {
+public:
+    Win32Backend();
+    ~Win32Backend() override;
+
+    BackendCapabilities capabilities() const override;
+    Result<std::vector<DisplayInfo>> displays() override;
+
+    Result<void> move_to(const PointerTarget& target)    override;
+    Result<void> move_by(double dx, double dy)           override;
+    Result<void> set_button(MouseButton button, bool down) override;
+    Result<void> scroll(double horizontal, double vertical) override;
+    Result<void> key_action(const KeyAction& action)     override;
+    Result<void> release_all() noexcept                  override;
+    Result<void> shutdown()    noexcept                  override;
+    Result<PointerTarget> get_cursor_position()          override;
+
+private:
+    Result<void> send_mouse_input(uint32_t flags, int32_t dx = 0, int32_t dy = 0, uint32_t data = 0);
+    Result<void> send_key_input(uint16_t vk, bool key_up);
+    uint16_t     semantic_to_vk(SemanticKey key) const;
+    void         refresh_metrics();
+
+    mutable std::mutex           m_mutex;
+    int                          m_screen_w  = 1;
+    int                          m_screen_h  = 1;
+    int                          m_screen_ox = 0;
+    int                          m_screen_oy = 0;
+
+    std::unordered_set<uint8_t>  m_buttons_down;   // MouseButton values
+    std::unordered_set<uint16_t> m_keys_down;       // VK codes
+};
+
+} // namespace windows
+} // namespace platform
+} // namespace gestureflow
+
+#endif // _WIN32

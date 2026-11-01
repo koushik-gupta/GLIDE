@@ -1,0 +1,61 @@
+name: C++ Shared Logic Tests (All Platforms)
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "core/**"
+      - ".github/workflows/cpp-engine-shared-tests.yml"
+
+permissions:
+  contents: read
+
+# This workflow runs the platform-independent contract tests (FakeBackend)
+# on all three OS runners to catch portability issues in shared code.
+# These tests never move the physical mouse or require a desktop session.
+
+jobs:
+  shared-tests:
+    name: Shared contract tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux deps
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxtst-dev cmake ninja-build
+
+      - name: Configure (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cmake -S . -B build -A x64 -DBUILD_TESTING=ON
+
+      - name: Configure (macOS / Linux)
+        if: matrix.os != 'windows-latest'
+        run: cmake -S . -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build test executables
+        run: cmake --build build --config Debug --parallel
+
+      - name: Run smoothing filter tests
+        run: ctest --test-dir build -C Debug -R smoothing_filter --output-on-failure
+
+      - name: Run gesture event parser tests
+        run: ctest --test-dir build -C Debug -R gesture_event_parser --output-on-failure
+
+      - name: Run input backend contract tests (FakeBackend)
+        run: ctest --test-dir build -C Debug -R input_backend --output-on-failure

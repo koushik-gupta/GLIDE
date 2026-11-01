@@ -1,12 +1,30 @@
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 # core/CMakeLists.txt
 # Builds the GestureFlow C++ core engine
-# ─────────────────────────────────────────────
+# ---------------------------------------------
 
-# Collect all source files
-file(GLOB_RECURSE CORE_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+# Shared platform-independent sources
+set(CORE_SOURCES
+    src/pipeline/GestureEventParser.cpp
+    src/pipeline/InputRouter.cpp
+    src/pipeline/IpcServer.cpp
+    src/protocol/MessageParser.cpp
+    src/platform/BackendFactory.cpp
+    src/utils/SmoothingFilter.cpp
+    src/main.cpp
 )
+
+# Platform-specific backend sources
+if(WIN32)
+    list(APPEND CORE_SOURCES src/platform/windows/Win32Backend.cpp)
+elseif(APPLE)
+    list(APPEND CORE_SOURCES src/platform/macos/QuartzBackend.cpp)
+elseif(UNIX)
+    list(APPEND CORE_SOURCES
+        src/platform/linux/X11Backend.cpp
+        src/platform/linux/WaylandBackend.cpp
+    )
+endif()
 
 # Create the core executable
 add_executable(gestureflow_core ${CORE_SOURCES})
@@ -20,21 +38,39 @@ target_include_directories(gestureflow_core PRIVATE
 if(MSVC)
     target_compile_options(gestureflow_core PRIVATE
         /EHsc       # Enable C++ exception handling (required for std::chrono)
-        /wd4005     # Suppress macro redefinition warnings (WIN32_LEAN_AND_MEAN / NOMINMAX
-                    # defined globally by CMake AND again inside some headers — harmless)
-        /wd4100     # Suppress unreferenced formal parameter (argc/argv in main)
-        /wd4189     # Suppress initialized but unreferenced local variable (start_paused)
+        /wd4005     # Suppress macro redefinition warnings
+        /wd4100     # Suppress unreferenced formal parameter
+        /wd4189     # Suppress initialized but unreferenced local variable
     )
 endif()
 
-# Link Windows system libraries (always available on MSVC)
-target_link_libraries(gestureflow_core PRIVATE
-    user32        # SendInput, mouse/keyboard simulation
-    kernel32      # Process, thread management
-    gdi32         # Screen capture hooks
-    ws2_32        # Winsock — for IPC with Python/Rust layers
-    winmm         # Multimedia timers (high-res timing)
-)
+# Platform link libraries
+if(WIN32)
+    target_link_libraries(gestureflow_core PRIVATE
+        user32        # SendInput, mouse/keyboard simulation
+        kernel32      # Process, thread management
+        gdi32         # Screen capture hooks
+        ws2_32        # Winsock -- for IPC with Python/Rust layers
+        winmm         # Multimedia timers (high-res timing)
+    )
+elseif(APPLE)
+    target_link_libraries(gestureflow_core PRIVATE
+        "-framework ApplicationServices"
+        "-framework Carbon"
+    )
+elseif(UNIX)
+    find_package(X11 QUIET)
+    if(X11_FOUND AND X11_Xtst_FOUND)
+        target_compile_definitions(gestureflow_core PRIVATE GESTUREFLOW_HAS_X11)
+        target_link_libraries(gestureflow_core PRIVATE
+            ${X11_LIBRARIES}
+            ${X11_Xtst_LIB}
+        )
+        message(STATUS "GestureFlow: X11/XTest found -- X11Backend enabled")
+    else()
+        message(STATUS "GestureFlow: X11/XTest not found -- X11Backend will be a stub")
+    endif()
+endif()
 
 # Link OpenCV if available
 if(OpenCV_FOUND)
