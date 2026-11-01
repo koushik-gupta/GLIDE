@@ -57,6 +57,8 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Pipes",
+    "Win32_Foundation",
 ] }
 
 [profile.release]
