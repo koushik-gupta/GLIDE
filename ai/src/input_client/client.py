@@ -812,6 +812,12 @@ class InputClient:
         )
         normal_limit = max(1, self._max_queue_size - self._reserved_release_slots)
         effective_limit = self._max_queue_size if is_emergency else normal_limit
+        # Reserve pending-response capacity as well as queue slots. Otherwise a
+        # burst of ordinary in-flight commands can consume every pending slot
+        # and prevent release_all/button-up from entering the writer queue even
+        # though emergency queue capacity remains available.
+        normal_pending_limit = max(1, self._max_pending_size - self._reserved_release_slots)
+        effective_pending_limit = self._max_pending_size if is_emergency else normal_pending_limit
         wait_budget = (
             min(0.20, max(0.04, self._command_timeout * 0.5))
             if enqueue_timeout is None
@@ -839,7 +845,7 @@ class InputClient:
             deadline = time.monotonic() + wait_budget
             while (
                 len(self._send_queue) >= effective_limit
-                or len(self._pending) >= self._max_pending_size
+                or len(self._pending) >= effective_pending_limit
             ):
                 if len(self._send_queue) >= effective_limit and self._try_evict_oldest_non_critical_locked():
                     continue
@@ -872,13 +878,13 @@ class InputClient:
             # 3. Re-verify capacity after loop — strictly forbid appending beyond capacity
             if (
                 len(self._send_queue) >= effective_limit
-                or len(self._pending) >= self._max_pending_size
+                or len(self._pending) >= effective_pending_limit
             ):
                 if is_emergency or self._is_state_changing_command(msg_type, payload):
                     fail_closed_reason = (
                         f"Critical safety/state command '{msg_type}' could not be queued "
                         f"(queue={len(self._send_queue)}/{effective_limit}, "
-                        f"pending={len(self._pending)}/{self._max_pending_size})"
+                        f"pending={len(self._pending)}/{effective_pending_limit})"
                     )
                 else:
                     rec = CommandRecord(
