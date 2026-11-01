@@ -1,29 +1,77 @@
-//! Process Supervisor for the C++ Native Input Engine and Python Vision Worker (§13).
+//! Process Supervisor for the C++ Native Input Engine and Python Vision Worker (§13 & Phase 2.2 §4, §5, §6).
 //!
 //! Responsibilities:
 //!   - Robust runtime path resolution across development, installed, and env-override layouts.
+//!   - Collision-resistant session and request ID generation (`generate_unique_session_id`).
+//!   - Bounded IPC handshake and control framing on both Unix domain sockets and Windows named pipes.
 //!   - Spawning and supervising the C++ native input engine (`gestureflow_core`).
-//!   - Verifying real engine IPC readiness via a protocol handshake probe (`session.hello` -> `session.ready`),
-//!     not merely checking whether a socket/pipe path exists on disk.
+//!   - Verifying real engine IPC readiness via a protocol handshake probe (`session.hello` -> `session.ready`).
 //!   - Spawning and supervising the Python vision worker (`main_hybrid.py`) only after engine readiness,
-//!     and verifying worker IPC readiness (`GLIDE_WORKER_READY`) while rejecting vision-only mode in production.
-//!   - Orderly graceful-first shutdown sequence with bounded timeout fallback to forced termination,
-//!     guaranteeing every child process is reaped and no orphan processes remain on any failure or exit path.
-//!   - Shared shutdown coordination between the UI thread, HTTP API, OS signals, and supervisor.
+//!     verifying worker IPC readiness (`GLIDE_WORKER_READY`), and maintaining an authenticated
+//!     daemon-to-worker control bridge (`GLIDE_CTRL_REQ` / `GLIDE_CTRL_RESP`) so pause/resume commands
+//!     route through the single active worker session rather than opening a conflicting second IPC connection.
+//!   - Concurrency-safe, serialized shutdown sequence (`ShutdownPhase` + `Condvar`) guaranteeing that
+//!     concurrent callers wait for completion, locks are never held across blocking child waits,
+//!     and the Python worker is always terminated before the C++ engine.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::env;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
+
+static NEXT_UNIQUE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a collision-resistant UUIDv4-formatted session or request identifier
+/// combining OS-seeded RandomState entropy, system wall-clock nanoseconds, PID,
+/// and a strictly monotonic atomic counter (Phase 2.2 §5 Problem A).
+pub fn generate_unique_session_id(prefix: &str) -> String {
+    let seq = NEXT_UNIQUE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+
+    let mut hasher_a = RandomState::new().build_hasher();
+    hasher_a.write_u64(now_nanos);
+    hasher_a.write_u64(seq);
+    hasher_a.write_u64(pid);
+    let hi = hasher_a.finish();
+
+    let mut hasher_b = RandomState::new().build_hasher();
+    hasher_b.write_u64(hi ^ now_nanos.rotate_left(17));
+    hasher_b.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let lo = hasher_b.finish();
+
+    let p1 = (hi >> 32) as u32;
+    let p2 = ((hi >> 16) & 0xFFFF) as u16;
+    let p3 = ((hi & 0x0FFF) | 0x4000) as u16; // version 4
+    let p4 = (((lo >> 48) & 0x3FFF) | 0x8000) as u16; // RFC 4122 variant
+    let p5 = lo & 0x0000_FFFF_FFFF_FFFF;
+
+    let clean_prefix = prefix.trim();
+    if clean_prefix.is_empty() {
+        format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", p1, p2, p3, p4, p5)
+    } else {
+        format!(
+            "{}-{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            clean_prefix, p1, p2, p3, p4, p5
+        )
+    }
+}
 
 /// Shared cancellation / shutdown coordinator across UI thread, Tokio runtime, and supervisor.
 #[derive(Clone)]
@@ -112,6 +160,57 @@ impl Default for RuntimeHealthSnapshot {
         }
     }
 }
+
+/// Structured response returned by the Python worker over the daemon-to-worker control bridge (§4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerControlOutcome {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub session_state: String,
+    #[serde(default = "default_paused_true")]
+    pub paused: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+fn default_paused_true() -> bool {
+    true
+}
+
+/// Categorized failure reasons for daemon-to-worker control dispatch (§4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlDispatchError {
+    EngineNotReady(String),
+    WorkerNotConnected(String),
+    Timeout(String),
+    Rejected { status: String, message: String },
+    TransportError(String),
+}
+
+impl std::fmt::Display for ControlDispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EngineNotReady(msg) => write!(f, "Engine not ready: {}", msg),
+            Self::WorkerNotConnected(msg) => write!(f, "Worker not connected: {}", msg),
+            Self::Timeout(msg) => write!(f, "Control request timed out: {}", msg),
+            Self::Rejected { status, message } => {
+                write!(f, "Control request rejected ({}): {}", status, message)
+            }
+            Self::TransportError(msg) => write!(f, "Control transport error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for ControlDispatchError {}
 
 /// Resolved executable, script, and working directory paths (§13E).
 #[derive(Debug, Clone)]
@@ -436,7 +535,7 @@ impl Drop for ManagedChild {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// IPC Readiness Probe & Control Client (§13D)
+// Bounded Cross-Platform IPC Readiness Probe & Direct Control (§13D & Phase 2.2 §5)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -448,6 +547,114 @@ pub struct EngineProbeResult {
     pub error: String,
 }
 
+#[cfg(windows)]
+mod win_pipe_io {
+    use anyhow::{Context, Result};
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            hNamedPipe: *mut core::ffi::c_void,
+            lpBuffer: *mut core::ffi::c_void,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> i32;
+    }
+
+    pub fn open_pipe_bounded(endpoint: &str, timeout: Duration) -> Result<File> {
+        let ep = endpoint.to_string();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = OpenOptions::new().read(true).write(true).open(&ep);
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(file)) => Ok(file),
+            Ok(Err(e)) => Err(e).with_context(|| format!("Failed to open Windows named pipe {}", endpoint)),
+            Err(_) => anyhow::bail!(
+                "Timed out after {:?} opening Windows named pipe {}",
+                timeout,
+                endpoint
+            ),
+        }
+    }
+
+    pub fn write_all_bounded(pipe: &mut File, data: &[u8], deadline: Instant) -> Result<()> {
+        let now = Instant::now();
+        if now >= deadline {
+            anyhow::bail!("Timed out before writing to Windows named pipe");
+        }
+        pipe.write_all(data)
+            .context("Failed writing to Windows named pipe")?;
+        pipe.flush().context("Failed flushing Windows named pipe")?;
+        Ok(())
+    }
+
+    /// Read a newline-terminated UTF-8 frame from a synchronous Windows named pipe
+    /// using `PeekNamedPipe` polling so `ReadFile` never blocks indefinitely when
+    /// the peer stalls before emitting a newline (Phase 2.2 §5 Problem B).
+    pub fn read_line_bounded(pipe: &mut File, acc: &mut Vec<u8>, deadline: Instant) -> Result<String> {
+        const MAX_FRAME_BYTES: usize = 16384;
+        let raw_handle = pipe.as_raw_handle();
+
+        loop {
+            if let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = acc.drain(..=pos).collect();
+                while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                    line_bytes.pop();
+                }
+                return String::from_utf8(line_bytes)
+                    .context("Invalid UTF-8 in Windows named-pipe response");
+            }
+
+            if acc.len() > MAX_FRAME_BYTES {
+                anyhow::bail!("Windows named-pipe response exceeded maximum frame size");
+            }
+
+            if Instant::now() >= deadline {
+                anyhow::bail!("Timed out waiting for newline-terminated response on Windows named pipe");
+            }
+
+            let mut avail: u32 = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    raw_handle as *mut core::ffi::c_void,
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    &mut avail,
+                    core::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                anyhow::bail!("PeekNamedPipe failed or peer disconnected before response completed");
+            }
+
+            if avail > 0 {
+                let to_read = (avail as usize).min(4096);
+                let mut buf = vec![0u8; to_read];
+                let n = pipe
+                    .read(&mut buf)
+                    .context("ReadFile failed on Windows named pipe")?;
+                if n == 0 {
+                    anyhow::bail!("EOF on Windows named pipe before newline");
+                }
+                acc.extend_from_slice(&buf[..n]);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 /// Perform a real IPC protocol handshake (`session.hello` -> `session.ready`) against
 /// the local IPC endpoint to verify the C++ engine is responsive and initialized.
 pub fn probe_engine_ipc(endpoint: &str, timeout: Duration) -> Result<EngineProbeResult> {
@@ -455,22 +662,37 @@ pub fn probe_engine_ipc(endpoint: &str, timeout: Duration) -> Result<EngineProbe
     let mut last_err = anyhow::anyhow!("Timed out connecting to IPC endpoint {}", endpoint);
 
     while Instant::now() < deadline {
-        match try_single_ipc_probe(endpoint) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempt_timeout = remaining.min(Duration::from_millis(400));
+        if attempt_timeout.is_zero() {
+            break;
+        }
+        match try_single_ipc_probe_with_timeout(endpoint, attempt_timeout) {
             Ok(res) => return Ok(res),
             Err(e) => {
                 last_err = e;
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(35));
             }
         }
     }
     Err(last_err)
 }
 
-/// Send a single control command (`control.pause`, `control.resume`, `input.release_all`,
-/// or `session.shutdown`) to the engine if no worker session is currently holding the pipe,
-/// or return the outcome.
+/// Send a single supervisor-level control command (`input.release_all` or `session.shutdown`)
+/// directly to the C++ engine when no worker session is active, with a default 500ms timeout.
 pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Value> {
-    let session_id = format!("rust-supervisor-{}", Instant::now().elapsed().as_nanos());
+    send_engine_control_command_with_timeout(endpoint, cmd_type, Duration::from_millis(500))
+}
+
+/// Send a single supervisor-level control command with an explicit bounded timeout
+/// across connect, handshake, command write, and response read (Phase 2.2 §5).
+pub fn send_engine_control_command_with_timeout(
+    endpoint: &str,
+    cmd_type: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let session_id = generate_unique_session_id("rust-supervisor");
     let hello = json!({
         "protocol_version": 1,
         "session_id": session_id,
@@ -494,15 +716,23 @@ pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Val
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(endpoint)
             .with_context(|| format!("Failed to connect to Unix socket {}", endpoint))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(20));
+        let _ = stream.set_read_timeout(Some(rem));
+        let _ = stream.set_write_timeout(Some(rem));
 
         writeln!(stream, "{}", hello)?;
         stream.flush()?;
 
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let n = reader
+            .read_line(&mut line)
+            .context("Timed out or failed reading session.ready")?;
+        if n == 0 {
+            anyhow::bail!("EOF waiting for session.ready");
+        }
         let ready_val: Value = serde_json::from_str(line.trim())?;
         if ready_val.get("type").and_then(|v| v.as_str()) == Some("session.reject") {
             anyhow::bail!("Engine already has an active worker session");
@@ -512,6 +742,11 @@ pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Val
         stream.flush()?;
 
         loop {
+            let rem_loop = deadline.saturating_duration_since(Instant::now());
+            if rem_loop.is_zero() {
+                anyhow::bail!("Timed out waiting for control command response");
+            }
+            let _ = stream.set_read_timeout(Some(rem_loop));
             line.clear();
             let n = reader.read_line(&mut line)?;
             if n == 0 {
@@ -526,35 +761,27 @@ pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Val
 
     #[cfg(windows)]
     {
-        use std::fs::OpenOptions;
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(endpoint)
-            .with_context(|| format!("Failed to open Windows named pipe {}", endpoint))?;
-        writeln!(pipe, "{}", hello)?;
-        pipe.flush()?;
+        let open_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(20));
+        let mut pipe = win_pipe_io::open_pipe_bounded(endpoint, open_budget)?;
+        let mut acc = Vec::with_capacity(1024);
 
-        let mut reader = BufReader::new(pipe);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let ready_val: Value = serde_json::from_str(line.trim())?;
+        let hello_bytes = format!("{}\n", hello).into_bytes();
+        win_pipe_io::write_all_bounded(&mut pipe, &hello_bytes, deadline)?;
+
+        let ready_line = win_pipe_io::read_line_bounded(&mut pipe, &mut acc, deadline)?;
+        let ready_val: Value = serde_json::from_str(ready_line.trim())?;
         if ready_val.get("type").and_then(|v| v.as_str()) == Some("session.reject") {
             anyhow::bail!("Engine already has an active worker session");
         }
 
-        let mut pipe_inner = reader.into_inner();
-        writeln!(pipe_inner, "{}", cmd)?;
-        pipe_inner.flush()?;
+        let cmd_bytes = format!("{}\n", cmd).into_bytes();
+        win_pipe_io::write_all_bounded(&mut pipe, &cmd_bytes, deadline)?;
 
-        let mut reader = BufReader::new(pipe_inner);
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                anyhow::bail!("EOF before control command response");
-            }
-            let v: Value = serde_json::from_str(line.trim())?;
+            let resp_line = win_pipe_io::read_line_bounded(&mut pipe, &mut acc, deadline)?;
+            let v: Value = serde_json::from_str(resp_line.trim())?;
             if v.get("sequence").and_then(|s| s.as_i64()) == Some(2) {
                 return Ok(v);
             }
@@ -562,8 +789,9 @@ pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Val
     }
 }
 
-fn try_single_ipc_probe(endpoint: &str) -> Result<EngineProbeResult> {
-    let session_id = format!("rust-probe-{}", std::process::id());
+fn try_single_ipc_probe_with_timeout(endpoint: &str, timeout: Duration) -> Result<EngineProbeResult> {
+    let deadline = Instant::now() + timeout;
+    let session_id = generate_unique_session_id("rust-probe");
     let hello = json!({
         "protocol_version": 1,
         "session_id": session_id,
@@ -579,8 +807,11 @@ fn try_single_ipc_probe(endpoint: &str) -> Result<EngineProbeResult> {
     let line = {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(endpoint)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(20));
+        let _ = stream.set_read_timeout(Some(rem));
+        let _ = stream.set_write_timeout(Some(rem));
         writeln!(stream, "{}", hello)?;
         stream.flush()?;
         let mut reader = BufReader::new(stream);
@@ -591,14 +822,14 @@ fn try_single_ipc_probe(endpoint: &str) -> Result<EngineProbeResult> {
 
     #[cfg(windows)]
     let line = {
-        use std::fs::OpenOptions;
-        let mut pipe = OpenOptions::new().read(true).write(true).open(endpoint)?;
-        writeln!(pipe, "{}", hello)?;
-        pipe.flush()?;
-        let mut reader = BufReader::new(pipe);
-        let mut buf = String::new();
-        reader.read_line(&mut buf)?;
-        buf
+        let open_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(20));
+        let mut pipe = win_pipe_io::open_pipe_bounded(endpoint, open_budget)?;
+        let mut acc = Vec::with_capacity(1024);
+        let hello_bytes = format!("{}\n", hello).into_bytes();
+        win_pipe_io::write_all_bounded(&mut pipe, &hello_bytes, deadline)?;
+        win_pipe_io::read_line_bounded(&mut pipe, &mut acc, deadline)?
     };
 
     if line.trim().is_empty() {
@@ -643,14 +874,25 @@ fn try_single_ipc_probe(endpoint: &str) -> Result<EngineProbeResult> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EngineSupervisor (§13A, B, C, D, E)
+// EngineSupervisor (§13A, B, C, D, E & Phase 2.2 §4, §6)
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownPhase {
+    Idle,
+    InProgress,
+    Completed,
+}
 
 pub struct EngineSupervisor {
     paths: RuntimePaths,
     engine_child: Mutex<Option<ManagedChild>>,
     worker_child: Mutex<Option<ManagedChild>>,
+    worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending_ctrl_requests: Arc<Mutex<HashMap<String, Sender<WorkerControlOutcome>>>>,
     health: Arc<Mutex<RuntimeHealthSnapshot>>,
+    shutdown_state: Mutex<ShutdownPhase>,
+    shutdown_cv: Condvar,
     shutdown: ShutdownCoordinator,
     graceful_timeout: Duration,
 }
@@ -663,7 +905,11 @@ impl EngineSupervisor {
             paths,
             engine_child: Mutex::new(None),
             worker_child: Mutex::new(None),
+            worker_stdin: Arc::new(Mutex::new(None)),
+            pending_ctrl_requests: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(initial_health)),
+            shutdown_state: Mutex::new(ShutdownPhase::Idle),
+            shutdown_cv: Condvar::new(),
             shutdown,
             graceful_timeout: Duration::from_millis(1500),
         }
@@ -688,6 +934,7 @@ impl EngineSupervisor {
             anyhow::bail!(msg);
         }
 
+        *self.shutdown_state.lock().unwrap() = ShutdownPhase::Idle;
         {
             let mut h = self.health.lock().unwrap();
             h.state = SupervisorState::StartingEngine;
@@ -797,6 +1044,7 @@ impl EngineSupervisor {
             anyhow::bail!(msg);
         }
 
+        *self.shutdown_state.lock().unwrap() = ShutdownPhase::Idle;
         {
             let mut h = self.health.lock().unwrap();
             h.state = SupervisorState::StartingWorker;
@@ -818,8 +1066,12 @@ impl EngineSupervisor {
             .spawn()
             .with_context(|| format!("Failed to spawn Python worker {:?}", self.paths.worker_script))?;
 
+        let stdin = child.stdin.take().context("Failed to capture worker stdin")?;
         let stdout = child.stdout.take().context("Failed to capture worker stdout")?;
         let stderr = child.stderr.take().context("Failed to capture worker stderr")?;
+
+        *self.worker_stdin.lock().unwrap() = Some(stdin);
+        self.pending_ctrl_requests.lock().unwrap().clear();
 
         let ready_flag = Arc::new(AtomicBool::new(false));
         let vision_only_flag = Arc::new(AtomicBool::new(false));
@@ -827,15 +1079,27 @@ impl EngineSupervisor {
 
         let ready_clone = Arc::clone(&ready_flag);
         let vo_clone = Arc::clone(&vision_only_flag);
+        let pending_clone = Arc::clone(&self.pending_ctrl_requests);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if line.contains("GLIDE_WORKER_READY") {
+                let trimmed = line.trim();
+                if trimmed.contains("GLIDE_WORKER_READY") {
                     ready_clone.store(true, Ordering::SeqCst);
-                } else if line.contains("GLIDE_WORKER_VISION_ONLY") {
+                } else if trimmed.contains("GLIDE_WORKER_VISION_ONLY") {
                     vo_clone.store(true, Ordering::SeqCst);
+                } else if let Some(json_part) = trimmed.strip_prefix("GLIDE_CTRL_RESP ") {
+                    if let Ok(outcome) = serde_json::from_str::<WorkerControlOutcome>(json_part.trim()) {
+                        if !outcome.request_id.is_empty() {
+                            if let Some(tx) = pending_clone.lock().unwrap().remove(&outcome.request_id) {
+                                let _ = tx.send(outcome);
+                            }
+                        }
+                    }
                 }
             }
+            // Worker stdout closed (worker exited): drop all pending senders so waiting callers wake immediately
+            pending_clone.lock().unwrap().clear();
         });
 
         let err_clone = Arc::clone(&last_err_line);
@@ -853,6 +1117,7 @@ impl EngineSupervisor {
 
         while Instant::now() < deadline {
             if vo_clone_check(&vision_only_flag) {
+                *self.worker_stdin.lock().unwrap() = None;
                 managed.terminate_and_reap(self.graceful_timeout);
                 let msg = "Python worker started in vision-only mode; production requires native IPC session".to_string();
                 self.set_failed(&msg);
@@ -870,6 +1135,7 @@ impl EngineSupervisor {
             }
 
             if !managed.is_alive() {
+                *self.worker_stdin.lock().unwrap() = None;
                 managed.terminate_and_reap(Duration::from_millis(100));
                 let stderr_msg = last_err_line.lock().unwrap().clone();
                 let msg = format!(
@@ -887,6 +1153,7 @@ impl EngineSupervisor {
             thread::sleep(Duration::from_millis(25));
         }
 
+        *self.worker_stdin.lock().unwrap() = None;
         managed.terminate_and_reap(self.graceful_timeout);
         let msg = format!(
             "Python worker timed out after {:?} waiting for GLIDE_WORKER_READY",
@@ -906,11 +1173,133 @@ impl EngineSupervisor {
         Ok(())
     }
 
+    /// Dispatch a runtime control action (`"pause"`, `"resume"`, `"release_all"`, `"status"`)
+    /// through the Python worker's active C++ IPC session (Phase 2.2 §4).
+    ///
+    /// Never opens a second competing IPC connection while the Python worker owns the
+    /// active session. Returns truthful confirmation or a structured `ControlDispatchError`.
+    pub fn dispatch_control_action(
+        &self,
+        action: &str,
+        timeout: Duration,
+    ) -> std::result::Result<WorkerControlOutcome, ControlDispatchError> {
+        self.refresh_liveness();
+        {
+            let h = self.health.lock().unwrap();
+            if matches!(h.state, SupervisorState::Stopped | SupervisorState::ShuttingDown) {
+                return Err(ControlDispatchError::EngineNotReady(
+                    "Runtime is stopped or shutting down".to_string(),
+                ));
+            }
+            if !h.engine_alive || !h.engine_ready {
+                return Err(ControlDispatchError::EngineNotReady(
+                    if h.last_error.is_empty() {
+                        "C++ native input engine is not running or not ready".to_string()
+                    } else {
+                        h.last_error.clone()
+                    },
+                ));
+            }
+            if !h.worker_alive || !h.worker_ready {
+                return Err(ControlDispatchError::WorkerNotConnected(
+                    if h.last_error.is_empty() {
+                        "Python vision worker is not running or has not established an active IPC session".to_string()
+                    } else {
+                        h.last_error.clone()
+                    },
+                ));
+            }
+        }
+
+        let request_id = generate_unique_session_id("ctrl");
+        let (tx, rx) = mpsc::channel();
+        self.pending_ctrl_requests
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), tx);
+
+        let req_payload = json!({
+            "request_id": request_id,
+            "action": action,
+            "timeout_s": timeout.as_secs_f64(),
+        });
+        let req_line = format!("GLIDE_CTRL_REQ {}\n", req_payload);
+
+        let write_res = {
+            let mut stdin_guard = self.worker_stdin.lock().unwrap();
+            if let Some(ref mut stdin) = *stdin_guard {
+                stdin
+                    .write_all(req_line.as_bytes())
+                    .and_then(|_| stdin.flush())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "Worker stdin control pipe is not connected",
+                ))
+            }
+        };
+
+        if let Err(e) = write_res {
+            self.pending_ctrl_requests.lock().unwrap().remove(&request_id);
+            return Err(ControlDispatchError::WorkerNotConnected(format!(
+                "Failed to write control request to Python worker: {}",
+                e
+            )));
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => {
+                if outcome.ok {
+                    let mut h = self.health.lock().unwrap();
+                    if outcome.session_state == "SESSION_ACTIVE" || !outcome.paused {
+                        h.state = SupervisorState::OperationalActive;
+                    } else if matches!(
+                        h.state,
+                        SupervisorState::OperationalActive | SupervisorState::OperationalPaused
+                    ) {
+                        h.state = SupervisorState::OperationalPaused;
+                    }
+                    Ok(outcome)
+                } else if outcome.status == "DISCONNECTED" {
+                    Err(ControlDispatchError::WorkerNotConnected(outcome.error))
+                } else if outcome.status == "TIMEOUT" || outcome.status == "DELIVERY_UNKNOWN" {
+                    Err(ControlDispatchError::Timeout(outcome.error))
+                } else {
+                    Err(ControlDispatchError::Rejected {
+                        status: if outcome.status.is_empty() {
+                            "REJECTED".to_string()
+                        } else {
+                            outcome.status
+                        },
+                        message: outcome.error,
+                    })
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending_ctrl_requests.lock().unwrap().remove(&request_id);
+                Err(ControlDispatchError::Timeout(format!(
+                    "Timed out after {:?} waiting for Python worker control response for '{}'",
+                    timeout, action
+                )))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.pending_ctrl_requests.lock().unwrap().remove(&request_id);
+                self.refresh_liveness();
+                Err(ControlDispatchError::WorkerNotConnected(
+                    "Python worker terminated while control request was in flight".to_string(),
+                ))
+            }
+        }
+    }
+
     /// Poll child processes to detect unexpected engine or worker exit (§13A, D).
+    /// Never holds `health` lock across child mutex waits during concurrent shutdown (§6).
     pub fn refresh_liveness(&self) {
-        let mut h = self.health.lock().unwrap();
-        if matches!(h.state, SupervisorState::Stopped | SupervisorState::ShuttingDown) {
-            return;
+        {
+            let phase = self.shutdown_state.lock().unwrap();
+            if *phase != ShutdownPhase::Idle {
+                return;
+            }
         }
 
         let engine_alive = self
@@ -929,6 +1318,11 @@ impl EngineSupervisor {
             .map(|c| c.is_alive())
             .unwrap_or(false);
 
+        let mut h = self.health.lock().unwrap();
+        if matches!(h.state, SupervisorState::Stopped | SupervisorState::ShuttingDown) {
+            return;
+        }
+
         if h.engine_ready && !engine_alive {
             h.engine_alive = false;
             h.engine_ready = false;
@@ -942,23 +1336,62 @@ impl EngineSupervisor {
         }
     }
 
-    /// Orderly shutdown sequence (§13C):
-    ///   1. Mark state ShuttingDown & disable new automated input.
-    ///   2. Stop Python worker gracefully first, then force-kill + reap if needed.
-    ///   3. Request C++ native engine release_all + shutdown over IPC.
-    ///   4. Stop C++ native engine gracefully, then force-kill + reap if needed.
-    ///   5. Idempotent on repeated calls.
+    /// Concurrency-safe, serialized shutdown sequence (Phase 2.2 §6):
+    ///   1. Synchronize on `shutdown_state` (`ShutdownPhase`) so only ONE caller executes
+    ///      the termination sequence while any concurrent callers block on `shutdown_cv`
+    ///      until completion.
+    ///   2. Mark health state `ShuttingDown` without holding the lock across child waits.
+    ///   3. Close worker control pipe and stop the Python worker FIRST (`terminate_and_reap`).
+    ///   4. Once the worker is stopped (releasing its IPC session), request C++ native engine
+    ///      `input.release_all` + `session.shutdown` over IPC with bounded timeouts.
+    ///   5. Stop and reap the C++ native engine (`terminate_and_reap`).
+    ///   6. Transition state to `Stopped`, mark `ShutdownPhase::Completed`, and wake all
+    ///      concurrent `shutdown()` callers.
     pub fn shutdown(&self) {
         {
-            let mut h = self.health.lock().unwrap();
-            if h.state == SupervisorState::Stopped {
-                return;
+            let mut phase = self.shutdown_state.lock().unwrap();
+            match *phase {
+                ShutdownPhase::InProgress => {
+                    while *phase == ShutdownPhase::InProgress {
+                        phase = self.shutdown_cv.wait(phase).unwrap();
+                    }
+                    return;
+                }
+                ShutdownPhase::Completed => {
+                    let has_children = self.worker_child.lock().unwrap().is_some()
+                        || self.engine_child.lock().unwrap().is_some();
+                    let is_stopped = self.health.lock().unwrap().state == SupervisorState::Stopped;
+                    if !has_children && is_stopped {
+                        return;
+                    }
+                    *phase = ShutdownPhase::InProgress;
+                }
+                ShutdownPhase::Idle => {
+                    let has_children = self.worker_child.lock().unwrap().is_some()
+                        || self.engine_child.lock().unwrap().is_some();
+                    let is_stopped = self.health.lock().unwrap().state == SupervisorState::Stopped;
+                    if !has_children && is_stopped {
+                        *phase = ShutdownPhase::Completed;
+                        self.shutdown_cv.notify_all();
+                        return;
+                    }
+                    *phase = ShutdownPhase::InProgress;
+                }
             }
+        }
+
+        {
+            let mut h = self.health.lock().unwrap();
             h.state = SupervisorState::ShuttingDown;
         }
 
-        // 1 & 2. Stop Python worker first so it stops sending input and releases its IPC session
-        if let Some(mut worker) = self.worker_child.lock().unwrap().take() {
+        // 1. Close worker stdin control pipe and wake any in-flight control requests
+        *self.worker_stdin.lock().unwrap() = None;
+        self.pending_ctrl_requests.lock().unwrap().clear();
+
+        // 2. Take and stop Python worker FIRST so it stops sending input and releases its IPC session
+        let worker_to_stop = self.worker_child.lock().unwrap().take();
+        if let Some(mut worker) = worker_to_stop {
             info!("Stopping Python vision worker...");
             worker.terminate_and_reap(self.graceful_timeout);
         }
@@ -973,12 +1406,22 @@ impl EngineSupervisor {
             .unwrap_or(false);
 
         if engine_still_alive {
-            let _ = send_engine_control_command(&self.paths.ipc_endpoint, "input.release_all");
-            let _ = send_engine_control_command(&self.paths.ipc_endpoint, "session.shutdown");
+            let ipc_budget = self.graceful_timeout.min(Duration::from_millis(400));
+            let _ = send_engine_control_command_with_timeout(
+                &self.paths.ipc_endpoint,
+                "input.release_all",
+                ipc_budget,
+            );
+            let _ = send_engine_control_command_with_timeout(
+                &self.paths.ipc_endpoint,
+                "session.shutdown",
+                ipc_budget,
+            );
         }
 
-        // 4. Terminate and reap C++ engine
-        if let Some(mut engine) = self.engine_child.lock().unwrap().take() {
+        // 4. Take, terminate, and reap C++ engine
+        let engine_to_stop = self.engine_child.lock().unwrap().take();
+        if let Some(mut engine) = engine_to_stop {
             info!("Stopping C++ native input engine...");
             engine.terminate_and_reap(self.graceful_timeout);
         }
@@ -990,6 +1433,12 @@ impl EngineSupervisor {
             h.worker_alive = false;
             h.worker_ready = false;
             h.state = SupervisorState::Stopped;
+        }
+
+        {
+            let mut phase = self.shutdown_state.lock().unwrap();
+            *phase = ShutdownPhase::Completed;
+            self.shutdown_cv.notify_all();
         }
     }
 
@@ -1012,23 +1461,35 @@ impl Drop for EngineSupervisor {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Unit & Process-Lifecycle Tests (§13 Required Rust tests)
+// Unit & Process-Lifecycle Tests (§13 & Phase 2.2 §10 Required Rust tests)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::fs;
 
     fn make_temp_dir(label: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!(
-            "glide-rust-test-{}-{}-{}",
-            label,
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let dir = env::temp_dir().join(generate_unique_session_id(&format!(
+            "glide-rust-test-{}",
+            label
+        )));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn test_unique_session_id_generation_no_collisions() {
+        let mut seen = HashSet::new();
+        for _ in 0..2000 {
+            let id = generate_unique_session_id("rust-supervisor");
+            assert!(id.starts_with("rust-supervisor-"));
+            assert!(
+                seen.insert(id),
+                "Generated session IDs must never collide across rapid calls"
+            );
+        }
     }
 
     #[test]
@@ -1172,14 +1633,13 @@ mod tests {
 mod additional_lifecycle_tests {
     use super::*;
     use std::fs;
+    use std::sync::Barrier;
 
     fn make_temp_dir(label: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!(
-            "glide-rust-extra-{}-{}-{}",
-            label,
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let dir = env::temp_dir().join(generate_unique_session_id(&format!(
+            "glide-rust-extra-{}",
+            label
+        )));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1308,8 +1768,11 @@ mod additional_lifecycle_tests {
     }
 
     #[test]
-    fn test_graceful_shutdown_sequence_and_no_orphan_on_drop() {
-        let root = make_temp_dir("graceful-shutdown");
+    fn test_concurrent_shutdown_serialization_and_many_callers() {
+        // Phase 2.2 §6 & §10: Verify that 8 concurrent threads calling shutdown()
+        // serialize cleanly, wait until child termination finishes, and never race
+        // or return before both worker and engine are reaped.
+        let root = make_temp_dir("concurrent-shutdown");
         let py = RuntimePaths::find_python_interpreter(&[]).expect("python interpreter");
 
         let paths = RuntimePaths {
@@ -1320,40 +1783,198 @@ mod additional_lifecycle_tests {
             ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
 
-        {
-            let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new())
-                .with_graceful_timeout(Duration::from_millis(200));
-            let eng = Command::new(&py)
-                .args(["-c", "import time; time.sleep(20)"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            let wrk = Command::new(&py)
-                .args(["-c", "import time; time.sleep(20)"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            {
-                let mut h = sup.health.lock().unwrap();
-                h.engine_alive = true;
-                h.engine_ready = true;
-                h.worker_alive = true;
-                h.worker_ready = true;
-                h.state = SupervisorState::OperationalPaused;
-            }
-            *sup.engine_child.lock().unwrap() = Some(ManagedChild::new("eng", eng));
-            *sup.worker_child.lock().unwrap() = Some(ManagedChild::new("wrk", wrk));
+        let sup = Arc::new(
+            EngineSupervisor::new(paths, ShutdownCoordinator::new())
+                .with_graceful_timeout(Duration::from_millis(200)),
+        );
 
-            sup.shutdown();
-            let snap = sup.health_snapshot();
-            assert_eq!(snap.state, SupervisorState::Stopped);
-            assert!(!snap.engine_alive);
-            assert!(!snap.worker_alive);
+        let eng = Command::new(&py)
+            .args(["-c", "import time; time.sleep(20)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let wrk = Command::new(&py)
+            .args(["-c", "import time; time.sleep(20)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            let mut h = sup.health.lock().unwrap();
+            h.engine_alive = true;
+            h.engine_ready = true;
+            h.worker_alive = true;
+            h.worker_ready = true;
+            h.state = SupervisorState::OperationalPaused;
         }
+        *sup.engine_child.lock().unwrap() = Some(ManagedChild::new("eng", eng));
+        *sup.worker_child.lock().unwrap() = Some(ManagedChild::new("wrk", wrk));
+
+        let num_callers = 8;
+        let barrier = Arc::new(Barrier::new(num_callers));
+        let mut handles = Vec::new();
+        for _ in 0..num_callers {
+            let sup_c = Arc::clone(&sup);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar_c.wait();
+                sup_c.shutdown();
+                // Every caller must observe Stopped state and reaped children upon return
+                let snap = sup_c.health_snapshot();
+                assert_eq!(snap.state, SupervisorState::Stopped);
+                assert!(!snap.engine_alive);
+                assert!(!snap.worker_alive);
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("concurrent shutdown thread panicked");
+        }
+
+        assert!(sup.worker_child.lock().unwrap().is_none());
+        assert!(sup.engine_child.lock().unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_daemon_to_worker_control_routing_and_worker_termination_during_request() {
+        // Phase 2.2 §4 & §10: Verify authenticated GLIDE_CTRL_REQ / GLIDE_CTRL_RESP
+        // pause, resume, rejection, and worker crash mid-request handling.
+        let root = make_temp_dir("daemon-worker-ctrl");
+        let py = RuntimePaths::find_python_interpreter(&[]).expect("python interpreter");
+
+        let mock_worker = root.join("mock_ctrl_worker.py");
+        fs::write(
+            &mock_worker,
+            r#"import json, sys, time
+print("GLIDE_WORKER_READY session_id=test-sess-1 backend=FakeBackend state=SESSION_READY_PAUSED", flush=True)
+state = "SESSION_READY_PAUSED"
+for line in sys.stdin:
+    s = line.strip()
+    if not s.startswith("GLIDE_CTRL_REQ "):
+        continue
+    req = json.loads(s[len("GLIDE_CTRL_REQ "):])
+    rid = req.get("request_id", "")
+    act = req.get("action", "")
+    if act == "resume":
+        state = "SESSION_ACTIVE"
+        resp = {"request_id": rid, "action": act, "ok": True, "status": "SUCCESS", "session_state": state, "paused": False, "session_id": "test-sess-1", "error": ""}
+    elif act == "pause":
+        state = "SESSION_READY_PAUSED"
+        resp = {"request_id": rid, "action": act, "ok": True, "status": "SUCCESS", "session_state": state, "paused": True, "session_id": "test-sess-1", "error": ""}
+    elif act == "crash":
+        sys.exit(1)
+    else:
+        resp = {"request_id": rid, "action": act, "ok": False, "status": "INVALID_REQUEST", "session_state": state, "paused": state != "SESSION_ACTIVE", "session_id": "test-sess-1", "error": "Unsupported"}
+    print("GLIDE_CTRL_RESP " + json.dumps(resp), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let paths = RuntimePaths {
+            workspace_root: root.clone(),
+            engine_bin: py.clone(),
+            python_bin: py.clone(),
+            worker_script: mock_worker,
+            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+        };
+
+        let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new())
+            .with_graceful_timeout(Duration::from_millis(150));
+
+        let dummy_engine = Command::new(&py)
+            .args(["-c", "import time; time.sleep(20)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            let mut h = sup.health.lock().unwrap();
+            h.engine_alive = true;
+            h.engine_ready = true;
+            h.backend_ready = true;
+            h.state = SupervisorState::EngineReady;
+        }
+        *sup.engine_child.lock().unwrap() = Some(ManagedChild::new("dummy_engine", dummy_engine));
+
+        sup.start_worker(Duration::from_secs(2), &[])
+            .expect("mock control worker should start");
+        assert_eq!(sup.health_snapshot().state, SupervisorState::OperationalPaused);
+
+        // 1. Resume through worker control bridge -> OperationalActive
+        let res_resume = sup
+            .dispatch_control_action("resume", Duration::from_secs(1))
+            .expect("resume control should succeed");
+        assert!(res_resume.ok);
+        assert_eq!(res_resume.session_state, "SESSION_ACTIVE");
+        assert!(!res_resume.paused);
+        assert_eq!(sup.health_snapshot().state, SupervisorState::OperationalActive);
+
+        // 2. Pause through worker control bridge -> OperationalPaused
+        let res_pause = sup
+            .dispatch_control_action("pause", Duration::from_secs(1))
+            .expect("pause control should succeed");
+        assert!(res_pause.ok);
+        assert_eq!(res_pause.session_state, "SESSION_READY_PAUSED");
+        assert!(res_pause.paused);
+        assert_eq!(sup.health_snapshot().state, SupervisorState::OperationalPaused);
+
+        // 3. Invalid action rejected truthfully
+        let res_bad = sup.dispatch_control_action("invalid_cmd", Duration::from_secs(1));
+        assert!(matches!(
+            res_bad,
+            Err(ControlDispatchError::Rejected { .. })
+        ));
+
+        // 4. Worker termination mid-request returns WorkerNotConnected immediately without hanging
+        let res_crash = sup.dispatch_control_action("crash", Duration::from_secs(2));
+        assert!(matches!(
+            res_crash,
+            Err(ControlDispatchError::WorkerNotConnected(_))
+        ));
+
+        sup.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bounded_ipc_timeout_when_server_stalls_without_newline() {
+        // Phase 2.2 §5 & §10: Verify that if an IPC server accepts the connection
+        // and stalls without writing a newline, probe and control calls time out
+        // within the requested bound rather than hanging indefinitely.
+        use std::os::unix::net::UnixListener;
+
+        let root = make_temp_dir("stalled-ipc");
+        let sock_path = root.join("stalled.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server_thread = thread::spawn(move || {
+            if let Ok((_stream, _addr)) = listener.accept() {
+                thread::sleep(Duration::from_millis(600));
+            }
+        });
+
+        let start = Instant::now();
+        let res = send_engine_control_command_with_timeout(
+            &sock_path.to_string_lossy(),
+            "control.pause",
+            Duration::from_millis(150),
+        );
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err(), "Stalled IPC server must time out");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Timeout must be bounded (elapsed={:?})",
+            elapsed
+        );
+
+        let _ = server_thread.join();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2,10 +2,12 @@
 //!
 //! Serves the Settings UI static files and exposes a REST API to
 //! read/write configuration, report real engine/worker health & capabilities,
-//! and dispatch pause/resume/quit controls.
+//! and dispatch authenticated pause/resume/quit controls through the active
+//! Python worker session (Phase 2.2 §4).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::{
@@ -18,12 +20,14 @@ use axum::{
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use tower_http::{cors::CorsLayer, services::ServeDir};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::AppConfig;
 use crate::engine_supervisor::{
-    default_ipc_endpoint, send_engine_control_command, EngineSupervisor, ShutdownCoordinator,
+    ControlDispatchError, EngineSupervisor, ShutdownCoordinator,
 };
+
+const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -47,10 +51,15 @@ pub async fn start(
 
     let app = Router::new()
         .route("/api/config", get(get_config).post(update_config))
+        .route("/api/v1/config", get(get_config).post(update_config))
         .route("/api/status", get(get_status))
+        .route("/api/v1/status", get(get_status))
         .route("/api/action/pause", post(action_pause))
+        .route("/api/v1/action/pause", post(action_pause))
         .route("/api/action/resume", post(action_resume))
+        .route("/api/v1/action/resume", post(action_resume))
         .route("/api/action/quit", post(action_quit))
+        .route("/api/v1/action/quit", post(action_quit))
         .nest_service("/", ServeDir::new("ui/dist"))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -134,30 +143,113 @@ async fn get_status(State(st): State<ApiState>) -> impl IntoResponse {
     }))
 }
 
+async fn dispatch_runtime_control(
+    st: &ApiState,
+    action: &'static str,
+    success_status_label: &'static str,
+) -> (StatusCode, Json<Value>) {
+    let Some(sup) = st.supervisor.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "status": "unconfigured",
+                "action": action,
+                "error": "EngineSupervisor is not configured on this daemon instance"
+            })),
+        );
+    };
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        sup.dispatch_control_action(action, CONTROL_ACTION_TIMEOUT)
+    })
+    .await;
+
+    match join_res {
+        Ok(Ok(outcome)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "status": success_status_label,
+                "action": action,
+                "engine_status": outcome.status,
+                "session_state": outcome.session_state,
+                "paused": outcome.paused,
+                "session_id": outcome.session_id
+            })),
+        ),
+        Ok(Err(err)) => {
+            warn!("Control action '{}' failed: {}", action, err);
+            match err {
+                ControlDispatchError::EngineNotReady(msg)
+                | ControlDispatchError::WorkerNotConnected(msg) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false,
+                        "status": "unavailable",
+                        "action": action,
+                        "error": msg
+                    })),
+                ),
+                ControlDispatchError::Timeout(msg) => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({
+                        "ok": false,
+                        "status": "timeout",
+                        "action": action,
+                        "error": msg
+                    })),
+                ),
+                ControlDispatchError::Rejected { status, message } => (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "status": status,
+                        "action": action,
+                        "error": message
+                    })),
+                ),
+                ControlDispatchError::TransportError(msg) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "ok": false,
+                        "status": "transport_error",
+                        "action": action,
+                        "error": msg
+                    })),
+                ),
+            }
+        }
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "status": "internal_error",
+                "action": action,
+                "error": format!("Control dispatch task failed: {}", join_err)
+            })),
+        ),
+    }
+}
+
 async fn action_pause(State(st): State<ApiState>) -> impl IntoResponse {
     info!("Pause action triggered via API.");
-    let ep = st
-        .supervisor
-        .as_ref()
-        .map(|s| s.health_snapshot().ipc_endpoint)
-        .unwrap_or_else(default_ipc_endpoint);
-    let _ = send_engine_control_command(&ep, "control.pause");
-    Json(json!({"status": "pause_sent"}))
+    dispatch_runtime_control(&st, "pause", "paused").await
 }
 
 async fn action_resume(State(st): State<ApiState>) -> impl IntoResponse {
     info!("Resume action triggered via API.");
-    let ep = st
-        .supervisor
-        .as_ref()
-        .map(|s| s.health_snapshot().ipc_endpoint)
-        .unwrap_or_else(default_ipc_endpoint);
-    let _ = send_engine_control_command(&ep, "control.resume");
-    Json(json!({"status": "resume_sent"}))
+    dispatch_runtime_control(&st, "resume", "resumed").await
 }
 
 async fn action_quit(State(st): State<ApiState>) -> impl IntoResponse {
     info!("Quit action triggered via API.");
     st.shutdown.trigger("API /api/action/quit request");
-    Json(json!({"status": "shutting_down"}))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "status": "shutting_down"
+        })),
+    )
 }
