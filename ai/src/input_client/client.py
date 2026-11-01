@@ -392,6 +392,9 @@ class InputClient:
         self._lock = threading.RLock()
         self._connected = False
         self._stopped = False
+        # Monotonically increasing connection generation. Background tasks are
+        # bound to one generation so an old heartbeat cannot write into a new session.
+        self._connection_generation = 0
         self._reconnecting = False
         self._quarantining = False
 
@@ -552,7 +555,10 @@ class InputClient:
             self._stopped = False
             self._sock = sock
             self._connected = True
+            self._connection_generation += 1
+            connection_generation = self._connection_generation
             self._session_id = str(uuid.uuid4())
+            connection_session_id = self._session_id
             self._sequence = 0
             self._session_state = "WAITING_FOR_SESSION"
             self._paused = True
@@ -588,6 +594,7 @@ class InputClient:
             },
             critical=True,
             emergency_release=True,
+            expected_generation=connection_generation,
         )
         if rec is None:
             self._cleanup_connection(mark_stopped=False)
@@ -606,7 +613,7 @@ class InputClient:
         self._display_event.wait(timeout=0.5)
 
         # Start heartbeat thread
-        self._start_heartbeat()
+        self._start_heartbeat(connection_generation, connection_session_id)
         log.info(
             "Connected to native engine (session=%s, backend=%s, ready=%s, state=%s)",
             self._session_id,
@@ -630,6 +637,9 @@ class InputClient:
         with self._lock:
             if mark_stopped:
                 self._stopped = True
+            # Invalidate all background work tied to the old transport before
+            # releasing the lock or allowing a subsequent connection to start.
+            self._connection_generation += 1
             was_connected = self._connected
             old_session_id = self._session_id
             self._connected = False
@@ -793,6 +803,7 @@ class InputClient:
         coalesce_key: Optional[str] = None,
         enqueue_timeout: Optional[float] = None,
         on_complete: Optional[Callable[[CommandRecord], None]] = None,
+        expected_generation: Optional[int] = None,
     ) -> Optional[CommandRecord]:
         is_emergency = (
             self._is_emergency_release_command(msg_type, payload)
@@ -810,6 +821,8 @@ class InputClient:
         fail_closed_reason: Optional[str] = None
 
         with self._queue_cond:
+            if expected_generation is not None and expected_generation != self._connection_generation:
+                return None
             if not self._connected or self._stopped:
                 return None
 
@@ -851,6 +864,8 @@ class InputClient:
                 if remaining <= 0.0:
                     break
                 self._queue_cond.wait(timeout=min(0.04, remaining))
+                if expected_generation is not None and expected_generation != self._connection_generation:
+                    return None
                 if not self._connected or self._stopped:
                     return None
 
@@ -1186,19 +1201,59 @@ class InputClient:
             except Exception:
                 pass
 
-    def _start_heartbeat(self) -> None:
-        if self._hb_thread and self._hb_thread.is_alive():
-            return
-        self._hb_thread = threading.Thread(
-            target=self._heartbeat_loop, name="glide-ipc-heartbeat", daemon=True
-        )
-        self._hb_thread.start()
+    def _start_heartbeat(self, generation: int, session_id: str) -> None:
+        # Always start a thread for the new connection generation. A previous
+        # generation's heartbeat thread may still be sleeping; it will observe
+        # the generation mismatch and exit without writing to this session.
+        with self._lock:
+            if (
+                self._stopped
+                or not self._connected
+                or self._connection_generation != generation
+                or self._session_id != session_id
+                or not self._handshake_ok
+            ):
+                return
+            thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(generation, session_id),
+                name=f"glide-ipc-heartbeat-{generation}",
+                daemon=True,
+            )
+            self._hb_thread = thread
+        thread.start()
 
-    def _heartbeat_loop(self) -> None:
-        while not self._stopped and self.connected:
+    def _heartbeat_loop(self, generation: int, session_id: str) -> None:
+        while True:
+            with self._lock:
+                if (
+                    self._stopped
+                    or not self._connected
+                    or self._connection_generation != generation
+                    or self._session_id != session_id
+                    or not self._handshake_ok
+                ):
+                    return
+
             time.sleep(self.HEARTBEAT_INTERVAL)
-            if self.connected and not self._stopped:
-                self._enqueue_command("health.heartbeat", {}, critical=True, enqueue_timeout=0.05)
+
+            with self._lock:
+                if (
+                    self._stopped
+                    or not self._connected
+                    or self._connection_generation != generation
+                    or self._session_id != session_id
+                    or not self._handshake_ok
+                ):
+                    return
+
+            self._enqueue_command(
+                "health.heartbeat",
+                {},
+                critical=True,
+                enqueue_timeout=0.05,
+                expected_generation=generation,
+            )
 
     # ── Command Execution & Verification Helpers (§2) ─────────────────────────
 
