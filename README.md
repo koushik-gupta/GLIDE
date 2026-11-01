@@ -5,17 +5,17 @@
 </p>
 
 <p align="center">
-  <strong>A hand-first desktop interaction system.</strong><br/>
-  Bringing gesture control and gaze-based pointer positioning to Windows, with explicit voice actions on the roadmap.
+  <strong>A hand-first, cross-platform desktop interaction system.</strong><br/>
+  One shared interaction core, with native input backends for Windows, macOS and Linux as implementation progresses.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%2010%2B-17231D?style=flat-square&logo=windows&logoColor=91F5B4" alt="Windows 10 and later" />
+  <img src="https://img.shields.io/badge/CURRENT%20PROTOTYPE-WINDOWS-17231D?style=flat-square&logo=windows&logoColor=91F5B4" alt="Current prototype baseline: Windows" />
   <img src="https://img.shields.io/badge/PYTHON-3.11-17231D?style=flat-square&logo=python&logoColor=91F5B4" alt="Python 3.11" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-17231D?style=flat-square&logo=cplusplus&logoColor=91F5B4" alt="C++20" />
   <img src="https://img.shields.io/badge/INTERFACE-REACT%20%2B%20VITE-17231D?style=flat-square&logo=react&logoColor=91F5B4" alt="React and Vite" />
   <a href="https://github.com/koushik-gupta/GLIDE/actions/workflows/cpp-engine-windows.yml">
-    <img src="https://img.shields.io/badge/CI-WINDOWS%20BUILD%20%26%20TESTS-17231D?style=flat-square&logo=githubactions&logoColor=91F5B4" alt="Windows build and test workflow" />
+    <img src="https://img.shields.io/badge/CI-WINDOWS%20BACKEND%20BUILD%20%26%20TESTS-17231D?style=flat-square&logo=githubactions&logoColor=91F5B4" alt="Windows native backend build and test workflow" />
   </a>
 </p>
 
@@ -34,7 +34,7 @@
 
 **GLIDE turns natural movement into desktop control.**
 
-The goal is simple: make interacting with a computer feel less tied to a physical mouse. A webcam reads hand and face landmarks; the active controller interprets movement and gestures; Windows receives the resulting pointer input.
+The goal is simple: make interacting with a computer feel less tied to a physical mouse. A webcam reads hand and face landmarks; the shared interaction core interprets movement and gestures; the selected native backend delivers pointer input to the operating system. The current prototype is Windows-specific; the approved target architecture adds macOS and Linux backends.
 
 The product is being built around three complementary modalities:
 
@@ -49,11 +49,11 @@ Voice interaction is a roadmap item, not an implemented feature. The current Pyt
 ## Interaction in motion
 
 <p align="center">
-  <img src="docs/assets/glide-interaction-loop.gif" alt="Animated interaction flow: webcam capture moves through the active Python controller to Windows pointer input. C++ and the desktop interface are shown separately." width="100%" />
+  <img src="docs/assets/glide-interaction-loop.gif" alt="Animated interaction flow for the current Windows prototype: webcam capture moves through the Python controller to Windows pointer input. C++ and the desktop interface are shown separately." width="100%" />
 </p>
 
 <p align="center">
-  <sub>The animated pulse illustrates the active Python path; it is not a live telemetry feed. <a href="docs/assets/glide-interaction-loop.svg">View the static SVG version</a>.</sub>
+  <sub>The animated pulse illustrates the current Windows-specific Python prototype path; it is not a live telemetry feed. <a href="docs/assets/glide-interaction-loop.svg">View the static SVG version</a>.</sub>
 </p>
 
 ## Capabilities
@@ -69,7 +69,7 @@ Voice interaction is a roadmap item, not an implemented feature. The current Pyt
 | **Pinch interaction** | Handles click and held-button drag states |
 | **Two-finger scrolling** | Scrolls vertically with adjustable speed and direction |
 | **Gaze positioning** | Uses fixation/dwell logic to reposition the pointer |
-| **Physical mouse override** | Gives control back to the physical mouse when it is moved |
+| **Physical mouse override** | Gives control back to the physical mouse when it is moved in the current Windows prototype |
 | **Debug HUD** | Shows the camera feed and controller state |
 | **CSV telemetry** | Can record per-frame controller data for debugging |
 
@@ -114,7 +114,9 @@ GLIDE is a work in progress. The repository contains multiple components, but th
 
 **Important:** the currently runnable controller is <code>ai/src/main_hybrid.py</code>. It sends input directly through Python's Windows input layer. The C++ engine has its own IPC server and input routing, but the active Python controller does not yet send events through it. Launching both processes does not connect them.
 
-## Quick start
+## Quick start — current Windows prototype
+
+This quick start runs the existing Windows-specific prototype. It does not imply that macOS or Linux runtime backends are implemented yet.
 
 ### Requirements
 
@@ -158,7 +160,7 @@ To start with the five-point gaze calibration:
 
 ## Under the hood
 
-The main path below is the part that currently runs. The supporting components are shown separately so the diagram does not imply integrations that are not active yet.
+The main path below is the part that currently runs on Windows only. The supporting components are shown separately so the diagram does not imply integrations that are not active yet.
 
 ~~~mermaid
 flowchart LR
@@ -180,7 +182,7 @@ flowchart LR
 
 ### Target cross-platform architecture
 
-The diagram below is the **intended GLIDE architecture**. It expands the current prototype into one shared vision and interaction pipeline, one native input router, and OS-specific adapters. It is a design target, not a claim that all backends are already implemented or connected.
+The diagram below is the **approved GLIDE architecture and implementation target**. It expands the current prototype into one shared vision and interaction pipeline, one native input router, and OS-specific adapters. It is a design target, not a claim that all backends are already implemented or connected.
 
 ~~~mermaid
 flowchart TB
@@ -244,7 +246,7 @@ flowchart TB
   <sub><strong>One shared product, one input contract, platform-specific native adapters.</strong></sub>
 </p>
 
-The operating-system backend arrows are alternatives selected for the active platform/session, not simultaneous input paths. Linux Wayland support depends on the compositor's consent-backed portal and EIS/libei support.
+The operating-system backend arrows are alternatives selected for the active platform/session, not simultaneous input paths. The current prototype is Windows-only; the other backends are target work and must not be represented as implemented until tested. Linux Wayland support depends on the compositor's consent-backed portal and EIS/libei support.
 
 For the complete design—including IPC contracts, permission handling, coordinate mapping, safety/watchdogs, packaging, CI and the migration plan—see the [Cross-platform architecture specification](docs/12_CROSS_PLATFORM_ARCHITECTURE.md).
 
@@ -254,7 +256,7 @@ For the complete design—including IPC contracts, permission handling, coordina
 | Layer | Stack | Responsibility |
 |---|---|---|
 | Vision and control | Python, MediaPipe, OpenCV, NumPy | Capture, landmark tracking and hand/gaze interpretation |
-| Native input engine | C++20, CMake | Shared routing and safety; Win32 is the current backend, with Quartz/XTest/libei in the cross-platform target |
+| Native input engine | C++20, CMake | Shared routing and safety; Win32 is the current implementation baseline, with Quartz/CoreGraphics, XTest and Portal + EIS/libei as target backends |
 | Desktop service | Rust, Tokio, Axum, WebView2 | Local service and desktop lifecycle foundation |
 | Interface | React 19, Vite, Tailwind CSS | Settings interface |
 | Tests and automation | pytest, CTest, GitHub Actions | Regression checks and Windows C++ build/test workflow |
@@ -314,7 +316,7 @@ This starts/builds the interface only. It does not automatically start the Rust 
 
 ## Safety first
 
-GLIDE can move the real Windows pointer and send mouse-button events.
+The current Windows prototype can move the real Windows pointer and send mouse-button events. The target architecture routes such actions through the platform backend selected for the user's OS/session.
 
 - Test with a harmless window and avoid destructive controls.
 - Keep the physical mouse accessible to override vision control.
