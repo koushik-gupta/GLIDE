@@ -4,14 +4,24 @@ on:
   push:
     branches:
       - main
+      - feat/cross-platform-ipc-phase2
+      - "feat/**"
       - "fix/**"
   pull_request:
     branches:
       - main
+      - feat/cross-platform-ipc-phase2
     paths:
       - "CMakeLists.txt"
-      - "core/**"
-      - ".github/workflows/cpp-engine-linux.yml"
+      - "core/CMakeLists.txt"
+      - "core/tests/CMakeLists.txt"
+      - "core/include/**"
+      - "core/src/**"
+      - "core/tests/**"
+      - "ai/src/**"
+      - "ai/tests/**"
+      - "daemon/**"
+      - ".github/workflows/**"
 
 permissions:
   contents: read
@@ -24,7 +34,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install X11 / XTest development libraries
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install X11 / XTest / XRandR development libraries
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -34,6 +49,11 @@ jobs:
             cmake \
             ninja-build
 
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest numpy
+
       - name: Configure
         run: cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
 
@@ -42,16 +62,6 @@ jobs:
 
       - name: Run C++ regression tests
         run: ctest --test-dir build --output-on-failure
-        # NOTE: X11Backend injection tests require a running X server.
-        # GitHub-hosted ubuntu-24.04 runners do not provide a display by default.
-        # The fake-backend contract tests (test_input_backend) use FakeBackend
-        # and run without a display -- they always pass.
-        # X11Backend integration tests must be run on real hardware or a VM
-        # with Xvfb: `Xvfb :99 & DISPLAY=:99 ctest`.
 
-  # Wayland integration: explicitly documented as not yet implemented.
-  # Technical blocker: libei-dev + D-Bus XDG Desktop Portal RemoteDesktop
-  # session handshake requires a running compositor (not available in CI).
-  # Status: WaylandBackend.cpp is a documented stub that reports the backend
-  # as unavailable. No CI job is defined until libei is integrated.
-  # See docs/12_CROSS_PLATFORM_ARCHITECTURE.md §5.4 for the full blocker log.
+      - name: Run Linux Unix-socket C++/Python integration tests
+        run: pytest ai/tests/test_cpp_python_ipc.py ai/tests/test_ipc_integration.py -v

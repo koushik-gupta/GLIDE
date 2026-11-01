@@ -4,14 +4,24 @@ on:
   push:
     branches:
       - main
+      - feat/cross-platform-ipc-phase2
+      - "feat/**"
       - "fix/**"
   pull_request:
     branches:
       - main
+      - feat/cross-platform-ipc-phase2
     paths:
       - "CMakeLists.txt"
-      - "core/**"
-      - ".github/workflows/cpp-engine-macos.yml"
+      - "core/CMakeLists.txt"
+      - "core/tests/CMakeLists.txt"
+      - "core/include/**"
+      - "core/src/**"
+      - "core/tests/**"
+      - "ai/src/**"
+      - "ai/tests/**"
+      - "daemon/**"
+      - ".github/workflows/**"
 
 permissions:
   contents: read
@@ -24,6 +34,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest numpy
+
       - name: Configure
         run: cmake -S . -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
 
@@ -32,8 +52,6 @@ jobs:
 
       - name: Run C++ regression tests
         run: ctest --test-dir build --output-on-failure
-        # NOTE: The Quartz/CoreGraphics backend requires Accessibility permission
-        # which is not available on GitHub-hosted runners. The gestureflow_core
-        # binary will start but BackendFactory will report QuartzBackend as
-        # unavailable (permission denied). The fake-backend contract tests
-        # (test_input_backend) run without a desktop session and always pass.
+
+      - name: Run macOS Unix-socket C++/Python integration tests
+        run: pytest ai/tests/test_cpp_python_ipc.py ai/tests/test_ipc_integration.py -v

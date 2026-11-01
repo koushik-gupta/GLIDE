@@ -1,22 +1,9 @@
-//! The window and the tray.
+//! The window and the tray (§13A).
 //!
-//! This module is what makes GestureFlow an application rather than a web page
-//! that happens to run on localhost. It owns two things that must live on
-//! Windows' UI thread:
-//!
-//!   · the tray icon, which is how the user reaches the app at all — the
-//!     daemon normally starts hidden, so the tray is the entry point;
-//!   · the settings window, a real WebView2 window pointed at the daemon's own
-//!     loopback UI.
-//!
-//! Threading: Win32 requires the thread that creates a window to pump its
-//! message loop, so the whole tao event loop runs on the process's main thread
-//! and the tokio runtime (API server, engine supervision) runs on a worker
-//! thread. That inversion is performed in `main.rs`.
-//!
-//! Why a window and not a browser tab: a tab is a document, with a URL bar, a
-//! history, and a close button that kills the app. A boot-time utility needs a
-//! window whose close button only hides it, and which the tray can bring back.
+//! Integrates with ShutdownCoordinator so selecting Quit in the tray or
+//! receiving an external shutdown signal cleanly exits the UI event loop
+//! (ControlFlow::Exit) instead of calling std::process::exit(0) and leaving
+//! orphan worker/engine processes behind.
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -30,16 +17,14 @@ use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
 use crate::autostart;
 use crate::config::AppConfig;
+use crate::engine_supervisor::ShutdownCoordinator;
 
-/// Messages from the tray into the event loop. Both the tray and its menu
-/// deliver events on their own channels, so they are forwarded here to be
-/// handled on the UI thread, where the window lives.
 enum UserEvent {
     Menu(MenuId),
     Tray(TrayIconEvent),
+    ShutdownRequested,
 }
 
-/// Menu item ids, resolved by comparison against the ids the events carry.
 struct Ids {
     open: MenuId,
     pause: MenuId,
@@ -48,12 +33,6 @@ struct Ids {
     quit: MenuId,
 }
 
-/// A 32×32 reticle, drawn in code.
-///
-/// Generated rather than loaded from disk: `assets/icons/` is empty, and an app
-/// whose tray icon is a missing-file error is worse than one whose tray icon is
-/// a plain ring. Cobalt ring, solid centre, transparent elsewhere — the same
-/// mark the rail shows in the window.
 fn reticle_rgba(size: u32) -> Vec<u8> {
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     let centre = size as f32 / 2.0;
@@ -67,8 +46,6 @@ fn reticle_rgba(size: u32) -> Vec<u8> {
             let dy = y as f32 + 0.5 - centre;
             let distance = (dx * dx + dy * dy).sqrt();
 
-            // A cheap one-pixel feather: Windows draws this at 16px most of the
-            // time, and a hard edge there reads as a jagged blob.
             let ring_alpha = (ring_outer - distance).min(distance - ring_inner).clamp(0.0, 1.0);
             let dot_alpha = (dot - distance).clamp(0.0, 1.0);
 
@@ -87,11 +64,6 @@ fn reticle_rgba(size: u32) -> Vec<u8> {
     rgba
 }
 
-/// POST a fire-and-forget action to our own API.
-///
-/// Hand-rolled rather than pulling in an HTTP client: this is one request to
-/// 127.0.0.1 whose response nobody reads. A blocking TCP write is the honest
-/// amount of machinery for that.
 fn post_action(port: u16, action: &str) {
     use std::io::Write;
     use std::net::TcpStream;
@@ -113,9 +85,11 @@ fn post_action(port: u16, action: &str) {
     }
 }
 
-/// Run the tray and the settings window. Blocks the calling thread, which must
-/// be the process's main thread.
-pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result<()> {
+pub fn run(
+    config: Arc<RwLock<AppConfig>>,
+    shutdown: ShutdownCoordinator,
+    open_window_on_start: bool,
+) -> Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
     let window = WindowBuilder::new()
@@ -136,21 +110,16 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
 
     let webview = wry::WebViewBuilder::new()
         .with_url(format!("http://127.0.0.1:{port}/"))
-        // The UI is same-origin with the API, so it needs nothing relaxed to
-        // reach it — no CORS escape hatch, no injected shim.
         .with_background_color((8, 9, 12, 255))
         .build(&window)
-        .context("failed to create the WebView2 view")?;
+        .context("failed to create the WebView view")?;
 
-    // ── Tray ────────────────────────────────────────────────────────────────
     let menu = Menu::new();
     let open_item = MenuItem::new("Open GestureFlow", true, None);
     let pause_item = MenuItem::new("Pause tracking", true, None);
     let resume_item = MenuItem::new("Resume tracking", true, None);
-    // The checkmark is read from the registry once, at startup, and is the
-    // window's own source of truth for this setting.
     let autostart_item =
-        CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
+        CheckMenuItem::new("Start at login", true, autostart::is_enabled(), None);
     let quit_item = MenuItem::new("Quit", true, None);
 
     menu.append_items(&[
@@ -179,13 +148,9 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
         .with_icon(Icon::from_rgba(rgba, 32, 32).expect("generated RGBA is always a valid icon"))
         .build()
     {
-        // A missing tray icon is worth a warning, not a crash: the window and
-        // the API still work, and taking the whole daemon down because the
-        // shell refused an icon would be the worse failure.
         warn!("could not create the tray icon: {err}");
     }
 
-    // Forward both event sources onto the UI thread.
     let menu_proxy = event_loop.create_proxy();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = menu_proxy.send_event(UserEvent::Menu(event.id));
@@ -195,6 +160,16 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event));
     }));
+
+    // Forward external shutdown signals (Ctrl+C, fatal crash, API quit) into the UI event loop
+    let shutdown_proxy = event_loop.create_proxy();
+    let shutdown_watcher = shutdown.clone();
+    std::thread::spawn(move || {
+        while !shutdown_watcher.is_triggered() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = shutdown_proxy.send_event(UserEvent::ShutdownRequested);
+    });
 
     let autostart_for_loop = autostart_item.clone();
 
@@ -207,9 +182,12 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
                     "GestureFlow window {}",
                     if open_window_on_start { "open" } else { "hidden in the tray" }
                 );
-                // The webview must outlive the loop; holding it here keeps it
-                // alive for the process's lifetime.
                 let _ = &webview;
+            }
+
+            Event::UserEvent(UserEvent::ShutdownRequested) => {
+                info!("UI event loop exiting on shared shutdown signal");
+                *control_flow = ControlFlow::Exit;
             }
 
             Event::UserEvent(UserEvent::Menu(id)) => {
@@ -222,8 +200,6 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
                 } else if id == ids.resume {
                     post_action(port, "resume");
                 } else if id == ids.autostart {
-                    // The checkmark has already flipped in the menu; the
-                    // registry follows it, and is rolled back if it refuses.
                     if autostart_for_loop.is_checked() {
                         match autostart::enable() {
                             Ok(command) => info!("autostart enabled: {command}"),
@@ -238,7 +214,8 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
                     }
                 } else if id == ids.quit {
                     info!("quit requested from the tray");
-                    std::process::exit(0);
+                    shutdown.trigger("tray Quit menu selected");
+                    *control_flow = ControlFlow::Exit;
                 }
             }
 
@@ -247,14 +224,6 @@ pub fn run(config: Arc<RwLock<AppConfig>>, open_window_on_start: bool) -> Result
                 window.set_focus();
             }
 
-            // Closing the window hides it. The engine keeps running, which is
-            // the entire premise of a boot-time gesture utility.
-            //
-            // tao 0.37 hands the decision to the application: `CloseRequested`
-            // carries no veto flag, and the window survives unless something
-            // asks it not to. So there is nothing to prevent — hiding it here
-            // *is* the close behaviour, and Quit from the tray is the only way
-            // out of the process.
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
