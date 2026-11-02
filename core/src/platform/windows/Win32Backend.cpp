@@ -31,6 +31,49 @@ namespace gestureflow {
 namespace platform {
 namespace windows {
 
+#if defined(GESTUREFLOW_TESTING)
+namespace {
+std::atomic<bool> g_test_emulate_sendinput{false};
+std::atomic<int> g_test_fail_key_ups{0};
+std::atomic<int> g_test_fail_mouse_ups{0};
+std::atomic<int> g_test_key_up_attempts{0};
+std::atomic<int> g_test_mouse_up_attempts{0};
+
+bool consume_test_failure(std::atomic<int>& remaining) noexcept {
+    int current = remaining.load(std::memory_order_relaxed);
+    while (current > 0) {
+        if (remaining.compare_exchange_weak(
+                current, current - 1,
+                std::memory_order_relaxed,
+                std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void configure_test_sendinput(
+    bool emulate_success,
+    int fail_next_key_ups,
+    int fail_next_mouse_ups
+) noexcept {
+    g_test_fail_key_ups.store(std::max(0, fail_next_key_ups), std::memory_order_relaxed);
+    g_test_fail_mouse_ups.store(std::max(0, fail_next_mouse_ups), std::memory_order_relaxed);
+    g_test_key_up_attempts.store(0, std::memory_order_relaxed);
+    g_test_mouse_up_attempts.store(0, std::memory_order_relaxed);
+    g_test_emulate_sendinput.store(emulate_success, std::memory_order_relaxed);
+}
+
+int test_key_up_attempts() noexcept {
+    return g_test_key_up_attempts.load(std::memory_order_relaxed);
+}
+
+int test_mouse_up_attempts() noexcept {
+    return g_test_mouse_up_attempts.load(std::memory_order_relaxed);
+}
+#endif
+
 DpiAwarenessLevel establish_dpi_awareness() noexcept {
     // 1. Try Windows 10 1703+ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
@@ -276,6 +319,23 @@ Result<std::vector<DisplayInfo>> Win32Backend::displays() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> Win32Backend::send_mouse_input(uint32_t flags, int32_t dx, int32_t dy, uint32_t data) {
+#if defined(GESTUREFLOW_TESTING)
+    const bool is_release = (flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP)) != 0;
+    if (is_release) {
+        g_test_mouse_up_attempts.fetch_add(1, std::memory_order_relaxed);
+        if (consume_test_failure(g_test_fail_mouse_ups)) {
+            return Result<void>::fail(
+                "[Win32Backend test] Simulated mouse-button release failure",
+                ResultStatus::BACKEND_FAILURE
+            );
+        }
+        if (g_test_emulate_sendinput.load(std::memory_order_relaxed)) {
+            return Result<void>::ok();
+        }
+    } else if (g_test_emulate_sendinput.load(std::memory_order_relaxed)) {
+        return Result<void>::ok();
+    }
+#endif
     INPUT input{};
     input.type         = INPUT_MOUSE;
     input.mi.dx        = static_cast<LONG>(dx);
@@ -385,6 +445,23 @@ Result<void> Win32Backend::scroll(double horizontal, double vertical) {
 
 Result<void> Win32Backend::send_key_input(uint16_t vk, bool key_up) {
     if (vk == 0) return Result<void>::fail("[Win32Backend] Unknown VK code", ResultStatus::INVALID_REQUEST);
+
+#if defined(GESTUREFLOW_TESTING)
+    if (key_up) {
+        g_test_key_up_attempts.fetch_add(1, std::memory_order_relaxed);
+        if (consume_test_failure(g_test_fail_key_ups)) {
+            return Result<void>::fail(
+                "[Win32Backend test] Simulated key release failure",
+                ResultStatus::BACKEND_FAILURE
+            );
+        }
+        if (g_test_emulate_sendinput.load(std::memory_order_relaxed)) {
+            return Result<void>::ok();
+        }
+    } else if (g_test_emulate_sendinput.load(std::memory_order_relaxed)) {
+        return Result<void>::ok();
+    }
+#endif
 
     INPUT input{};
     input.type       = INPUT_KEYBOARD;
@@ -601,8 +678,9 @@ Result<void> Win32Backend::release_all() noexcept {
     bool all_ok = true;
 
     for (auto it = m_buttons_down.begin(); it != m_buttons_down.end();) {
+        MouseButton button = static_cast<MouseButton>(*it);
         uint32_t flag = 0;
-        switch (static_cast<MouseButton>(*it)) {
+        switch (button) {
             case MouseButton::Left:   flag = MOUSEEVENTF_LEFTUP;   break;
             case MouseButton::Right:  flag = MOUSEEVENTF_RIGHTUP;  break;
             case MouseButton::Middle: flag = MOUSEEVENTF_MIDDLEUP; break;
@@ -610,10 +688,8 @@ Result<void> Win32Backend::release_all() noexcept {
                 it = m_buttons_down.erase(it);
                 continue;
         }
-        INPUT input{};
-        input.type       = INPUT_MOUSE;
-        input.mi.dwFlags = static_cast<DWORD>(flag);
-        if (SendInput(1, &input, sizeof(INPUT)) == 1) {
+        auto released = send_mouse_input(flag);
+        if (released.is_ok()) {
             it = m_buttons_down.erase(it);
         } else {
             all_ok = false;
@@ -622,11 +698,8 @@ Result<void> Win32Backend::release_all() noexcept {
     }
 
     for (auto it = m_keys_down.begin(); it != m_keys_down.end();) {
-        INPUT input{};
-        input.type       = INPUT_KEYBOARD;
-        input.ki.wVk     = static_cast<WORD>(*it);
-        input.ki.dwFlags = KEYEVENTF_KEYUP;
-        if (SendInput(1, &input, sizeof(INPUT)) == 1) {
+        auto released = send_key_input(*it, true);
+        if (released.is_ok()) {
             it = m_keys_down.erase(it);
         } else {
             all_ok = false;
