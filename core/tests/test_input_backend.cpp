@@ -228,9 +228,7 @@ void test_router_initially_disabled_backend_controls_input() {
 }
 
 void test_router_begin_session_fails_closed_when_release_fails() {
-    FakeBackend::Config cfg;
-    cfg.fail_release_all_times = 1;
-    auto backend_ptr = std::make_unique<FakeBackend>(cfg);
+    auto backend_ptr = std::make_unique<FakeBackend>();
     FakeBackend* backend = backend_ptr.get();
     InputRouter router(std::move(backend_ptr));
 
@@ -240,6 +238,7 @@ void test_router_begin_session_fails_closed_when_release_fails() {
                 "BeginSession safety: initial session resumes");
     ASSERT_TRUE(router.route_button(MouseButton::Left, true, "old-session").is_ok(),
                 "BeginSession safety: old session holds a button");
+    backend->config().fail_release_all_times = 1;
 
     auto replacement = router.begin_session("new-session");
     ASSERT_TRUE(replacement.is_error(),
