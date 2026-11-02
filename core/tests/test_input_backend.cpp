@@ -861,8 +861,11 @@ void test_linux_wayland_does_not_silently_fallback_to_xwayland() {
 #if defined(_WIN32)
 void test_win32_failed_releases_remain_tracked_for_retry() {
     using gestureflow::platform::windows::Win32Backend;
+    using gestureflow::platform::windows::configure_test_sendinput;
+    using gestureflow::platform::windows::test_key_up_attempts;
+    using gestureflow::platform::windows::test_mouse_up_attempts;
 
-    Win32Backend::configure_test_sendinput(true, 1, 1);
+    configure_test_sendinput(true, 1, 1);
     {
         Win32Backend backend;
         auto key_down = backend.key_action({SemanticKey::LeftControl, {}, true, false});
@@ -873,20 +876,20 @@ void test_win32_failed_releases_remain_tracked_for_retry() {
         auto first_release = backend.release_all();
         ASSERT_TRUE(first_release.is_error(),
                     "Win32 release retry: injected KEYUP and mouse-up failures are reported");
-        ASSERT_EQ(Win32Backend::test_key_up_attempts(), 1,
+        ASSERT_EQ(test_key_up_attempts(), 1,
                   "Win32 release retry: first pass attempted one KEYUP");
-        ASSERT_EQ(Win32Backend::test_mouse_up_attempts(), 1,
+        ASSERT_EQ(test_mouse_up_attempts(), 1,
                   "Win32 release retry: first pass attempted one mouse-up");
 
         auto second_release = backend.release_all();
         ASSERT_TRUE(second_release.is_ok(),
                     "Win32 release retry: second pass retries retained failed inputs");
-        ASSERT_EQ(Win32Backend::test_key_up_attempts(), 2,
+        ASSERT_EQ(test_key_up_attempts(), 2,
                   "Win32 release retry: retained key is attempted again");
-        ASSERT_EQ(Win32Backend::test_mouse_up_attempts(), 2,
+        ASSERT_EQ(test_mouse_up_attempts(), 2,
                   "Win32 release retry: retained mouse button is attempted again");
     }
-    Win32Backend::configure_test_sendinput(false, 0, 0);
+    configure_test_sendinput(false, 0, 0);
 }
 #endif
 
