@@ -1681,6 +1681,146 @@ mod additional_lifecycle_tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_shutdown_waits_for_engine_startup_and_reaps_published_child() {
+        // A real fake IPC engine announces that its process has started, delays
+        // readiness, answers the supervisor probe, then accepts one shutdown
+        // transaction. shutdown() must wait for start_engine() to publish the
+        // child instead of observing an empty engine_child slot and returning.
+        let root = make_temp_dir("startup-shutdown-race");
+        let py = RuntimePaths::find_python_interpreter(&[]).expect("python interpreter");
+        let fake_engine = root.join("fake_engine.py");
+        let marker_file = root.join("spawned.marker");
+        let endpoint = root.join("engine.sock");
+
+        let script = format!(
+            r#"import json, os, socket, sys, time
+endpoint = sys.argv[sys.argv.index("--endpoint") + 1]
+marker = r"{}"
+with open(marker, "w", encoding="utf-8") as f:
+    f.write("started")
+time.sleep(0.25)
+try:
+    os.unlink(endpoint)
+except FileNotFoundError:
+    pass
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(endpoint)
+server.listen(4)
+server.settimeout(3.0)
+stop = False
+while not stop:
+    try:
+        conn, _ = server.accept()
+    except socket.timeout:
+        break
+    with conn:
+        conn.settimeout(2.0)
+        buf = b""
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                if not raw:
+                    continue
+                msg = json.loads(raw.decode("utf-8"))
+                typ = msg.get("type")
+                sid = msg.get("session_id", "")
+                seq = msg.get("sequence", 0)
+                if typ == "session.hello":
+                    response = {{
+                        "protocol_version": 1, "session_id": sid, "sequence": seq,
+                        "type": "session.ready",
+                        "payload": {{
+                            "ok": True, "status": "SUCCESS", "protocol_version": 1,
+                            "session_id": sid, "backend": "LifecycleFake",
+                            "backend_ready": True, "session_state": "SESSION_READY_PAUSED",
+                            "paused": True, "capabilities": {{}}, "error": ""
+                        }}
+                    }}
+                    conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+                elif typ == "session.shutdown":
+                    response = {{
+                        "protocol_version": 1, "session_id": sid, "sequence": seq,
+                        "type": "ack", "payload": {{"ok": True, "status": "SUCCESS", "error": ""}}
+                    }}
+                    conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+                    stop = True
+                    break
+server.close()
+"#,
+            marker_file.display()
+        );
+        fs::write(&fake_engine, script).unwrap();
+
+        let launcher = root.join("fake_engine.sh");
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+                py.display(),
+                fake_engine.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let paths = RuntimePaths {
+            workspace_root: root.clone(),
+            engine_bin: launcher,
+            python_bin: py,
+            worker_script: fake_engine,
+            ipc_endpoint: endpoint.to_string_lossy().into_owned(),
+        };
+        let supervisor = Arc::new(
+            EngineSupervisor::new(paths, ShutdownCoordinator::new())
+                .with_graceful_timeout(Duration::from_millis(300)),
+        );
+
+        let starter = Arc::clone(&supervisor);
+        let start_thread = thread::spawn(move || {
+            starter.start_engine(Duration::from_secs(3), true)
+        });
+
+        let spawn_deadline = Instant::now() + Duration::from_secs(2);
+        while !marker_file.exists() && Instant::now() < spawn_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(marker_file.exists(), "Fake engine must start before shutdown is requested");
+
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let stopper = Arc::clone(&supervisor);
+        let shutdown_thread = thread::spawn(move || {
+            stopper.shutdown();
+            let _ = shutdown_tx.send(());
+        });
+
+        // The fake engine intentionally delays endpoint readiness. Shutdown must
+        // remain blocked on lifecycle_lock while start_engine owns the startup.
+        assert!(
+            shutdown_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "shutdown must not finish while start_engine still owns a spawned child"
+        );
+
+        let start_result = start_thread.join().expect("start_engine thread panicked");
+        assert!(start_result.is_ok(), "fake engine should become IPC-ready: {:?}", start_result.err());
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("shutdown should finish after startup publishes the child");
+        shutdown_thread.join().expect("shutdown thread panicked");
+
+        assert_eq!(supervisor.health_snapshot().state, SupervisorState::Stopped);
+        assert!(supervisor.engine_child.lock().unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn test_worker_startup_failure_and_vision_only_rejection() {
         let root = make_temp_dir("vision-only-reject");
