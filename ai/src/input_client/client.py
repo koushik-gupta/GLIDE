@@ -287,13 +287,18 @@ class _Win32PipeSocket:
 
         with self._write_lock:
             while sent < total:
+                if time.monotonic() >= deadline:
+                    raise socket.timeout("Win32 named-pipe write timed out before next chunk")
                 handle = self._begin_io()
-                import pywintypes
-                import win32file
-
-                chunk = bytes(view[sent : min(total, sent + 65536)])
-                overlapped = self._new_overlapped()
+                overlapped = None
+                win32file = None
                 try:
+                    import pywintypes
+                    import win32file as _win32file
+                    win32file = _win32file
+
+                    chunk = bytes(view[sent : min(total, sent + 65536)])
+                    overlapped = self._new_overlapped()
                     try:
                         error_code, written = win32file.WriteFile(handle, chunk, overlapped)
                     except pywintypes.error as exc:
@@ -308,10 +313,11 @@ class _Win32PipeSocket:
                         raise BrokenPipeError("Win32 pipe WriteFile wrote 0 bytes")
                     sent += int(written)
                 finally:
-                    try:
-                        win32file.CloseHandle(overlapped.hEvent)
-                    except Exception:
-                        pass
+                    if overlapped is not None and win32file is not None:
+                        try:
+                            win32file.CloseHandle(overlapped.hEvent)
+                        except Exception:
+                            pass
                     self._end_io()
 
     def recv(self, bufsize: int) -> bytes:
@@ -320,12 +326,16 @@ class _Win32PipeSocket:
         except BrokenPipeError:
             return b""
 
-        import pywintypes
-        import win32file
-        timeout = self._timeout
-        deadline = float("inf") if timeout is None else time.monotonic() + max(0.0, timeout)
-        overlapped = self._new_overlapped()
+        overlapped = None
+        win32file = None
         try:
+            import pywintypes
+            import win32file as _win32file
+            win32file = _win32file
+
+            timeout = self._timeout
+            deadline = float("inf") if timeout is None else time.monotonic() + max(0.0, timeout)
+            overlapped = self._new_overlapped()
             buffer = win32file.AllocateReadBuffer(max(1, int(bufsize)))
             try:
                 error_code, data = win32file.ReadFile(handle, buffer, overlapped)
@@ -345,10 +355,11 @@ class _Win32PipeSocket:
                 return b""
             return bytes(data[:count])
         finally:
-            try:
-                win32file.CloseHandle(overlapped.hEvent)
-            except Exception:
-                pass
+            if overlapped is not None and win32file is not None:
+                try:
+                    win32file.CloseHandle(overlapped.hEvent)
+                except Exception:
+                    pass
             self._end_io()
 
     def shutdown(self, _how: int) -> None:
