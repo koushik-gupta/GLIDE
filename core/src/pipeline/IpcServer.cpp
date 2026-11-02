@@ -491,9 +491,15 @@ IpcServerCallbacks IpcServer::make_router_callbacks(
                 break;
             }
             case Type::SessionShutdown: {
-                router.on_disconnect(env.session_id);
-                out.status        = platform::ResultStatus::SUCCESS;
-                out.message       = "Session shutdown acknowledged";
+                // Treat shutdown as the single authoritative release operation.
+                // Propagate a backend release failure instead of acknowledging a
+                // successful shutdown while an OS key/button may remain held.
+                auto released = router.on_disconnect(env.session_id);
+                out.status = released.status();
+                out.message = released.is_error()
+                    ? ("Session shutdown released the session with an input-release error: "
+                       + released.error().message)
+                    : "Session shutdown acknowledged; session invalidated and inputs released";
                 out.close_session = true;
                 break;
             }
