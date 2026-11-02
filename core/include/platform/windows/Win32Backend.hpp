@@ -31,7 +31,7 @@ enum class DpiAwarenessLevel {
 
 /// Establish Per-Monitor DPI Awareness V2 as early as possible in the process lifecycle (§7).
 /// Safe to call multiple times or when awareness was already configured by a manifest.
-DpiAwarenessLevel establish_dpi_awareness() noexcept;
+DpiAwarenessLevel establish_dpi_awareness(DpiContextResolution* out_resolution = nullptr) noexcept;
 
 #if defined(GESTUREFLOW_TESTING)
 /// Deterministic SendInput seam for Windows backend regression tests only.
@@ -62,6 +62,8 @@ private:
     Result<void> send_key_input(uint16_t vk, bool key_up);
     uint16_t     semantic_to_vk(SemanticKey key) const;
     void         refresh_metrics_locked();
+    void*        ensure_dpi_probe_window_locked() noexcept;
+    void         destroy_dpi_probe_window_locked() noexcept;
 
     mutable std::mutex           m_mutex;
     int                          m_screen_w  = 1;

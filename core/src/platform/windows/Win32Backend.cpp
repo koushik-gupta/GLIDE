@@ -75,89 +75,254 @@ int test_mouse_up_attempts() noexcept {
 }
 #endif
 
-DpiAwarenessLevel establish_dpi_awareness() noexcept {
-    // 1. Try Windows 10 1703+ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-        using SetDpiContextFn = BOOL(WINAPI*)(HANDLE);
-        auto fn = reinterpret_cast<SetDpiContextFn>(
-            GetProcAddress(user32, "SetProcessDpiAwarenessContext")
-        );
-        if (fn != nullptr) {
-            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is ((HANDLE)-4)
-            const HANDLE pm_v2 = reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4));
-            if (fn(pm_v2)) {
-                return DpiAwarenessLevel::PerMonitorV2;
-            }
-            if (GetLastError() == ERROR_ACCESS_DENIED) {
-                return DpiAwarenessLevel::AlreadyConfigured;
-            }
-            // Fallback to DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE ((HANDLE)-3)
-            const HANDLE pm_v1 = reinterpret_cast<HANDLE>(static_cast<intptr_t>(-3));
-            if (fn(pm_v1)) {
-                return DpiAwarenessLevel::PerMonitorV1;
+namespace {
+
+using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+using SetThreadDpiAwarenessContextFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+using GetThreadDpiAwarenessContextFn = DPI_AWARENESS_CONTEXT(WINAPI*)();
+using GetAwarenessFromDpiAwarenessContextFn = DPI_AWARENESS(WINAPI*)(DPI_AWARENESS_CONTEXT);
+using AreDpiAwarenessContextsEqualFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT);
+using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+using GetDpiForSystemFn = UINT(WINAPI*)();
+using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+
+HMODULE user32_module() noexcept {
+    return GetModuleHandleW(L"user32.dll");
+}
+
+template <typename Fn>
+Fn user32_function(const char* name) noexcept {
+    HMODULE module = user32_module();
+    return module ? reinterpret_cast<Fn>(GetProcAddress(module, name)) : nullptr;
+}
+
+DPI_AWARENESS_CONTEXT dpi_context_value(intptr_t value) noexcept {
+    return reinterpret_cast<DPI_AWARENESS_CONTEXT>(value);
+}
+
+const DPI_AWARENESS_CONTEXT kDpiUnaware = dpi_context_value(-1);
+const DPI_AWARENESS_CONTEXT kDpiSystemAware = dpi_context_value(-2);
+const DPI_AWARENESS_CONTEXT kDpiPerMonitorV1 = dpi_context_value(-3);
+const DPI_AWARENESS_CONTEXT kDpiPerMonitorV2 = dpi_context_value(-4);
+
+class ScopedThreadDpiContext {
+public:
+    ScopedThreadDpiContext() noexcept
+        : m_set(user32_function<SetThreadDpiAwarenessContextFn>("SetThreadDpiAwarenessContext")) {}
+
+    ScopedThreadDpiContext(const ScopedThreadDpiContext&) = delete;
+    ScopedThreadDpiContext& operator=(const ScopedThreadDpiContext&) = delete;
+
+    ~ScopedThreadDpiContext() {
+        restore();
+    }
+
+    bool set(DPI_AWARENESS_CONTEXT requested) noexcept {
+        restore();
+        if (!m_set) return false;
+        SetLastError(ERROR_SUCCESS);
+        m_previous = m_set(requested);
+        m_active = (m_previous != nullptr);
+        return m_active;
+    }
+
+    void restore() noexcept {
+        if (m_active && m_set && m_previous) {
+            m_set(m_previous);
+        }
+        m_previous = nullptr;
+        m_active = false;
+    }
+
+private:
+    SetThreadDpiAwarenessContextFn m_set = nullptr;
+    DPI_AWARENESS_CONTEXT m_previous = nullptr;
+    bool m_active = false;
+};
+
+DpiContextMode current_thread_dpi_mode() noexcept {
+    const auto get_context =
+        user32_function<GetThreadDpiAwarenessContextFn>("GetThreadDpiAwarenessContext");
+    const auto get_awareness =
+        user32_function<GetAwarenessFromDpiAwarenessContextFn>("GetAwarenessFromDpiAwarenessContext");
+    if (!get_context || !get_awareness) return DpiContextMode::Unknown;
+
+    const DPI_AWARENESS_CONTEXT current = get_context();
+    if (!current) return DpiContextMode::Unknown;
+
+    const auto are_equal =
+        user32_function<AreDpiAwarenessContextsEqualFn>("AreDpiAwarenessContextsEqual");
+    if (are_equal && are_equal(current, kDpiPerMonitorV2)) {
+        return DpiContextMode::PerMonitorV2;
+    }
+
+    switch (get_awareness(current)) {
+        case DPI_AWARENESS_PER_MONITOR_AWARE:
+            return DpiContextMode::PerMonitorV1;
+        case DPI_AWARENESS_SYSTEM_AWARE:
+            return DpiContextMode::SystemAware;
+        case DPI_AWARENESS_UNAWARE:
+            return DpiContextMode::Unaware;
+        default:
+            return DpiContextMode::Unknown;
+    }
+}
+
+bool can_temporarily_promote_thread_to_pmv2() noexcept {
+    ScopedThreadDpiContext scoped;
+    return scoped.set(kDpiPerMonitorV2);
+}
+
+UINT query_system_dpi() noexcept {
+    const auto get_dpi_for_system = user32_function<GetDpiForSystemFn>("GetDpiForSystem");
+    return get_dpi_for_system ? get_dpi_for_system() : 0u;
+}
+
+UINT query_gdi_dpi() noexcept {
+    HDC dc = GetDC(nullptr);
+    if (!dc) return 0u;
+    const int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(nullptr, dc);
+    return dpi > 0 ? static_cast<UINT>(dpi) : 0u;
+}
+
+MonitorDpiResolution query_monitor_dpi(HWND probe, HMONITOR monitor) noexcept {
+    UINT window_dpi = 0;
+    const auto get_dpi_for_window =
+        user32_function<GetDpiForWindowFn>("GetDpiForWindow");
+    if (probe && get_dpi_for_window) {
+        // A PMv1/PMv2 probe HWND reports the DPI of the monitor it currently occupies.
+        window_dpi = get_dpi_for_window(probe);
+    }
+
+    UINT monitor_dpi = 0;
+    if (window_dpi == 0) {
+        const auto get_dpi_for_monitor =
+            reinterpret_cast<GetDpiForMonitorFn>([]() -> FARPROC {
+                HMODULE shcore = LoadLibraryW(L"shcore.dll");
+                return shcore ? GetProcAddress(shcore, "GetDpiForMonitor") : nullptr;
+            }());
+
+        if (get_dpi_for_monitor) {
+            // GetDpiForMonitor must not be called from a per-monitor-aware thread.
+            // Prefer a temporary system-aware override; if that is unavailable,
+            // call only when the current thread is known not to be per-monitor-aware.
+            ScopedThreadDpiContext system_aware;
+            const bool switched = system_aware.set(kDpiSystemAware);
+            const DpiContextMode current_mode = current_thread_dpi_mode();
+            const bool safe_to_call = switched ||
+                current_mode == DpiContextMode::SystemAware ||
+                current_mode == DpiContextMode::Unaware;
+            if (safe_to_call) {
+                UINT dpi_x = 0;
+                UINT dpi_y = 0;
+                if (SUCCEEDED(get_dpi_for_monitor(monitor, 0 /* MDT_EFFECTIVE_DPI */, &dpi_x, &dpi_y))) {
+                    monitor_dpi = dpi_x;
+                }
             }
         }
     }
 
-    // 2. Fallback to Windows 8.1+ Shcore.dll!SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE = 2)
-    if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
-        using SetProcDpiAwarenessFn = HRESULT(WINAPI*)(int);
-        auto fn = reinterpret_cast<SetProcDpiAwarenessFn>(
-            GetProcAddress(shcore, "SetProcessDpiAwareness")
-        );
-        if (fn != nullptr) {
-            HRESULT hr = fn(2); // PROCESS_PER_MONITOR_DPI_AWARE
-            if (SUCCEEDED(hr)) {
-                return DpiAwarenessLevel::PerMonitorV1;
-            }
-            if (hr == E_ACCESSDENIED) {
-                return DpiAwarenessLevel::AlreadyConfigured;
-            }
+    return resolve_monitor_dpi(
+        window_dpi,
+        monitor_dpi,
+        query_system_dpi(),
+        query_gdi_dpi()
+    );
+}
+
+} // namespace
+
+DpiAwarenessLevel establish_dpi_awareness(DpiContextResolution* out_resolution) noexcept {
+    bool set_pmv2 = false;
+    bool access_denied = false;
+    bool set_pmv1 = false;
+    bool set_system = false;
+    bool promoted_thread_pmv2 = false;
+    DpiContextMode existing_mode = DpiContextMode::Unknown;
+
+    const auto set_process_context =
+        user32_function<SetProcessDpiAwarenessContextFn>("SetProcessDpiAwarenessContext");
+
+    if (set_process_context) {
+        SetLastError(ERROR_SUCCESS);
+        if (set_process_context(kDpiPerMonitorV2)) {
+            set_pmv2 = true;
+        } else {
+            access_denied = (GetLastError() == ERROR_ACCESS_DENIED);
         }
     }
 
-    // 3. Fallback to Vista+ SetProcessDPIAware()
-    if (SetProcessDPIAware()) {
-        return DpiAwarenessLevel::SystemDpiAware;
+    if (!set_pmv2 && access_denied) {
+        existing_mode = current_thread_dpi_mode();
+        promoted_thread_pmv2 = can_temporarily_promote_thread_to_pmv2();
     }
+
+    if (!set_pmv2 && !access_denied) {
+        HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        if (shcore) {
+            using SetProcessDpiAwarenessFn = HRESULT(WINAPI*)(int);
+            const auto set_process_awareness =
+                reinterpret_cast<SetProcessDpiAwarenessFn>(
+                    GetProcAddress(shcore, "SetProcessDpiAwareness")
+                );
+            if (set_process_awareness) {
+                const HRESULT result = set_process_awareness(2 /* PROCESS_PER_MONITOR_DPI_AWARE */);
+                set_pmv1 = SUCCEEDED(result);
+                access_denied = (result == E_ACCESSDENIED);
+            }
+        }
+
+        if (!set_pmv1 && access_denied) {
+            existing_mode = current_thread_dpi_mode();
+            promoted_thread_pmv2 = can_temporarily_promote_thread_to_pmv2();
+        }
+    }
+
+    if (!set_pmv2 && !set_pmv1 && !access_denied) {
+        SetLastError(ERROR_SUCCESS);
+        set_system = (SetProcessDPIAware() != FALSE);
+        if (!set_system && GetLastError() == ERROR_ACCESS_DENIED) {
+            access_denied = true;
+            existing_mode = current_thread_dpi_mode();
+            promoted_thread_pmv2 = can_temporarily_promote_thread_to_pmv2();
+        }
+    }
+
+    if (!set_pmv2 && !set_pmv1 && !set_system && !access_denied) {
+        promoted_thread_pmv2 = can_temporarily_promote_thread_to_pmv2();
+        existing_mode = current_thread_dpi_mode();
+    }
+
+    const DpiContextResolution resolution = resolve_dpi_context_after_set_attempt(
+        set_pmv2,
+        access_denied,
+        existing_mode,
+        promoted_thread_pmv2,
+        set_pmv1,
+        set_system
+    );
+    if (out_resolution) {
+        *out_resolution = resolution;
+    }
+
+    if (set_pmv2 || (resolution.promoted_thread_context &&
+                     resolution.effective_mode == DpiContextMode::PerMonitorV2)) {
+        return DpiAwarenessLevel::PerMonitorV2;
+    }
+    if (set_pmv1) return DpiAwarenessLevel::PerMonitorV1;
+    if (set_system) return DpiAwarenessLevel::SystemDpiAware;
+    if (access_denied) return DpiAwarenessLevel::AlreadyConfigured;
     return DpiAwarenessLevel::Unsupported;
 }
 
 namespace {
 
-// Query monitor-specific effective DPI via Shcore.dll!GetDpiForMonitor (MDT_EFFECTIVE_DPI = 0).
-double query_monitor_scale_factor(HMONITOR hMon) noexcept {
-    static HMODULE shcore = LoadLibraryW(L"shcore.dll");
-    if (shcore != nullptr) {
-        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-        static auto get_dpi_fn = reinterpret_cast<GetDpiForMonitorFn>(
-            GetProcAddress(shcore, "GetDpiForMonitor")
-        );
-        if (get_dpi_fn != nullptr) {
-            UINT dpi_x = 96;
-            UINT dpi_y = 96;
-            // MDT_EFFECTIVE_DPI = 0
-            if (SUCCEEDED(get_dpi_fn(hMon, 0, &dpi_x, &dpi_y)) && dpi_x > 0) {
-                return static_cast<double>(dpi_x) / 96.0;
-            }
-        }
-    }
-
-    // Fallback if Shcore.dll is unavailable
-    double scale = 1.0;
-    if (HDC screen_dc = GetDC(nullptr)) {
-        int dpi_x = GetDeviceCaps(screen_dc, LOGPIXELSX);
-        if (dpi_x > 0) {
-            scale = static_cast<double>(dpi_x) / 96.0;
-        }
-        ReleaseDC(nullptr, screen_dc);
-    }
-    return scale;
-}
-
 struct MonitorEnumContext {
     std::vector<DisplayInfo> monitors;
+    HWND dpi_probe = nullptr;
     int index = 0;
+    bool allocation_failed = false;
 };
 
 BOOL CALLBACK monitor_enum_proc(HMONITOR hMon, HDC /*hdc*/, LPRECT /*rc*/, LPARAM data) {
@@ -168,27 +333,46 @@ BOOL CALLBACK monitor_enum_proc(HMONITOR hMon, HDC /*hdc*/, LPRECT /*rc*/, LPARA
         return TRUE;
     }
 
+    const LONG width = std::max<LONG>(1, mi.rcMonitor.right - mi.rcMonitor.left);
+    const LONG height = std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top);
+
+    if (ctx->dpi_probe) {
+        const int center_x = mi.rcMonitor.left + width / 2;
+        const int center_y = mi.rcMonitor.top + height / 2;
+        SetWindowPos(
+            ctx->dpi_probe,
+            nullptr,
+            center_x,
+            center_y,
+            1,
+            1,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING
+        );
+    }
+
     const bool is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-    const double ox = static_cast<double>(mi.rcMonitor.left);
-    const double oy = static_cast<double>(mi.rcMonitor.top);
-    const double w  = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.right  - mi.rcMonitor.left));
-    const double h  = static_cast<double>(std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top));
-    const double scale = query_monitor_scale_factor(hMon);
+    const MonitorDpiResolution dpi = query_monitor_dpi(ctx->dpi_probe, hMon);
 
     DisplayInfo info;
     info.id           = is_primary ? "primary" : ("display_" + std::to_string(ctx->index));
-    info.origin_x     = ox;
-    info.origin_y     = oy;
-    info.width        = w;
-    info.height       = h;
-    info.scale_factor = scale;
+    info.origin_x     = static_cast<double>(mi.rcMonitor.left);
+    info.origin_y     = static_cast<double>(mi.rcMonitor.top);
+    info.width        = static_cast<double>(width);
+    info.height       = static_cast<double>(height);
+    info.scale_factor = dpi.scale_factor;
     info.primary      = is_primary;
-    ctx->monitors.push_back(std::move(info));
-    ++ctx->index;
+
+    try {
+        ctx->monitors.push_back(std::move(info));
+        ++ctx->index;
+    } catch (...) {
+        ctx->allocation_failed = true;
+        return FALSE;
+    }
     return TRUE;
 }
 
-} // anonymous namespace
+} // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SemanticKey → Win32 VK code mapping
@@ -241,8 +425,8 @@ uint16_t Win32Backend::semantic_to_vk(SemanticKey key) const {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Win32Backend::Win32Backend() {
-    // Establish Per-Monitor DPI Awareness V2 BEFORE querying any display metrics (§7)
-    establish_dpi_awareness();
+    // Establish process/thread DPI policy before the first display query.
+    establish_dpi_awareness(&m_dpi_ctx);
     std::lock_guard<std::mutex> lock(m_mutex);
     refresh_metrics_locked();
 }
@@ -251,7 +435,51 @@ Win32Backend::~Win32Backend() {
     shutdown();
 }
 
+void* Win32Backend::ensure_dpi_probe_window_locked() noexcept {
+    if (m_probe_hwnd && IsWindow(reinterpret_cast<HWND>(m_probe_hwnd))) {
+        return m_probe_hwnd;
+    }
+    m_probe_hwnd = nullptr;
+
+    // The built-in STATIC class avoids registering a process-global custom class.
+    // This hidden 1x1 top-level window is created on the current thread and is
+    // used only during this locked topology/DPI refresh.
+    HWND probe = CreateWindowExW(
+        0,
+        L"STATIC",
+        L"",
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        nullptr,
+        nullptr,
+        GetModuleHandleW(nullptr),
+        nullptr
+    );
+    m_probe_hwnd = reinterpret_cast<void*>(probe);
+    return m_probe_hwnd;
+}
+
+void Win32Backend::destroy_dpi_probe_window_locked() noexcept {
+    if (!m_probe_hwnd) return;
+    HWND probe = reinterpret_cast<HWND>(m_probe_hwnd);
+    m_probe_hwnd = nullptr;
+    if (IsWindow(probe)) {
+        DestroyWindow(probe);
+    }
+}
+
 void Win32Backend::refresh_metrics_locked() {
+    // Monitor geometry and the probe HWND must be created in a per-monitor-aware
+    // thread context. Restore the calling thread's prior context on exit.
+    ScopedThreadDpiContext thread_dpi;
+    bool per_monitor_thread = thread_dpi.set(kDpiPerMonitorV2);
+    if (!per_monitor_thread) {
+        per_monitor_thread = thread_dpi.set(kDpiPerMonitorV1);
+    }
+
     m_screen_w  = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     m_screen_h  = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     m_screen_ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -265,7 +493,17 @@ void Win32Backend::refresh_metrics_locked() {
     }
 
     MonitorEnumContext ctx;
-    EnumDisplayMonitors(nullptr, nullptr, monitor_enum_proc, reinterpret_cast<LPARAM>(&ctx));
+    ctx.dpi_probe = reinterpret_cast<HWND>(ensure_dpi_probe_window_locked());
+    const BOOL enumerated = EnumDisplayMonitors(
+        nullptr, nullptr, monitor_enum_proc, reinterpret_cast<LPARAM>(&ctx)
+    );
+    destroy_dpi_probe_window_locked();
+
+    // Do not replace good cached geometry with a partial enumeration.
+    if (!enumerated || ctx.allocation_failed) {
+        if (!m_displays.empty()) return;
+        ctx.monitors.clear();
+    }
 
     std::sort(ctx.monitors.begin(), ctx.monitors.end(), [](const DisplayInfo& a, const DisplayInfo& b) {
         if (a.primary != b.primary) return a.primary > b.primary;
@@ -717,7 +955,10 @@ Result<void> Win32Backend::release_all() noexcept {
 }
 
 Result<void> Win32Backend::shutdown() noexcept {
-    return release_all();
+    Result<void> released = release_all();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    destroy_dpi_probe_window_locked();
+    return released;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
