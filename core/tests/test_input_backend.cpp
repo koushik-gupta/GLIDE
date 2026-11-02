@@ -657,8 +657,33 @@ void test_keyboard_chords_and_error_rollback() {
         "kbd-sess"
     );
     ASSERT_TRUE(fail_rel.is_error(), "Chord rollback: failure releasing main key returns error");
-    ASSERT_EQ(backend->keys_down_count(), 0u, "Chord rollback: all keys/modifiers released after key release failure");
+
+    // The main-key KEYUP failed, so it must remain tracked for a later retry.
+    ASSERT_TRUE(
+        backend->is_key_down(SemanticKey::Left),
+        "Chord rollback: failed main-key release remains tracked"
+    );
+    // The modifier KEYUP succeeded, so it must no longer be tracked.
+    ASSERT_FALSE(
+        backend->is_key_down(SemanticKey::LeftAlt),
+        "Chord rollback: successfully released modifier is untracked"
+    );
+    ASSERT_EQ(
+        backend->keys_down_count(), 1u,
+        "Chord rollback: only failed main-key release remains tracked"
+    );
+
+    // Clear the injected failure and verify emergency cleanup retries the key.
     backend->config().fail_key_release = false;
+    auto retry = backend->release_all();
+    ASSERT_TRUE(
+        retry.is_ok(),
+        "Chord rollback: release_all retries outstanding main-key release"
+    );
+    ASSERT_EQ(
+        backend->keys_down_count(), 0u,
+        "Chord rollback: all keys released after successful retry"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
