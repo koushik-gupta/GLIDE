@@ -22,6 +22,7 @@
 #include "platform/DisplayMath.hpp"
 #include "platform/windows/Win32Backend.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <string>
