@@ -72,6 +72,8 @@ class MockEngineServer:
         self.drop_acks: bool = False
         self.drop_next_acks: int = 0
         self.force_error_status: Optional[str] = None
+        # When set, inject the configured error only for this protocol message type.
+        self.force_error_type: Optional[str] = None
         self.disconnect_on_type: Optional[str] = None
         self.buttons_down: set[str] = set()
         self.keys_down: set[str] = set()
@@ -221,8 +223,14 @@ class MockEngineServer:
                             conn.sendall((json.dumps(dinfo) + "\n").encode("utf-8"))
                         continue
 
-                    # Apply state mutation on server BEFORE optional ack drop/delay
-                    if self.force_error_status is None:
+                    # Apply state mutation on server BEFORE optional ack drop/delay.
+                    # A type-scoped forced error models a backend failure without
+                    # suppressing unrelated session/heartbeat commands.
+                    forced_error = (
+                        self.force_error_status is not None
+                        and (self.force_error_type is None or self.force_error_type == mtype)
+                    )
+                    if not forced_error:
                         if mtype == "control.resume" and self.backend_ready:
                             self.session_state = "SESSION_ACTIVE"
                         elif mtype == "control.pause":
@@ -267,6 +275,14 @@ class MockEngineServer:
 
                     if self.delay_ack_s > 0:
                         time.sleep(self.delay_ack_s)
+
+                    if forced_error:
+                        conn.sendall(
+                            self._status_msg(
+                                sid, seq, mtype, self.force_error_status or "BACKEND_FAILURE", "Forced error"
+                            )
+                        )
+                        continue
 
                     if mtype == "control.resume":
                         if not self.backend_ready:
@@ -318,11 +334,7 @@ class MockEngineServer:
                         conn.sendall((json.dumps(cinfo) + "\n").encode("utf-8"))
                         continue
 
-                    if self.force_error_status is not None:
-                        conn.sendall(
-                            self._status_msg(sid, seq, mtype, self.force_error_status, "Forced error")
-                        )
-                        continue
+
 
                     if mtype in ("pointer.move", "button.set", "scroll", "key.chord", "key.set"):
                         if self.session_state != "SESSION_ACTIVE":
@@ -788,6 +800,63 @@ def test_daemon_to_worker_control_bridge_unit():
         assert r1["request_id"] == "r1" and r1["ok"] is True and r1["paused"] is False
         assert r2["request_id"] == "r2" and r2["ok"] is True and r2["paused"] is True
         assert r3["request_id"] == "r3" and r3["ok"] is True and r3["session_state"] == "SESSION_READY_PAUSED"
+    finally:
+        client.disconnect()
+        srv.stop()
+
+
+def test_daemon_pause_and_release_failures_quarantine_the_active_session():
+    """Known negative acks for daemon safety actions must close the session and recover paused."""
+    sock_path = _make_temp_sock_path()
+    srv = MockEngineServer(sock_path)
+    srv.start()
+    client = InputClient(endpoint=sock_path, heartbeat_interval=10.0)
+    try:
+        assert client.connect(timeout=2.0)
+        assert client.resume()
+        assert client.set_button(MouseButton.LEFT, True)
+        first_sid = client.session_id
+
+        with srv.lock:
+            srv.force_error_status = "BACKEND_FAILURE"
+            srv.force_error_type = "control.pause"
+            releases_before = srv.release_all_count
+
+        pause_raw = handle_daemon_control_line(
+            'GLIDE_CTRL_REQ {"request_id":"pause-fail","action":"pause"}', client
+        )
+        assert pause_raw is not None
+        pause = json.loads(pause_raw[len("GLIDE_CTRL_RESP "):])
+        assert pause["ok"] is False
+        assert pause["status"] == "BACKEND_FAILURE"
+        assert client.quarantine_count >= 1
+        assert client.connected
+        assert client.session_id != first_sid
+        assert client.paused
+        with srv.lock:
+            assert not srv.buttons_down, "Disconnect cleanup must release the held button"
+            assert srv.release_all_count > releases_before
+            srv.force_error_type = "input.release_all"
+
+        # Exercise the separate explicit release_all bridge action as well.
+        assert client.resume()
+        assert client.set_button(MouseButton.LEFT, True)
+        second_sid = client.session_id
+        releases_before = srv.release_all_count
+        release_raw = handle_daemon_control_line(
+            'GLIDE_CTRL_REQ {"request_id":"release-fail","action":"release_all"}', client
+        )
+        assert release_raw is not None
+        release = json.loads(release_raw[len("GLIDE_CTRL_RESP "):])
+        assert release["ok"] is False
+        assert release["status"] == "BACKEND_FAILURE"
+        assert client.quarantine_count >= 2
+        assert client.connected
+        assert client.session_id != second_sid
+        assert client.paused
+        with srv.lock:
+            assert not srv.buttons_down, "Failed release must trigger disconnect release cleanup"
+            assert srv.release_all_count > releases_before
     finally:
         client.disconnect()
         srv.stop()
