@@ -886,6 +886,9 @@ enum ShutdownPhase {
 
 pub struct EngineSupervisor {
     paths: RuntimePaths,
+    // Serializes child startup/publication against shutdown so a child cannot be
+    // spawned successfully after shutdown has already taken its child snapshot.
+    lifecycle_lock: Mutex<()>,
     engine_child: Mutex<Option<ManagedChild>>,
     worker_child: Mutex<Option<ManagedChild>>,
     worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -903,6 +906,7 @@ impl EngineSupervisor {
         initial_health.ipc_endpoint = paths.ipc_endpoint.clone();
         Self {
             paths,
+            lifecycle_lock: Mutex::new(()),
             engine_child: Mutex::new(None),
             worker_child: Mutex::new(None),
             worker_stdin: Arc::new(Mutex::new(None)),
@@ -928,6 +932,10 @@ impl EngineSupervisor {
     /// Start the C++ native input engine and verify its IPC handshake and backend readiness.
     /// If any check fails, the spawned engine child is immediately terminated and reaped (§13B).
     pub fn start_engine(&self, startup_timeout: Duration, require_backend_ready: bool) -> Result<EngineProbeResult> {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        if self.shutdown.is_triggered() {
+            anyhow::bail!("Cannot start C++ engine after application shutdown was triggered");
+        }
         if !self.paths.engine_bin.is_file() {
             let msg = format!("Engine binary does not exist: {:?}", self.paths.engine_bin);
             self.set_failed(&msg);
@@ -1022,6 +1030,10 @@ impl EngineSupervisor {
     /// Start the Python vision worker AFTER engine readiness and verify that the worker
     /// completes its native IPC session (`GLIDE_WORKER_READY`) and is not in vision-only mode (§13D).
     pub fn start_worker(&self, startup_timeout: Duration, extra_args: &[String]) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        if self.shutdown.is_triggered() {
+            anyhow::bail!("Cannot start Python worker after application shutdown was triggered");
+        }
         // Verify engine is alive first
         {
             let mut eng_guard = self.engine_child.lock().unwrap();
@@ -1044,7 +1056,9 @@ impl EngineSupervisor {
             anyhow::bail!(msg);
         }
 
-        *self.shutdown_state.lock().unwrap() = ShutdownPhase::Idle;
+        // Do not reset ShutdownPhase here. start_engine owns the transition to
+        // Idle; resetting it during worker startup could resurrect a supervisor
+        // that a concurrent shutdown had already completed.
         {
             let mut h = self.health.lock().unwrap();
             h.state = SupervisorState::StartingWorker;
@@ -1348,6 +1362,11 @@ impl EngineSupervisor {
     ///   6. Transition state to `Stopped`, mark `ShutdownPhase::Completed`, and wake all
     ///      concurrent `shutdown()` callers.
     pub fn shutdown(&self) {
+        // Hold the lifecycle gate for the whole shutdown transaction. start_engine()
+        // and start_worker() hold the same gate while spawning, waiting for readiness,
+        // and publishing ManagedChild into the supervisor. This closes the race where
+        // shutdown could miss a not-yet-published child process.
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
         {
             let mut phase = self.shutdown_state.lock().unwrap();
             match *phase {
