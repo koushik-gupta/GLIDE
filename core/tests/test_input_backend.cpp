@@ -13,6 +13,9 @@
 #include "pipeline/IpcServer.hpp"
 #include "protocol/MessageParser.hpp"
 #include "gesture/GestureEvent.hpp"
+#if defined(_WIN32)
+#include "platform/windows/Win32Backend.hpp"
+#endif
 
 #include <cassert>
 #include <cmath>
@@ -855,6 +858,38 @@ void test_linux_wayland_does_not_silently_fallback_to_xwayland() {
 }
 #endif
 
+#if defined(_WIN32)
+void test_win32_failed_releases_remain_tracked_for_retry() {
+    using gestureflow::platform::windows::Win32Backend;
+
+    Win32Backend::configure_test_sendinput(true, 1, 1);
+    {
+        Win32Backend backend;
+        auto key_down = backend.key_action({SemanticKey::LeftControl, {}, true, false});
+        auto button_down = backend.set_button(MouseButton::Left, true);
+        ASSERT_TRUE(key_down.is_ok(), "Win32 release retry: simulated key-down succeeds");
+        ASSERT_TRUE(button_down.is_ok(), "Win32 release retry: simulated button-down succeeds");
+
+        auto first_release = backend.release_all();
+        ASSERT_TRUE(first_release.is_error(),
+                    "Win32 release retry: injected KEYUP and mouse-up failures are reported");
+        ASSERT_EQ(Win32Backend::test_key_up_attempts(), 1,
+                  "Win32 release retry: first pass attempted one KEYUP");
+        ASSERT_EQ(Win32Backend::test_mouse_up_attempts(), 1,
+                  "Win32 release retry: first pass attempted one mouse-up");
+
+        auto second_release = backend.release_all();
+        ASSERT_TRUE(second_release.is_ok(),
+                    "Win32 release retry: second pass retries retained failed inputs");
+        ASSERT_EQ(Win32Backend::test_key_up_attempts(), 2,
+                  "Win32 release retry: retained key is attempted again");
+        ASSERT_EQ(Win32Backend::test_mouse_up_attempts(), 2,
+                  "Win32 release retry: retained mouse button is attempted again");
+    }
+    Win32Backend::configure_test_sendinput(false, 0, 0);
+}
+#endif
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 6. Unsupported backend & Emergency stop tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -948,6 +983,10 @@ int main() {
 
 #if defined(__linux__)
     test_linux_wayland_does_not_silently_fallback_to_xwayland();
+#endif
+
+#if defined(_WIN32)
+    test_win32_failed_releases_remain_tracked_for_retry();
 #endif
 
     // Unsupported backend & Emergency stop
