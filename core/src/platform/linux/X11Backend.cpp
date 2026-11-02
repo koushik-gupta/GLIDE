@@ -100,7 +100,15 @@ X11Backend::X11Backend() {
 }
 
 X11Backend::~X11Backend() {
-    shutdown();
+    const auto result = shutdown();
+    if (result.is_error()) {
+        // A failed release must not be followed by XCloseDisplay(): doing so
+        // would destroy the only live transport on which a caller could retry.
+        // At process teardown the connection will be reclaimed by the OS.
+        std::cerr << "[X11Backend] Destructor could not confirm release_all(); "
+                     "leaving the X connection open rather than discarding held-input state: "
+                  << result.error().message << "\n";
+    }
 }
 
 BackendCapabilities X11Backend::capabilities() const {
@@ -468,15 +476,25 @@ Result<void> X11Backend::release_all() noexcept {
 }
 
 Result<void> X11Backend::shutdown() noexcept {
-    auto r = release_all();
+    auto released = release_all();
+    if (released.is_error()) {
+        // Keep the X connection and retained input-state sets alive so the
+        // caller can retry shutdown/release_all. Never close a transport while
+        // it still owns inputs that the backend could not confirm released.
+        return released;
+    }
+
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_display) {
         XTestGrabControl(m_display, False);
         XCloseDisplay(m_display);
         m_display  = nullptr;
         m_xtest_ok = false;
+        m_buttons_down.clear();
+        m_wheel_buttons_down.clear();
+        m_keys_down.clear();
     }
-    return r;
+    return Result<void>::ok();
 }
 
 Result<PointerTarget> X11Backend::get_cursor_position() {

@@ -990,8 +990,9 @@ class _SimulatedOverlappedKernelApi:
     WAIT_TIMEOUT = 258
     error_cls = OSError
 
-    def __init__(self, *, force_timeout=False):
+    def __init__(self, *, force_timeout=False, disable_targeted_cancel=False):
         self.force_timeout = force_timeout
+        self.disable_targeted_cancel = disable_targeted_cancel
         self.pending_started = threading.Event()
         self.cancelled = set()
         self.drained = set()
@@ -1030,6 +1031,8 @@ class _SimulatedOverlappedKernelApi:
 
     def cancel_io_ex(self, handle, overlapped=None):
         self.cancel_io_ex_calls += 1
+        if overlapped is not None and self.disable_targeted_cancel:
+            raise NotImplementedError("targeted CancelIoEx unavailable in simulator")
         with self._lock:
             events = self._all_events if overlapped is None else [overlapped.hEvent]
             self.cancelled.update(events)
@@ -1038,7 +1041,12 @@ class _SimulatedOverlappedKernelApi:
 
     def cancel_io_current_thread(self, handle):
         self.cancel_io_current_thread_calls += 1
-        # The deterministic simulator treats same-thread cancellation as targeted.
+        # This callback is invoked by the thread that issued the operation.
+        with self._lock:
+            events = [event for event in self._all_events if event not in self.drained]
+            self.cancelled.update(events)
+        for event in events:
+            event.set()
 
     def get_overlapped_result(self, handle, overlapped, wait):
         event = overlapped.hEvent
@@ -1103,3 +1111,27 @@ def test_win32_overlapped_close_cancels_active_read_before_handle_close():
     assert len(api.closed_events) == 1
     assert api.closed_handles == ["simulated-pipe"]
     assert errors and isinstance(errors[0], BrokenPipeError)
+
+
+def test_win32_overlapped_timeout_uses_same_thread_cancel_fallback():
+    api = _SimulatedOverlappedKernelApi(
+        force_timeout=True,
+        disable_targeted_cancel=True,
+    )
+    sock = _Win32PipeSocket(
+        "simulated-pipe",
+        read_timeout=0.01,
+        _api=api,
+    )
+
+    with pytest.raises(socket.timeout):
+        sock.recv(64)
+
+    assert api.cancel_io_ex_calls == 1, "targeted CancelIoEx should be attempted"
+    assert api.cancel_io_current_thread_calls == 1, (
+        "CancelIo fallback is permitted only from the I/O issuing thread"
+    )
+    assert len(api.drained) == 1
+    assert len(api.closed_events) == 1
+    sock.close()
+    assert api.closed_handles == ["simulated-pipe"]
