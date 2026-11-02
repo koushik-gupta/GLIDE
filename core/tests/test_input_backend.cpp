@@ -622,6 +622,38 @@ void test_message_parser_strict_validation() {
     ASSERT_TRUE(resp_parsed.ok, "Parser: escaped error response is valid parseable JSON");
 }
 
+void test_sequence_validation_monotonicity() {
+    int64_t last_seq = 0;
+
+    ASSERT_TRUE(check_sequence(1, last_seq),
+                "Sequence: first positive sequence is accepted");
+    ASSERT_EQ(last_seq, 1, "Sequence: accepted value updates last_seq");
+
+    ASSERT_TRUE(check_sequence(4, last_seq),
+                "Sequence: larger sequence is accepted");
+    ASSERT_EQ(last_seq, 4, "Sequence: larger accepted value updates last_seq");
+
+    ASSERT_FALSE(check_sequence(4, last_seq),
+                 "Sequence: duplicate sequence is rejected");
+    ASSERT_EQ(last_seq, 4, "Sequence: duplicate rejection preserves last_seq");
+
+    ASSERT_FALSE(check_sequence(3, last_seq),
+                 "Sequence: stale sequence is rejected");
+    ASSERT_EQ(last_seq, 4, "Sequence: stale rejection preserves last_seq");
+
+    ASSERT_FALSE(check_sequence(0, last_seq),
+                 "Sequence: zero sequence is rejected after session start");
+    ASSERT_EQ(last_seq, 4, "Sequence: zero rejection preserves last_seq");
+
+    ASSERT_FALSE(check_sequence(-1, last_seq),
+                 "Sequence: negative sequence is rejected");
+    ASSERT_EQ(last_seq, 4, "Sequence: negative rejection preserves last_seq");
+
+    ASSERT_TRUE(check_sequence(5, last_seq),
+                "Sequence: next increasing sequence is accepted after rejections");
+    ASSERT_EQ(last_seq, 5, "Sequence: accepted sequence advances after rejections");
+}
+
 void test_keyboard_chords_and_error_rollback() {
     auto backend_ptr = std::make_unique<FakeBackend>();
     FakeBackend* backend = backend_ptr.get();
@@ -1266,6 +1298,7 @@ int main() {
 
     // Strict MessageParser & Keyboard Chords
     test_message_parser_strict_validation();
+    test_sequence_validation_monotonicity();
     test_keyboard_chords_and_error_rollback();
 
     // Multi-display & Cursor Telemetry + Per-Monitor DPI DisplayMath
