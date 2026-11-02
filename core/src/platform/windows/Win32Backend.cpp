@@ -404,14 +404,24 @@ Result<void> Win32Backend::send_key_input(uint16_t vk, bool key_up) {
 Result<void> Win32Backend::key_action(const KeyAction& action) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    // Only forget a key after Windows confirms its KEYUP was injected. If release
+    // fails, retain it in m_keys_down so release_all() can retry during cleanup.
+    auto release_tracked_key = [&](uint16_t vk) -> bool {
+        auto released = send_key_input(vk, true);
+        if (released.is_error()) {
+            return false;
+        }
+        m_keys_down.erase(vk);
+        return true;
+    };
+
     auto run_vk_chord = [&](std::initializer_list<uint16_t> mod_vks, uint16_t key_vk) -> Result<void> {
         std::vector<uint16_t> pressed;
         for (uint16_t mv : mod_vks) {
             auto r = send_key_input(mv, false);
             if (r.is_error()) {
                 for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
-                    send_key_input(*it, true);
-                    m_keys_down.erase(*it);
+                    (void)release_tracked_key(*it);
                 }
                 return r;
             }
@@ -421,19 +431,22 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         auto r_down = send_key_input(key_vk, false);
         if (r_down.is_error()) {
             for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
-                send_key_input(*it, true);
-                m_keys_down.erase(*it);
+                (void)release_tracked_key(*it);
             }
             return r_down;
         }
         m_keys_down.insert(key_vk);
-        auto r_up = send_key_input(key_vk, true);
-        m_keys_down.erase(key_vk);
+
+        bool releases_ok = release_tracked_key(key_vk);
         for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
-            send_key_input(*it, true);
-            m_keys_down.erase(*it);
+            releases_ok = release_tracked_key(*it) && releases_ok;
         }
-        return r_up;
+        return releases_ok
+            ? Result<void>::ok()
+            : Result<void>::fail(
+                "[Win32Backend] One or more keys in semantic chord could not be released; retained for retry",
+                ResultStatus::BACKEND_FAILURE
+            );
     };
 
     switch (action.key) {
@@ -501,13 +514,28 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         m_keys_down.insert(main_vk);
 
         auto r_up = send_key_input(main_vk, true);
-        m_keys_down.erase(main_vk);
-
-        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-            send_key_input(*it, true);
-            m_keys_down.erase(*it);
+        if (r_up.is_ok()) {
+            m_keys_down.erase(main_vk);
         }
-        return r_up;
+
+        bool modifier_releases_ok = true;
+        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+            auto released = send_key_input(*it, true);
+            if (released.is_ok()) {
+                m_keys_down.erase(*it);
+            } else {
+                modifier_releases_ok = false;
+            }
+        }
+        if (r_up.is_error()) {
+            return r_up;
+        }
+        return modifier_releases_ok
+            ? Result<void>::ok()
+            : Result<void>::fail(
+                "[Win32Backend] One or more chord modifiers could not be released; retained for retry",
+                ResultStatus::BACKEND_FAILURE
+            );
     }
 
     if (action.down) {
@@ -536,12 +564,28 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         return Result<void>::ok();
     } else {
         auto r = send_key_input(main_vk, true);
-        m_keys_down.erase(main_vk);
-        for (auto it = mod_vks.rbegin(); it != mod_vks.rend(); ++it) {
-            send_key_input(*it, true);
-            m_keys_down.erase(*it);
+        if (r.is_ok()) {
+            m_keys_down.erase(main_vk);
         }
-        return r;
+
+        bool modifier_releases_ok = true;
+        for (auto it = mod_vks.rbegin(); it != mod_vks.rend(); ++it) {
+            auto released = send_key_input(*it, true);
+            if (released.is_ok()) {
+                m_keys_down.erase(*it);
+            } else {
+                modifier_releases_ok = false;
+            }
+        }
+        if (r.is_error()) {
+            return r;
+        }
+        return modifier_releases_ok
+            ? Result<void>::ok()
+            : Result<void>::fail(
+                "[Win32Backend] One or more key modifiers could not be released; retained for retry",
+                ResultStatus::BACKEND_FAILURE
+            );
     }
 }
 
@@ -550,47 +594,52 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 Result<void> Win32Backend::release_all() noexcept {
-    std::vector<uint8_t>  btns;
-    std::vector<uint16_t> keys;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        btns = std::vector<uint8_t>(m_buttons_down.begin(), m_buttons_down.end());
-        keys = std::vector<uint16_t>(m_keys_down.begin(), m_keys_down.end());
-    }
-
+    // Keep the backend lock for the complete release pass so a concurrent key/button
+    // down cannot be interleaved with the snapshot and then accidentally erased.
+    // Failed releases remain tracked and can be retried by the next safety pass.
+    std::lock_guard<std::mutex> lock(m_mutex);
     bool all_ok = true;
 
-    for (uint8_t b : btns) {
+    for (auto it = m_buttons_down.begin(); it != m_buttons_down.end();) {
         uint32_t flag = 0;
-        switch (static_cast<MouseButton>(b)) {
+        switch (static_cast<MouseButton>(*it)) {
             case MouseButton::Left:   flag = MOUSEEVENTF_LEFTUP;   break;
             case MouseButton::Right:  flag = MOUSEEVENTF_RIGHTUP;  break;
             case MouseButton::Middle: flag = MOUSEEVENTF_MIDDLEUP; break;
-            default: continue;
+            default:
+                it = m_buttons_down.erase(it);
+                continue;
         }
         INPUT input{};
         input.type       = INPUT_MOUSE;
         input.mi.dwFlags = static_cast<DWORD>(flag);
-        if (SendInput(1, &input, sizeof(INPUT)) != 1) all_ok = false;
+        if (SendInput(1, &input, sizeof(INPUT)) == 1) {
+            it = m_buttons_down.erase(it);
+        } else {
+            all_ok = false;
+            ++it;
+        }
     }
 
-    for (uint16_t vk : keys) {
+    for (auto it = m_keys_down.begin(); it != m_keys_down.end();) {
         INPUT input{};
         input.type       = INPUT_KEYBOARD;
-        input.ki.wVk     = static_cast<WORD>(vk);
+        input.ki.wVk     = static_cast<WORD>(*it);
         input.ki.dwFlags = KEYEVENTF_KEYUP;
-        if (SendInput(1, &input, sizeof(INPUT)) != 1) all_ok = false;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_buttons_down.clear();
-        m_keys_down.clear();
+        if (SendInput(1, &input, sizeof(INPUT)) == 1) {
+            it = m_keys_down.erase(it);
+        } else {
+            all_ok = false;
+            ++it;
+        }
     }
 
     return all_ok
         ? Result<void>::ok()
-        : Result<void>::fail("[Win32Backend] release_all: one or more releases failed", ResultStatus::BACKEND_FAILURE);
+        : Result<void>::fail(
+            "[Win32Backend] release_all: one or more releases failed; failed inputs remain tracked for retry",
+            ResultStatus::BACKEND_FAILURE
+        );
 }
 
 Result<void> Win32Backend::shutdown() noexcept {
