@@ -100,7 +100,6 @@ DPI_AWARENESS_CONTEXT dpi_context_value(intptr_t value) noexcept {
     return reinterpret_cast<DPI_AWARENESS_CONTEXT>(value);
 }
 
-const DPI_AWARENESS_CONTEXT kDpiUnaware = dpi_context_value(-1);
 const DPI_AWARENESS_CONTEXT kDpiSystemAware = dpi_context_value(-2);
 const DPI_AWARENESS_CONTEXT kDpiPerMonitorV1 = dpi_context_value(-3);
 const DPI_AWARENESS_CONTEXT kDpiPerMonitorV2 = dpi_context_value(-4);
@@ -186,27 +185,32 @@ UINT query_gdi_dpi() noexcept {
     return dpi > 0 ? static_cast<UINT>(dpi) : 0u;
 }
 
+GetDpiForMonitorFn shcore_get_dpi_for_monitor() noexcept {
+    static HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    static const auto get_dpi_for_monitor = shcore
+        ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"))
+        : nullptr;
+    return get_dpi_for_monitor;
+}
+
 MonitorDpiResolution query_monitor_dpi(HWND probe, HMONITOR monitor) noexcept {
     UINT window_dpi = 0;
     const auto get_dpi_for_window =
         user32_function<GetDpiForWindowFn>("GetDpiForWindow");
-    if (probe && get_dpi_for_window) {
-        // A PMv1/PMv2 probe HWND reports the DPI of the monitor it currently occupies.
+    if (probe && get_dpi_for_window &&
+        MonitorFromWindow(probe, MONITOR_DEFAULTTONULL) == monitor) {
+        // GetDpiForWindow returns the DPI for the monitor occupied by a
+        // per-monitor-aware HWND. Verify the probe actually reached this monitor.
         window_dpi = get_dpi_for_window(probe);
     }
 
     UINT monitor_dpi = 0;
     if (window_dpi == 0) {
-        const auto get_dpi_for_monitor =
-            reinterpret_cast<GetDpiForMonitorFn>([]() -> FARPROC {
-                HMODULE shcore = LoadLibraryW(L"shcore.dll");
-                return shcore ? GetProcAddress(shcore, "GetDpiForMonitor") : nullptr;
-            }());
-
+        const auto get_dpi_for_monitor = shcore_get_dpi_for_monitor();
         if (get_dpi_for_monitor) {
             // GetDpiForMonitor must not be called from a per-monitor-aware thread.
-            // Prefer a temporary system-aware override; if that is unavailable,
-            // call only when the current thread is known not to be per-monitor-aware.
+            // Prefer a temporary system-aware override; if unavailable, use it
+            // only when the current context is known to be non-per-monitor-aware.
             ScopedThreadDpiContext system_aware;
             const bool switched = system_aware.set(kDpiSystemAware);
             const DpiContextMode current_mode = current_thread_dpi_mode();
@@ -339,15 +343,17 @@ BOOL CALLBACK monitor_enum_proc(HMONITOR hMon, HDC /*hdc*/, LPRECT /*rc*/, LPARA
     if (ctx->dpi_probe) {
         const int center_x = mi.rcMonitor.left + width / 2;
         const int center_y = mi.rcMonitor.top + height / 2;
-        SetWindowPos(
-            ctx->dpi_probe,
-            nullptr,
-            center_x,
-            center_y,
-            1,
-            1,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING
-        );
+        if (!SetWindowPos(
+                ctx->dpi_probe,
+                nullptr,
+                center_x,
+                center_y,
+                1,
+                1,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING
+            )) {
+            ctx->dpi_probe = nullptr;
+        }
     }
 
     const bool is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;

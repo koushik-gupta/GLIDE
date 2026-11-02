@@ -72,9 +72,9 @@ private:
     int                          m_screen_oy = 0;
     std::vector<DisplayInfo>     m_displays;
 
-    // Cached hidden probe HWND used exclusively during topology refresh to
-    // call GetDpiForWindow() on each monitor.  Created once; repositioned per
-    // monitor; never created or destroyed during cursor movement (§3).
+    // Transient hidden probe HWND used only during a locked topology refresh.
+    // Created on the calling thread, repositioned per monitor, and destroyed
+    // before refresh_metrics_locked() returns.
     void*                        m_probe_hwnd = nullptr;
     DpiContextResolution         m_dpi_ctx;
 

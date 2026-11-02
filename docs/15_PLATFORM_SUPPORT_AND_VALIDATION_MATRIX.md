@@ -22,17 +22,20 @@ This document defines GLIDE's platform support matrix, native input backend capa
 At the very start of `main()` on Windows — before any display enumeration or window/GDI call — `Win32Backend::establish_dpi_awareness()` configures process DPI awareness using dynamic runtime resolution with ordered fallbacks:
 
 1. **Primary (`user32.dll!SetProcessDpiAwarenessContext`):** Requests `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-   - If the call returns `FALSE` with `GetLastError() == ERROR_ACCESS_DENIED`, the process DPI awareness was already locked by the application manifest or parent process and is logged accordingly without failing startup.
-2. **Fallback 1 (`Shcore.dll!SetProcessDpiAwareness`):** Requests `PROCESS_PER_MONITOR_DPI_AWARE` (`2`), handling `E_ACCESSDENIED` when already set.
-3. **Fallback 2 (`user32.dll!SetProcessDPIAware`):** Requests system DPI awareness on legacy Windows builds.
+   - If the process DPI context is already locked (`ERROR_ACCESS_DENIED`), the current thread context is inspected. A temporary Per-Monitor-V2 thread context is used for the backend's probe/geometry work when Windows allows it; the caller's previous thread context is restored.
+2. **Fallback 1 (`Shcore.dll!SetProcessDpiAwareness`):** Requests `PROCESS_PER_MONITOR_DPI_AWARE` (`2`) on systems without the process-context API, handling `E_ACCESSDENIED` when already set.
+3. **Fallback 2 (`user32.dll!SetProcessDPIAware`):** Requests system DPI awareness on legacy Windows builds. The effective context and whether per-thread promotion was available are recorded in `DpiContextResolution`.
 
 ### 2.2 Per-Monitor Effective DPI & Physical Coordinate Space (`core/include/platform/DisplayMath.hpp`)
 
-1. **Per-Monitor Scale Factor:** During `EnumDisplayMonitors`, `Win32Backend::refresh_displays()` queries `Shcore.dll!GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y)` for each physical monitor handle and computes `scale_factor = static_cast<double>(dpi_x) / 96.0` (falling back to `GetDeviceCaps(LOGPIXELSX)` only if `Shcore.dll` is unavailable).
-2. **Single-Pass Physical Mapping (No Double Scaling):** Under Per-Monitor DPI Awareness V2, `GetMonitorInfoA` (`rcMonitor`) and `GetCursorPos` operate directly in **physical virtual-desktop pixels**, while `scale_factor` records the monitor's DPI ratio (`1.0` at 96 DPI, `1.5` at 144 DPI, `2.0` at 192 DPI).
+1. **Per-Monitor Scale Factor:** During `EnumDisplayMonitors`, the backend creates a temporary hidden 1×1 probe HWND under a per-monitor-aware thread context. It moves the probe to the center of each monitor and uses `GetDpiForWindow()` as the primary source. The window is checked against the target `HMONITOR` and destroyed before the refresh returns.
+   - If the window query is unavailable, `GetDpiForMonitor(MDT_EFFECTIVE_DPI)` is attempted only after temporarily switching the calling thread to System-Aware, or when the current context is known to be non-per-monitor-aware.
+   - Remaining fallbacks are `GetDpiForSystem()`, `GetDeviceCaps(LOGPIXELSX)`, and finally 96 DPI. Older per-monitor-aware Windows versions without `GetDpiForWindow` may therefore report system fallback scale for secondary monitors rather than call `GetDpiForMonitor` from an incompatible per-monitor thread.
+2. **Single-Pass Physical Mapping (No Double Scaling):** When the thread can use Per-Monitor DPI Awareness V1/V2, `GetMonitorInfoA` (`rcMonitor`) and `GetCursorPos` operate directly in **physical virtual-desktop pixels**, while `scale_factor` records the queried DPI ratio (`1.0` at 96 DPI, `1.5` at 144 DPI, `2.0` at 192 DPI).
    - `map_target_to_sendinput()` maps normalized monitor coordinates `(nx, ny) ∈ [0.0, 1.0]` directly into `[origin_x, origin_x + width - 1]` and then normalizes across the full virtual desktop `[vdesk.origin_x, vdesk.origin_x + vdesk.width - 1]` into `[0, 65535]` for `SendInput` (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`).
    - `scale_factor` is **never multiplied or divided a second time** during coordinate conversion.
    - Negative secondary monitor origins (monitors positioned to the left of or above the primary monitor) are preserved accurately in both `map_target_to_sendinput()` and `map_cursor_pixel_to_target()`.
+   - Mixed-DPI behaviour still requires validation on physical Windows hardware with at least two monitors; mathematical helper tests do not substitute for that validation.
 
 ---
 
