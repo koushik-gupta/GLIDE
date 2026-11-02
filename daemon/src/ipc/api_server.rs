@@ -12,8 +12,9 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::StatusCode,
-    response::{IntoResponse, Json},
+    http::{header::{HOST, ORIGIN}, Method, Request, StatusCode},
+    middleware::{from_fn_with_state, Next},
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
@@ -28,6 +29,65 @@ use crate::engine_supervisor::{
 };
 
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Clone)]
+struct LocalMutationPolicy {
+    expected_origin: String,
+    expected_host: String,
+}
+
+/// Protect state-changing loopback routes from browser cross-site requests.
+/// The desktop WebView is loaded from this exact origin, and the tray uses the
+/// matching Host header without an Origin header. No permissive CORS is needed.
+async fn validate_local_mutation_origin(
+    State(policy): State<LocalMutationPolicy>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let method = request.method();
+    let is_mutating = matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+
+    if is_mutating {
+        let host = request
+            .headers()
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if host != policy.expected_host {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "status": "forbidden",
+                    "error": "Mutating requests must target the daemon's exact loopback Host"
+                })),
+            )
+                .into_response();
+        }
+
+        // Browser form/fetch requests carry Origin. The tray's native HTTP
+        // client intentionally omits it, so absence is allowed only with the
+        // exact loopback Host validated above.
+        if let Some(origin) = request.headers().get(ORIGIN) {
+            if origin.to_str().ok() != Some(policy.expected_origin.as_str()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "status": "forbidden",
+                        "error": "Cross-origin requests cannot mutate daemon state"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(request).await
+}
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -61,6 +121,13 @@ pub async fn start(
         .route("/api/action/quit", post(action_quit))
         .route("/api/v1/action/quit", post(action_quit))
         .nest_service("/", ServeDir::new("ui/dist"))
+        .layer(from_fn_with_state(
+            LocalMutationPolicy {
+                expected_origin: format!("http://127.0.0.1:{port}"),
+                expected_host: format!("127.0.0.1:{port}"),
+            },
+            validate_local_mutation_origin,
+        ))
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
