@@ -889,6 +889,28 @@ void test_win32_failed_releases_remain_tracked_for_retry() {
         ASSERT_EQ(test_mouse_up_attempts(), 2,
                   "Win32 release retry: retained mouse button is attempted again");
     }
+
+    // A failed key-up during a semantic chord must remain in backend tracking.
+    // release_all() must retry it even though the chord returned an error.
+    configure_test_sendinput(true, 1, 0);
+    {
+        Win32Backend backend;
+        auto chord = backend.key_action({
+            SemanticKey::F4,
+            {SemanticKey::LeftControl},
+            true,
+            true
+        });
+        ASSERT_TRUE(chord.is_error(),
+                    "Win32 chord retry: injected main-key KEYUP failure is reported");
+
+        auto retry = backend.release_all();
+        ASSERT_TRUE(retry.is_ok(),
+                    "Win32 chord retry: release_all retries the retained main key");
+        ASSERT_EQ(test_key_up_attempts(), 3,
+                  "Win32 chord retry: failed main KEYUP is attempted again after modifier release");
+    }
+
     configure_test_sendinput(false, 0, 0);
 }
 #endif
