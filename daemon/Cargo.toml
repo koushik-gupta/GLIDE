@@ -33,7 +33,7 @@ wry         = "0.57"
 # HTTP server for settings UI API
 axum        = "0.7"
 tower       = "0.4"
-tower-http  = { version = "0.5", features = ["fs", "cors"] }
+tower-http  = { version = "0.5", features = ["fs"] }
 
 # Config file (TOML)
 toml        = "0.8"
