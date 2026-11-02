@@ -916,6 +916,131 @@ pub fn probe_engine_ipc(endpoint: &str, timeout: Duration) -> Result<EngineProbe
     Err(last_err)
 }
 
+#[cfg(unix)]
+fn connect_unix_stream_bounded(
+    endpoint: &str,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+
+    let path = std::ffi::CString::new(endpoint)
+        .context("Unix IPC endpoint contains an embedded NUL byte")?;
+    let path_bytes = path.as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() + 1 > address.sun_path.len() {
+        anyhow::bail!(
+            "Unix IPC endpoint path is too long ({} bytes; maximum {})",
+            path_bytes.len(),
+            address.sun_path.len() - 1
+        );
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (index, byte) in path_bytes.iter().enumerate() {
+        address.sun_path[index] = *byte as libc::c_char;
+    }
+    address.sun_path[path_bytes.len()] = 0;
+
+    #[cfg(target_os = "macos")]
+    let address_len = {
+        let len = 1 + std::mem::size_of::<libc::sa_family_t>() + path_bytes.len() + 1;
+        address.sun_len = len as u8;
+        len as libc::socklen_t
+    };
+    #[cfg(not(target_os = "macos"))]
+    let address_len = {
+        (std::mem::size_of::<libc::sa_family_t>() + path_bytes.len() + 1)
+            as libc::socklen_t
+    };
+
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Failed to create Unix IPC client socket");
+    }
+
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let raw_fd = stream.as_raw_fd();
+    let old_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if old_flags < 0
+        || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, old_flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("Failed to configure nonblocking Unix IPC socket");
+    }
+    let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+
+    let connect_result = unsafe {
+        libc::connect(
+            raw_fd,
+            &address as *const libc::sockaddr_un as *const libc::sockaddr,
+            address_len,
+        )
+    };
+    if connect_result < 0 {
+        let error = std::io::Error::last_os_error();
+        let code = error.raw_os_error().unwrap_or(0);
+        if code != libc::EINPROGRESS
+            && code != libc::EALREADY
+            && code != libc::EINTR
+            && code != libc::EWOULDBLOCK
+        {
+            return Err(error)
+                .with_context(|| format!("Failed to connect to Unix IPC endpoint {}", endpoint));
+        }
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("Timed out connecting to Unix IPC endpoint {}", endpoint);
+            }
+            let timeout_ms = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+            let mut poll_fd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            if ready == 0 {
+                anyhow::bail!("Timed out connecting to Unix IPC endpoint {}", endpoint);
+            }
+            if ready < 0 {
+                let poll_error = std::io::Error::last_os_error();
+                if poll_error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(poll_error).context("poll() failed during Unix IPC connect");
+            }
+
+            let mut socket_error: libc::c_int = 0;
+            let mut error_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let getsockopt_result = unsafe {
+                libc::getsockopt(
+                    raw_fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    &mut socket_error as *mut _ as *mut libc::c_void,
+                    &mut error_len,
+                )
+            };
+            if getsockopt_result < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("getsockopt(SO_ERROR) failed during Unix IPC connect");
+            }
+            if socket_error != 0 {
+                return Err(std::io::Error::from_raw_os_error(socket_error))
+                    .with_context(|| format!("Unix IPC connect failed for {}", endpoint));
+            }
+            break;
+        }
+    }
+
+    stream
+        .set_nonblocking(false)
+        .context("Failed to restore blocking mode on connected Unix IPC socket")?;
+    Ok(stream)
+}
+
 /// Send a single supervisor-level control command (`input.release_all` or `session.shutdown`)
 /// directly to the C++ engine when no worker session is active, with a default 500ms timeout.
 pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Value> {
@@ -967,12 +1092,11 @@ pub fn send_engine_control_command_with_timeout(
 
     #[cfg(unix)]
     {
-        use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(endpoint)
-            .with_context(|| format!("Failed to connect to Unix socket {}", endpoint))?;
-        let rem = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(20));
+        let mut stream = connect_unix_stream_bounded(endpoint, deadline)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!("Timed out before Unix IPC handshake I/O");
+        }
         let _ = stream.set_read_timeout(Some(rem));
         let _ = stream.set_write_timeout(Some(rem));
 
@@ -1059,11 +1183,11 @@ fn try_single_ipc_probe_with_timeout(endpoint: &str, timeout: Duration) -> Resul
 
     #[cfg(unix)]
     let line = {
-        use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(endpoint)?;
-        let rem = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(20));
+        let mut stream = connect_unix_stream_bounded(endpoint, deadline)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!("Timed out before Unix IPC handshake I/O");
+        }
         let _ = stream.set_read_timeout(Some(rem));
         let _ = stream.set_write_timeout(Some(rem));
         writeln!(stream, "{}", hello)?;
