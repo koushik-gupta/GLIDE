@@ -19,7 +19,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::services::ServeDir;
 use tracing::{info, warn};
 
 use crate::config::AppConfig;
@@ -61,7 +61,6 @@ pub async fn start(
         .route("/api/action/quit", post(action_quit))
         .route("/api/v1/action/quit", post(action_quit))
         .nest_service("/", ServeDir::new("ui/dist"))
-        .layer(CorsLayer::permissive())
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
