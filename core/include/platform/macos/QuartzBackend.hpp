@@ -41,7 +41,6 @@ private:
     mutable std::mutex           m_mutex;
     std::unordered_set<uint8_t>  m_buttons_down;
     std::unordered_set<uint16_t> m_keys_down;
-    bool m_accessibility_ok = false;
 
     Result<void> post_mouse_event(uint8_t button, bool down, double x_px, double y_px);
 };

@@ -184,7 +184,7 @@ Result<std::vector<DisplayInfo>> QuartzBackend::displays() {
 
 Result<void> QuartzBackend::move_to(const PointerTarget& target) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) {
+    if (!has_accessibility_permission()) {
         return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
     }
     if (!std::isfinite(target.normalized_x) || !std::isfinite(target.normalized_y) ||
@@ -243,7 +243,7 @@ Result<void> QuartzBackend::move_by(double dx, double dy) {
 
 Result<void> QuartzBackend::set_button(MouseButton button, bool down) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) {
+    if (!has_accessibility_permission()) {
         return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
     }
 
@@ -270,7 +270,7 @@ Result<void> QuartzBackend::set_button(MouseButton button, bool down) {
 
 Result<void> QuartzBackend::scroll(double horizontal, double vertical) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) {
+    if (!has_accessibility_permission()) {
         return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
     }
 
@@ -285,7 +285,7 @@ Result<void> QuartzBackend::scroll(double horizontal, double vertical) {
 
 Result<void> QuartzBackend::key_action(const KeyAction& action) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_accessibility_ok) {
+    if (!has_accessibility_permission()) {
         return Result<void>::fail("[QuartzBackend] No Accessibility permission", ResultStatus::PERMISSION_DENIED);
     }
 

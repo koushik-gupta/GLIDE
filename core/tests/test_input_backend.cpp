@@ -227,6 +227,43 @@ void test_router_initially_disabled_backend_controls_input() {
     ASSERT_EQ(backend->move_count(), 0, "Router: no backend move before resume");
 }
 
+void test_router_begin_session_fails_closed_when_release_fails() {
+    auto backend_ptr = std::make_unique<FakeBackend>();
+    FakeBackend* backend = backend_ptr.get();
+    InputRouter router(std::move(backend_ptr));
+
+    ASSERT_TRUE(router.begin_session("old-session").is_ok(),
+                "BeginSession safety: initial handshake succeeds");
+    ASSERT_TRUE(router.resume_session("old-session").is_ok(),
+                "BeginSession safety: initial session resumes");
+    ASSERT_TRUE(router.route_button(MouseButton::Left, true, "old-session").is_ok(),
+                "BeginSession safety: old session holds a button");
+    backend->config().fail_release_all_times = 1;
+
+    auto replacement = router.begin_session("new-session");
+    ASSERT_TRUE(replacement.is_error(),
+                "BeginSession safety: replacement rejected when old input release fails");
+    ASSERT_EQ(replacement.status(), ResultStatus::BACKEND_FAILURE,
+              "BeginSession safety: failed cleanup reports BACKEND_FAILURE");
+    ASSERT_EQ(router.session_state(), SessionState::ERROR,
+              "BeginSession safety: router enters ERROR after failed cleanup");
+    ASSERT_FALSE(router.is_enabled(),
+                 "BeginSession safety: router remains disabled after failed cleanup");
+    ASSERT_TRUE(backend->is_button_down(MouseButton::Left),
+                "BeginSession safety: backend retains failed release tracking");
+    ASSERT_TRUE(router.active_session_id().empty(),
+                "BeginSession safety: old session invalidated and no new session activated");
+
+    ASSERT_TRUE(router.release_all().is_ok(),
+                "BeginSession safety: explicit cleanup retry succeeds");
+    ASSERT_FALSE(backend->is_button_down(MouseButton::Left),
+                 "BeginSession safety: cleanup retry releases the held button");
+    ASSERT_TRUE(router.begin_session("new-session").is_ok(),
+                "BeginSession safety: new handshake succeeds after cleanup retry");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "BeginSession safety: recovered handshake starts paused");
+}
+
 void test_router_session_state_machine_full_lifecycle() {
     auto backend_ptr = std::make_unique<FakeBackend>();
     FakeBackend* backend = backend_ptr.get();
@@ -657,8 +694,33 @@ void test_keyboard_chords_and_error_rollback() {
         "kbd-sess"
     );
     ASSERT_TRUE(fail_rel.is_error(), "Chord rollback: failure releasing main key returns error");
-    ASSERT_EQ(backend->keys_down_count(), 0u, "Chord rollback: all keys/modifiers released after key release failure");
+
+    // The main-key KEYUP failed, so it must remain tracked for a later retry.
+    ASSERT_TRUE(
+        backend->is_key_down(SemanticKey::Left),
+        "Chord rollback: failed main-key release remains tracked"
+    );
+    // The modifier KEYUP succeeded, so it must no longer be tracked.
+    ASSERT_FALSE(
+        backend->is_key_down(SemanticKey::LeftAlt),
+        "Chord rollback: successfully released modifier is untracked"
+    );
+    ASSERT_EQ(
+        backend->keys_down_count(), 1u,
+        "Chord rollback: only failed main-key release remains tracked"
+    );
+
+    // Clear the injected failure and verify emergency cleanup retries the key.
     backend->config().fail_key_release = false;
+    auto retry = backend->release_all();
+    ASSERT_TRUE(
+        retry.is_ok(),
+        "Chord rollback: release_all retries outstanding main-key release"
+    );
+    ASSERT_EQ(
+        backend->keys_down_count(), 0u,
+        "Chord rollback: all keys released after successful retry"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1189,6 +1251,7 @@ int main() {
     // InputRouter + SessionState safety state machine + validation boundary
     test_router_initially_disabled_backend_controls_input();
     test_router_session_state_machine_full_lifecycle();
+    test_router_begin_session_fails_closed_when_release_fails();
     test_router_confidence_guard_rejects_low_confidence();
     test_router_invalid_coordinates_rejected();
     test_router_release_all_on_set_enabled_false();

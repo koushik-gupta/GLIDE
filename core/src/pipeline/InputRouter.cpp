@@ -111,12 +111,26 @@ Result<void> InputRouter::begin_session(const std::string& session_id) {
         );
     }
 
-    // If replacing an existing session, mark the old one invalidated and release all held state
+    // Retire the previous session before accepting a replacement. A failed
+    // release must fail the handshake closed: never let a new client start
+    // issuing input while the backend still reports keys/buttons held.
     if (!m_active_session_id.empty() && m_active_session_id != session_id) {
         m_invalidated_sessions.insert(m_active_session_id);
+        m_active_session_id.clear();
     }
 
-    release_all_locked();
+    m_enabled = false;
+    auto released = release_all_locked();
+    if (released.is_error()) {
+        reset_safety_state();
+        m_session_state = SessionState::ERROR;
+        return Result<void>::fail(
+            "Cannot begin a new session because previously held inputs could not be released: "
+                + released.error().message,
+            ResultStatus::BACKEND_FAILURE
+        );
+    }
+
     reset_safety_state();
     m_command_timestamps.clear();
 
