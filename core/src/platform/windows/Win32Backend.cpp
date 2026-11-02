@@ -572,8 +572,8 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
             auto r = send_key_input(mvk, false);
             if (r.is_error()) {
                 for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                    send_key_input(*it, true);
-                    m_keys_down.erase(*it);
+                    // A failed rollback KEYUP must remain tracked for release_all().
+                    (void)release_tracked_key(*it);
                 }
                 return r;
             }
@@ -584,8 +584,8 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         auto r_down = send_key_input(main_vk, false);
         if (r_down.is_error()) {
             for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                send_key_input(*it, true);
-                m_keys_down.erase(*it);
+                // A failed rollback KEYUP must remain tracked for release_all().
+                (void)release_tracked_key(*it);
             }
             return r_down;
         }
@@ -622,8 +622,8 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
             auto r = send_key_input(mvk, false);
             if (r.is_error()) {
                 for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                    send_key_input(*it, true);
-                    m_keys_down.erase(*it);
+                    // A failed rollback KEYUP must remain tracked for release_all().
+                    (void)release_tracked_key(*it);
                 }
                 return r;
             }
@@ -633,8 +633,8 @@ Result<void> Win32Backend::key_action(const KeyAction& action) {
         auto r = send_key_input(main_vk, false);
         if (r.is_error()) {
             for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                send_key_input(*it, true);
-                m_keys_down.erase(*it);
+                // A failed rollback KEYUP must remain tracked for release_all().
+                (void)release_tracked_key(*it);
             }
             return r;
         }
