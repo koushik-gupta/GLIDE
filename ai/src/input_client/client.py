@@ -1795,6 +1795,13 @@ def execute_daemon_control_command(
             with client._lock_buttons:
                 client._buttons_down.clear()
                 client._keys_down.clear()
+        elif client.connected and rec.state != DeliveryState.DELIVERY_UNKNOWN:
+            # Keep the daemon bridge as safe as InputClient.pause(): a known
+            # rejection/failure is also fail-closed because pause must release
+            # all potentially held input before the orchestrator remains paused.
+            client._quarantine_and_recover_session(
+                f"daemon control.pause failed (state={rec.state.value}, status={rec.status_code})"
+            )
         return {
             "request_id": req_id,
             "action": action,
@@ -1845,6 +1852,13 @@ def execute_daemon_control_command(
             with client._lock_buttons:
                 client._buttons_down.clear()
                 client._keys_down.clear()
+        elif client.connected and rec.state != DeliveryState.DELIVERY_UNKNOWN:
+            # Match InputClient.release_all(): do not leave the session usable
+            # after a known failed release; close it so native disconnect cleanup
+            # gets another opportunity to release held OS state.
+            client._quarantine_and_recover_session(
+                f"daemon input.release_all failed (state={rec.state.value}, status={rec.status_code})"
+            )
         return {
             "request_id": req_id,
             "action": action,
