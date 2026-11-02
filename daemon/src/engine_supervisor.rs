@@ -684,6 +684,22 @@ pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Val
     send_engine_control_command_with_timeout(endpoint, cmd_type, Duration::from_millis(500))
 }
 
+/// Require a positive native acknowledgement before treating a supervisor
+/// lifecycle command as successful. A correlated error frame is not an ACK.
+fn validate_engine_control_ack(response: Value) -> Result<Value> {
+    let payload = response.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(status == "SUCCESS");
+    if !ok || status != "SUCCESS" {
+        anyhow::bail!(
+            "Native engine rejected supervisor control command (status={}, error={})",
+            if status.is_empty() { "UNKNOWN" } else { status },
+            payload.get("error").and_then(Value::as_str).unwrap_or("no error detail")
+        );
+    }
+    Ok(response)
+}
+
 /// Send a single supervisor-level control command with an explicit bounded timeout
 /// across connect, handshake, command write, and response read (Phase 2.2 §5).
 pub fn send_engine_control_command_with_timeout(
@@ -754,7 +770,7 @@ pub fn send_engine_control_command_with_timeout(
             }
             let v: Value = serde_json::from_str(line.trim())?;
             if v.get("sequence").and_then(|s| s.as_i64()) == Some(2) {
-                return Ok(v);
+                return validate_engine_control_ack(v);
             }
         }
     }
@@ -783,7 +799,7 @@ pub fn send_engine_control_command_with_timeout(
             let resp_line = win_pipe_io::read_line_bounded(&mut pipe, &mut acc, deadline)?;
             let v: Value = serde_json::from_str(resp_line.trim())?;
             if v.get("sequence").and_then(|s| s.as_i64()) == Some(2) {
-                return Ok(v);
+                return validate_engine_control_ack(v);
             }
         }
     }
@@ -1415,7 +1431,11 @@ impl EngineSupervisor {
             worker.terminate_and_reap(self.graceful_timeout);
         }
 
-        // 3. Request native engine release_all + shutdown over IPC if engine is still running
+        // 3. Ask the now-unowned native engine session to shut down exactly once.
+        // The C++ SessionShutdown handler invalidates the session and calls
+        // InputRouter::on_disconnect(), which performs release_all(). Sending a
+        // separate release_all connection first creates an avoidable accept/reject
+        // race between two transient sessions.
         let engine_still_alive = self
             .engine_child
             .lock()
@@ -1425,17 +1445,15 @@ impl EngineSupervisor {
             .unwrap_or(false);
 
         if engine_still_alive {
-            let ipc_budget = self.graceful_timeout.min(Duration::from_millis(400));
-            let _ = send_engine_control_command_with_timeout(
-                &self.paths.ipc_endpoint,
-                "input.release_all",
-                ipc_budget,
-            );
-            let _ = send_engine_control_command_with_timeout(
+            let ipc_budget = self.graceful_timeout.min(Duration::from_millis(700));
+            match send_engine_control_command_with_timeout(
                 &self.paths.ipc_endpoint,
                 "session.shutdown",
                 ipc_budget,
-            );
+            ) {
+                Ok(_) => info!("Native engine acknowledged session shutdown and input release."),
+                Err(e) => warn!("Native engine graceful shutdown was not confirmed; forcing process termination: {}", e),
+            }
         }
 
         // 4. Take, terminate, and reap C++ engine
