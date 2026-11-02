@@ -192,6 +192,10 @@ class _Win32PipeSocket:
             self._active_io += 1
             return self._handle
 
+    def _is_closed(self) -> bool:
+        with self._state_lock:
+            return self._closed
+
     def _close_handle(self, handle) -> None:
         if handle is None:
             return
@@ -308,6 +312,14 @@ class _Win32PipeSocket:
                         raise BrokenPipeError(f"Win32 pipe WriteFile failed: {exc}") from exc
 
                     if error_code == self.ERROR_IO_PENDING:
+                        # Close may have raced with WriteFile after its initial
+                        # cancellation pass. Re-issue same-thread cancellation
+                        # after the operation is known to be pending.
+                        if self._is_closed():
+                            try:
+                                win32file.CancelIo(handle)
+                            except Exception:
+                                pass
                         written = self._finish_overlapped(handle, overlapped, deadline, "write")
                     elif error_code != 0:
                         raise OSError(f"Win32 pipe WriteFile returned error {error_code}")
@@ -348,6 +360,13 @@ class _Win32PipeSocket:
                 raise OSError(f"Win32 pipe ReadFile failed: {exc}") from exc
 
             if error_code == self.ERROR_IO_PENDING:
+                # Close may race between _begin_io() and ReadFile(); cancel
+                # again after ReadFile confirms that this thread has a pending op.
+                if self._is_closed():
+                    try:
+                        win32file.CancelIo(handle)
+                    except Exception:
+                        pass
                 count = self._finish_overlapped(handle, overlapped, deadline, "read")
             elif error_code == 0:
                 count = int(win32file.GetOverlappedResult(handle, overlapped, False))
