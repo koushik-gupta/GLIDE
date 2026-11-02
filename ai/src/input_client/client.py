@@ -244,8 +244,11 @@ class _Win32PipeSocket:
         import win32event
         import win32file
 
-        remaining = max(0.0, deadline - time.monotonic())
-        timeout_ms = max(1, int(remaining * 1000.0)) if remaining > 0 else 0
+        remaining = deadline - time.monotonic()
+        if deadline == float("inf"):
+            timeout_ms = win32event.INFINITE
+        else:
+            timeout_ms = max(1, int(remaining * 1000.0)) if remaining > 0 else 0
         wait_result = win32event.WaitForSingleObject(overlapped.hEvent, timeout_ms)
         if wait_result == win32event.WAIT_TIMEOUT:
             # This operation was issued on the current thread; CancelIo is
