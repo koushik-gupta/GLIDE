@@ -550,63 +550,325 @@ pub struct EngineProbeResult {
 #[cfg(windows)]
 mod win_pipe_io {
     use anyhow::{Context, Result};
+    use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use std::sync::mpsc;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::OsStr;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn PeekNamedPipe(
-            hNamedPipe: *mut core::ffi::c_void,
-            lpBuffer: *mut core::ffi::c_void,
-            nBufferSize: u32,
-            lpBytesRead: *mut u32,
-            lpTotalBytesAvail: *mut u32,
-            lpBytesLeftThisMessage: *mut u32,
-        ) -> i32;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_IO_PENDING: u32 = 997;
+    const ERROR_SEM_TIMEOUT: u32 = 121;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+    type Handle = *mut c_void;
+
+    // Layout-compatible with Win32 OVERLAPPED. The offset union is unused for
+    // named pipes and remains zeroed; hEvent owns the completion notification.
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
     }
 
-    pub fn open_pipe_bounded(endpoint: &str, timeout: Duration) -> Result<File> {
-        let ep = endpoint.to_string();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let res = OpenOptions::new().read(true).write(true).open(&ep);
-            let _ = tx.send(res);
-        });
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(file)) => Ok(file),
-            Ok(Err(e)) => Err(e).with_context(|| format!("Failed to open Windows named pipe {}", endpoint)),
-            Err(_) => anyhow::bail!(
-                "Timed out after {:?} opening Windows named pipe {}",
-                timeout,
-                endpoint
-            ),
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitNamedPipeW(name: *const u16, timeout_ms: u32) -> i32;
+        fn CreateEventW(
+            attributes: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn ReadFile(
+            file: Handle,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            file: Handle,
+            buffer: *const c_void,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            file: Handle,
+            overlapped: *mut Overlapped,
+            bytes_transferred: *mut u32,
+            wait: i32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn remaining_ms(deadline: Instant) -> Option<u32> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
         }
+        Some(
+            remaining
+                .as_millis()
+                .max(1)
+                .min((u32::MAX - 1) as u128) as u32,
+        )
+    }
+
+    /// Open the current user's local named pipe without an unbounded blocking
+    /// open call. WaitNamedPipeW supplies the bounded availability wait; the
+    /// resulting handle is opened for overlapped I/O.
+    pub fn open_pipe_bounded(endpoint: &str, timeout: Duration) -> Result<File> {
+        let deadline = Instant::now() + timeout;
+        let wide: Vec<u16> = OsStr::new(endpoint).encode_wide().chain(Some(0)).collect();
+
+        loop {
+            let Some(wait_ms) = remaining_ms(deadline) else {
+                anyhow::bail!(
+                    "Timed out after {:?} waiting for Windows named pipe {}",
+                    timeout,
+                    endpoint
+                );
+            };
+
+            let available = unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) };
+            if available == 0 {
+                let error = unsafe { GetLastError() };
+                if error == ERROR_SEM_TIMEOUT || error == ERROR_FILE_NOT_FOUND {
+                    if remaining_ms(deadline).is_none() {
+                        anyhow::bail!(
+                            "Timed out after {:?} waiting for Windows named pipe {}",
+                            timeout,
+                            endpoint
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                anyhow::bail!(
+                    "WaitNamedPipeW failed for {} (Win32 error {})",
+                    endpoint,
+                    error
+                );
+            }
+
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).custom_flags(FILE_FLAG_OVERLAPPED);
+            match options.open(endpoint) {
+                Ok(file) => return Ok(file),
+                Err(error)
+                    if error.raw_os_error().map(|code| code as u32) == Some(ERROR_PIPE_BUSY)
+                        || error.raw_os_error().map(|code| code as u32) == Some(ERROR_FILE_NOT_FOUND) =>
+                {
+                    // Another local client may have claimed the instance between
+                    // WaitNamedPipeW and CreateFileW. Retry only until the deadline.
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to open Windows named pipe {}", endpoint));
+                }
+            }
+        }
+    }
+
+    /// Complete one overlapped operation, cancelling it if its deadline expires.
+    /// CancelIoEx is followed by a blocking GetOverlappedResult solely to drain
+    /// the cancelled operation before its OVERLAPPED/event storage is released.
+    fn finish_overlapped(
+        file: Handle,
+        overlapped: &mut Overlapped,
+        pending: bool,
+        deadline: Instant,
+        operation: &str,
+    ) -> Result<usize> {
+        if pending {
+            let Some(wait_ms) = remaining_ms(deadline) else {
+                unsafe {
+                    CancelIoEx(file, overlapped);
+                    let mut ignored = 0u32;
+                    GetOverlappedResult(file, overlapped, &mut ignored, 1);
+                }
+                anyhow::bail!("Timed out during Windows named-pipe {}", operation);
+            };
+
+            let wait_result = unsafe { WaitForSingleObject(overlapped.h_event, wait_ms) };
+            if wait_result != WAIT_OBJECT_0 {
+                let wait_error = if wait_result == WAIT_FAILED {
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
+                unsafe {
+                    CancelIoEx(file, overlapped);
+                    let mut ignored = 0u32;
+                    GetOverlappedResult(file, overlapped, &mut ignored, 1);
+                }
+                if wait_result == WAIT_TIMEOUT {
+                    anyhow::bail!("Timed out during Windows named-pipe {}", operation);
+                }
+                anyhow::bail!(
+                    "WaitForSingleObject failed during named-pipe {} (Win32 error {})",
+                    operation,
+                    wait_error
+                );
+            }
+        }
+
+        let mut transferred = 0u32;
+        let ok = unsafe { GetOverlappedResult(file, overlapped, &mut transferred, 0) };
+        if ok == 0 {
+            let error = unsafe { GetLastError() };
+            anyhow::bail!(
+                "Windows named-pipe {} failed (Win32 error {})",
+                operation,
+                error
+            );
+        }
+        Ok(transferred as usize)
+    }
+
+    fn overlapped_read(pipe: &File, buffer: &mut [u8], deadline: Instant) -> Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let file = pipe.as_raw_handle() as Handle;
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            let error = unsafe { GetLastError() };
+            anyhow::bail!("CreateEventW failed for named-pipe read (Win32 error {})", error);
+        }
+
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: event,
+        };
+        let ok = unsafe {
+            ReadFile(
+                file,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len().min(u32::MAX as usize) as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        };
+        let (pending, immediate_error) = if ok != 0 {
+            (false, 0)
+        } else {
+            let error = unsafe { GetLastError() };
+            (error == ERROR_IO_PENDING, error)
+        };
+
+        let result = if !pending && ok == 0 {
+            Err(anyhow::anyhow!(
+                "ReadFile failed on Windows named pipe (Win32 error {})",
+                immediate_error
+            ))
+        } else {
+            finish_overlapped(file, &mut overlapped, pending, deadline, "read")
+        };
+        unsafe {
+            CloseHandle(event);
+        }
+        result
+    }
+
+    fn overlapped_write(pipe: &File, buffer: &[u8], deadline: Instant) -> Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let file = pipe.as_raw_handle() as Handle;
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            let error = unsafe { GetLastError() };
+            anyhow::bail!("CreateEventW failed for named-pipe write (Win32 error {})", error);
+        }
+
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: event,
+        };
+        let ok = unsafe {
+            WriteFile(
+                file,
+                buffer.as_ptr() as *const c_void,
+                buffer.len().min(u32::MAX as usize) as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        };
+        let (pending, immediate_error) = if ok != 0 {
+            (false, 0)
+        } else {
+            let error = unsafe { GetLastError() };
+            (error == ERROR_IO_PENDING, error)
+        };
+
+        let result = if !pending && ok == 0 {
+            Err(anyhow::anyhow!(
+                "WriteFile failed on Windows named pipe (Win32 error {})",
+                immediate_error
+            ))
+        } else {
+            finish_overlapped(file, &mut overlapped, pending, deadline, "write")
+        };
+        unsafe {
+            CloseHandle(event);
+        }
+        result
     }
 
     pub fn write_all_bounded(pipe: &mut File, data: &[u8], deadline: Instant) -> Result<()> {
-        let now = Instant::now();
-        if now >= deadline {
-            anyhow::bail!("Timed out before writing to Windows named pipe");
+        let mut offset = 0usize;
+        while offset < data.len() {
+            if remaining_ms(deadline).is_none() {
+                anyhow::bail!("Timed out writing to Windows named pipe");
+            }
+            let end = (offset + 65536).min(data.len());
+            let written = overlapped_write(pipe, &data[offset..end], deadline)?;
+            if written == 0 {
+                anyhow::bail!("Zero-byte write to Windows named pipe");
+            }
+            offset += written;
         }
-        pipe.write_all(data)
-            .context("Failed writing to Windows named pipe")?;
-        pipe.flush().context("Failed flushing Windows named pipe")?;
+        // WriteFile completion means the bytes have been handed to the pipe;
+        // FlushFileBuffers is deliberately avoided because it can wait for the
+        // peer to consume the entire pipe buffer and defeat the operation deadline.
         Ok(())
     }
 
-    /// Read a newline-terminated UTF-8 frame from a synchronous Windows named pipe
-    /// using `PeekNamedPipe` polling so `ReadFile` never blocks indefinitely when
-    /// the peer stalls before emitting a newline (Phase 2.2 §5 Problem B).
-    pub fn read_line_bounded(pipe: &mut File, acc: &mut Vec<u8>, deadline: Instant) -> Result<String> {
+    /// Read a newline-terminated UTF-8 frame using cancellable overlapped reads.
+    pub fn read_line_bounded(
+        pipe: &mut File,
+        acc: &mut Vec<u8>,
+        deadline: Instant,
+    ) -> Result<String> {
         const MAX_FRAME_BYTES: usize = 16384;
-        let raw_handle = pipe.as_raw_handle();
-
         loop {
-            if let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+            if let Some(pos) = acc.iter().position(|&byte| byte == b'\n') {
+                if pos > MAX_FRAME_BYTES {
+                    anyhow::bail!("Windows named-pipe response exceeded maximum frame size");
+                }
                 let mut line_bytes: Vec<u8> = acc.drain(..=pos).collect();
                 while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
                     line_bytes.pop();
@@ -618,43 +880,19 @@ mod win_pipe_io {
             if acc.len() > MAX_FRAME_BYTES {
                 anyhow::bail!("Windows named-pipe response exceeded maximum frame size");
             }
-
-            if Instant::now() >= deadline {
+            if remaining_ms(deadline).is_none() {
                 anyhow::bail!("Timed out waiting for newline-terminated response on Windows named pipe");
             }
 
-            let mut avail: u32 = 0;
-            let ok = unsafe {
-                PeekNamedPipe(
-                    raw_handle as *mut core::ffi::c_void,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                    &mut avail,
-                    core::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                anyhow::bail!("PeekNamedPipe failed or peer disconnected before response completed");
+            let mut buffer = [0u8; 4096];
+            let count = overlapped_read(pipe, &mut buffer, deadline)?;
+            if count == 0 {
+                anyhow::bail!("EOF on Windows named pipe before newline");
             }
-
-            if avail > 0 {
-                let to_read = (avail as usize).min(4096);
-                let mut buf = vec![0u8; to_read];
-                let n = pipe
-                    .read(&mut buf)
-                    .context("ReadFile failed on Windows named pipe")?;
-                if n == 0 {
-                    anyhow::bail!("EOF on Windows named pipe before newline");
-                }
-                acc.extend_from_slice(&buf[..n]);
-            } else {
-                thread::sleep(Duration::from_millis(5));
-            }
+            acc.extend_from_slice(&buffer[..count]);
         }
     }
 }
-
 /// Perform a real IPC protocol handshake (`session.hello` -> `session.ready`) against
 /// the local IPC endpoint to verify the C++ engine is responsive and initialized.
 pub fn probe_engine_ipc(endpoint: &str, timeout: Duration) -> Result<EngineProbeResult> {
