@@ -654,10 +654,34 @@ def test_queue_backpressure_strict_bounds_concurrent_producers_and_reserved_rele
             f"Queue length ({max_observed_q}) must NEVER exceed _max_queue_size ({client._max_queue_size})"
         )
 
-        # Emergency release_all must still be accepted using reserved release capacity
-        assert client.release_all(wait=True, timeout=2.0) is True
+        # Drain the producer burst deterministically, then occupy every normal
+        # pending-ack slot. The emergency release must still enter using its
+        # reserved pending-response capacity (independent of scheduler timing).
         srv.delay_ack_s = 0.0
+        drain_deadline = time.monotonic() + 3.0
+        while time.monotonic() < drain_deadline:
+            with client._queue_cond:
+                drained = not client._send_queue and not client._pending
+            if drained:
+                break
+            time.sleep(0.01)
+        assert drained, "Producer traffic must drain before the reserved-slot assertion"
 
+        from input_client.client import CommandRecord
+        normal_pending_limit = client._max_pending_size - client._reserved_release_slots
+        with client._queue_cond:
+            for index in range(normal_pending_limit):
+                sequence = 100000 + index
+                client._pending[sequence] = CommandRecord(
+                    msg_type="test.in_flight",
+                    payload={},
+                    session_id=client.session_id,
+                    sequence=sequence,
+                    state=DeliveryState.SENT,
+                )
+            assert len(client._pending) == normal_pending_limit
+
+        assert client.release_all(wait=True, timeout=2.0) is True
         assert client.coalesced_moves_count > 0
         with srv.lock:
             types = [m["type"] for m in srv.received]
