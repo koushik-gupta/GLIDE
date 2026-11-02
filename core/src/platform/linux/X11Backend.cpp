@@ -11,6 +11,7 @@
 #if defined(GESTUREFLOW_HAS_X11)
 
 #include "platform/linux/X11Backend.hpp"
+#include "platform/detail/ReleaseTracking.hpp"
 
 #include <X11/Xlib.h>
 #include <X11/extensions/XTest.h>
@@ -269,13 +270,25 @@ Result<void> X11Backend::set_button(MouseButton button, bool down) {
 
 Result<void> X11Backend::scroll(double horizontal, double vertical) {
     if (!is_available()) return Result<void>::fail("[X11Backend] Backend not available", ResultStatus::BACKEND_FAILURE);
+    if (!std::isfinite(horizontal) || !std::isfinite(vertical)) {
+        return Result<void>::fail("[X11Backend] Scroll deltas must be finite", ResultStatus::INVALID_REQUEST);
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto send_scroll = [&](unsigned int btn, double amount) -> bool {
-        int ticks = std::max(1, static_cast<int>(std::ceil(std::abs(amount))));
+        const int ticks = std::max(1, static_cast<int>(std::ceil(std::abs(amount))));
         for (int i = 0; i < ticks && i < 10; ++i) {
-            if (!XTestFakeButtonEvent(m_display, btn, True,  CurrentTime)) return false;
-            if (!XTestFakeButtonEvent(m_display, btn, False, CurrentTime)) return false;
+            const bool released = detail::press_release_tracked(
+                m_wheel_buttons_down,
+                btn,
+                [&](unsigned int value) {
+                    return XTestFakeButtonEvent(m_display, value, True, CurrentTime) != 0;
+                },
+                [&](unsigned int value) {
+                    return XTestFakeButtonEvent(m_display, value, False, CurrentTime) != 0;
+                }
+            );
+            if (!released) return false;
         }
         return true;
     };
@@ -289,7 +302,10 @@ Result<void> X11Backend::scroll(double horizontal, double vertical) {
     XFlush(m_display);
     return ok
         ? Result<void>::ok()
-        : Result<void>::fail("[X11Backend] XTestFakeButtonEvent scroll failed", ResultStatus::BACKEND_FAILURE);
+        : Result<void>::fail(
+            "[X11Backend] XTestFakeButtonEvent scroll failed; an unreleased wheel button remains tracked for retry",
+            ResultStatus::BACKEND_FAILURE
+        );
 }
 
 Result<void> X11Backend::key_action(const KeyAction& action) {
@@ -431,31 +447,24 @@ Result<void> X11Backend::release_all() noexcept {
     if (!m_display) return Result<void>::ok();
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // §4: iterate snapshot so in-flight set is stable; only erase entries that succeed.
-    bool all_ok = true;
-    std::vector<uint8_t> btns(m_buttons_down.begin(), m_buttons_down.end());
-    for (uint8_t btn : btns) {
-        unsigned int x11_btn = (btn == 0) ? 1 : (btn == 2) ? 2 : 3;
-        if (XTestFakeButtonEvent(m_display, x11_btn, False, CurrentTime) != 0) {
-            m_buttons_down.erase(btn);
-        } else {
-            all_ok = false;
-        }
-    }
-
-    std::vector<uint32_t> keys(m_keys_down.begin(), m_keys_down.end());
-    for (uint32_t kc : keys) {
-        if (XTestFakeKeyEvent(m_display, kc, False, CurrentTime) != 0) {
-            m_keys_down.erase(kc);
-        } else {
-            all_ok = false;
-        }
-    }
+    const bool buttons_ok = detail::release_tracked(m_buttons_down, [&](uint8_t btn) {
+        const unsigned int x11_btn = (btn == 0) ? 1u : (btn == 2) ? 2u : 3u;
+        return XTestFakeButtonEvent(m_display, x11_btn, False, CurrentTime) != 0;
+    });
+    const bool wheel_ok = detail::release_tracked(m_wheel_buttons_down, [&](unsigned int btn) {
+        return XTestFakeButtonEvent(m_display, btn, False, CurrentTime) != 0;
+    });
+    const bool keys_ok = detail::release_tracked(m_keys_down, [&](uint32_t kc) {
+        return XTestFakeKeyEvent(m_display, kc, False, CurrentTime) != 0;
+    });
 
     XFlush(m_display);
-    return all_ok
+    return (buttons_ok && wheel_ok && keys_ok)
         ? Result<void>::ok()
-        : Result<void>::fail("[X11Backend] release_all: one or more releases failed", ResultStatus::BACKEND_FAILURE);
+        : Result<void>::fail(
+            "[X11Backend] release_all: one or more releases failed; outstanding inputs remain tracked for retry",
+            ResultStatus::BACKEND_FAILURE
+        );
 }
 
 Result<void> X11Backend::shutdown() noexcept {

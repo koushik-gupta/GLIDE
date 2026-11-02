@@ -10,6 +10,7 @@
 #if defined(__APPLE__) && defined(__MACH__)
 
 #include "platform/macos/QuartzBackend.hpp"
+#include "platform/detail/ReleaseTracking.hpp"
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
@@ -425,41 +426,47 @@ Result<void> QuartzBackend::key_action(const KeyAction& action) {
 Result<void> QuartzBackend::release_all() noexcept {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    CGEventRef tmp = CGEventCreate(nullptr);
-    CGPoint cur_pt = tmp ? CGEventGetLocation(tmp) : CGPointMake(0, 0);
-    if (tmp) CFRelease(tmp);
-
-    // §4: iterate snapshots; only erase entries for which the OS call succeeds.
     bool all_ok = true;
-    std::vector<uint8_t> btns(m_buttons_down.begin(), m_buttons_down.end());
-    for (uint8_t btn : btns) {
-        CGEventType etype = mouse_event_type(btn, false);
-        CGMouseButton cg_btn = cg_mouse_button(btn);
-        CGEventRef ev = CGEventCreateMouseEvent(nullptr, etype, cur_pt, cg_btn);
-        if (ev) {
-            CGEventPost(kCGSessionEventTap, ev);
-            CFRelease(ev);
-            m_buttons_down.erase(btn);
-        } else {
-            all_ok = false;
-        }
+    CGPoint cur_pt = CGPointMake(0, 0);
+    CGEventRef cursor_event = CGEventCreate(nullptr);
+    const bool have_cursor = cursor_event != nullptr;
+    if (cursor_event) {
+        cur_pt = CGEventGetLocation(cursor_event);
+        CFRelease(cursor_event);
     }
 
-    std::vector<uint16_t> keys(m_keys_down.begin(), m_keys_down.end());
-    for (uint16_t kc : keys) {
-        CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(kc), false);
-        if (ev) {
-            CGEventPost(kCGSessionEventTap, ev);
-            CFRelease(ev);
-            m_keys_down.erase(kc);
-        } else {
-            all_ok = false;
-        }
+    if (!have_cursor && !m_buttons_down.empty()) {
+        all_ok = false;
+    } else {
+        all_ok = detail::release_tracked(m_buttons_down, [&](uint8_t btn) {
+            const CGEventType type = mouse_event_type(btn, false);
+            const CGMouseButton button = cg_mouse_button(btn);
+            CGEventRef event = CGEventCreateMouseEvent(nullptr, type, cur_pt, button);
+            if (!event) return false;
+            CGEventPost(kCGSessionEventTap, event);
+            CFRelease(event);
+            // CGEventPost returns void: successful creation + submission is
+            // the strongest completion signal exposed by CoreGraphics.
+            return true;
+        }) && all_ok;
     }
+
+    all_ok = detail::release_tracked(m_keys_down, [&](uint16_t keycode) {
+        CGEventRef event = CGEventCreateKeyboardEvent(
+            nullptr, static_cast<CGKeyCode>(keycode), false
+        );
+        if (!event) return false;
+        CGEventPost(kCGSessionEventTap, event);
+        CFRelease(event);
+        return true;
+    }) && all_ok;
 
     return all_ok
         ? Result<void>::ok()
-        : Result<void>::fail("[QuartzBackend] release_all: one or more releases failed", ResultStatus::BACKEND_FAILURE);
+        : Result<void>::fail(
+            "[QuartzBackend] release_all: one or more releases could not be submitted; outstanding inputs remain tracked for retry",
+            ResultStatus::BACKEND_FAILURE
+        );
 }
 
 Result<void> QuartzBackend::shutdown() noexcept {

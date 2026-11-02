@@ -36,6 +36,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPO_ROOT / "ai" / "src"))
 sys.path.insert(0, str(_REPO_ROOT / "tools"))
 
+from input_client.client import _Win32PipeSocket  # noqa: E402
+
 from input_client import (  # noqa: E402
     DeliveryState,
     DisplayGeometry,
@@ -972,3 +974,132 @@ def test_production_vs_vision_only_startup_modes():
             os.environ.pop("GLIDE_IPC_ENDPOINT", None)
         else:
             os.environ["GLIDE_IPC_ENDPOINT"] = old_ep
+
+
+class _FakeOverlapped:
+    def __init__(self):
+        self.hEvent = threading.Event()
+
+
+class _SimulatedOverlappedKernelApi:
+    """Deterministic Win32 overlapped-I/O simulator; no pywin32 dependency."""
+
+    ERROR_IO_PENDING = 997
+    ERROR_OPERATION_ABORTED = 995
+    WAIT_OBJECT_0 = 0
+    WAIT_TIMEOUT = 258
+    error_cls = OSError
+
+    def __init__(self, *, force_timeout=False):
+        self.force_timeout = force_timeout
+        self.pending_started = threading.Event()
+        self.cancelled = set()
+        self.drained = set()
+        self.closed_events = []
+        self.closed_handles = []
+        self.cancel_io_ex_calls = 0
+        self.cancel_io_current_thread_calls = 0
+        self._lock = threading.Lock()
+        self._all_events = []
+
+    def create_overlapped(self):
+        overlapped = _FakeOverlapped()
+        self._all_events.append(overlapped.hEvent)
+        return overlapped
+
+    def close_event(self, event):
+        with self._lock:
+            assert event in self.drained, "OVERLAPPED event closed before completion was drained"
+            self.closed_events.append(event)
+
+    def allocate_read_buffer(self, size):
+        return bytearray(size)
+
+    def read_file(self, handle, buffer, overlapped):
+        self.pending_started.set()
+        return self.ERROR_IO_PENDING, buffer
+
+    def write_file(self, handle, data, overlapped):
+        self.pending_started.set()
+        return self.ERROR_IO_PENDING, 0
+
+    def wait_for_single_object(self, event, timeout_ms):
+        if self.force_timeout:
+            return self.WAIT_TIMEOUT
+        return self.WAIT_OBJECT_0 if event.wait(max(0.001, timeout_ms / 1000.0)) else self.WAIT_TIMEOUT
+
+    def cancel_io_ex(self, handle, overlapped=None):
+        self.cancel_io_ex_calls += 1
+        with self._lock:
+            events = self._all_events if overlapped is None else [overlapped.hEvent]
+            self.cancelled.update(events)
+        for event in events:
+            event.set()
+
+    def cancel_io_current_thread(self, handle):
+        self.cancel_io_current_thread_calls += 1
+        # The deterministic simulator treats same-thread cancellation as targeted.
+
+    def get_overlapped_result(self, handle, overlapped, wait):
+        event = overlapped.hEvent
+        if wait:
+            assert event.wait(1.0), "simulated GetOverlappedResult did not drain"
+        assert event in self.cancelled, "expected the simulated operation to be cancelled"
+        self.drained.add(event)
+        raise OSError(self.ERROR_OPERATION_ABORTED, "simulated operation cancelled")
+
+    def close_handle(self, handle):
+        with self._lock:
+            self.closed_handles.append(handle)
+
+
+def test_win32_overlapped_stalled_read_and_write_cancel_and_drain():
+    for operation in ("read", "write"):
+        api = _SimulatedOverlappedKernelApi(force_timeout=True)
+        sock = _Win32PipeSocket(
+            "simulated-pipe",
+            read_timeout=0.01,
+            write_timeout=0.01,
+            _api=api,
+        )
+        with pytest.raises(socket.timeout):
+            if operation == "read":
+                sock.recv(64)
+            else:
+                sock.sendall(b"GLIDE stalled write")
+
+        assert api.cancel_io_ex_calls == 1
+        assert len(api.drained) == 1, "pending I/O must be drained after timeout"
+        assert len(api.closed_events) == 1, "OVERLAPPED event must close only after drain"
+        sock.close()
+        assert api.closed_handles == ["simulated-pipe"]
+
+
+def test_win32_overlapped_close_cancels_active_read_before_handle_close():
+    api = _SimulatedOverlappedKernelApi(force_timeout=False)
+    sock = _Win32PipeSocket(
+        "simulated-pipe",
+        read_timeout=5.0,
+        write_timeout=5.0,
+        _api=api,
+    )
+    errors = []
+
+    def reader():
+        try:
+            sock.recv(64)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    assert api.pending_started.wait(1.0), "reader did not issue overlapped I/O"
+    sock.close()
+    thread.join(2.0)
+
+    assert not thread.is_alive(), "reader should finish after cross-thread CancelIoEx"
+    assert api.cancel_io_ex_calls == 1
+    assert len(api.drained) == 1
+    assert len(api.closed_events) == 1
+    assert api.closed_handles == ["simulated-pipe"]
+    assert errors and isinstance(errors[0], BrokenPipeError)

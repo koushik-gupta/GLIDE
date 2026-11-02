@@ -9,6 +9,7 @@
 #include "platform/FakeBackend.hpp"
 #include "platform/BackendFactory.hpp"
 #include "platform/DisplayMath.hpp"
+#include "platform/detail/ReleaseTracking.hpp"
 #include "pipeline/InputRouter.hpp"
 #include "pipeline/IpcServer.hpp"
 #include "protocol/MessageParser.hpp"
@@ -1128,6 +1129,40 @@ void test_shutdown_calls_release_all() {
     ASSERT_EQ(b.buttons_down_count(), 0u, "Shutdown: buttons cleared after shutdown");
 }
 
+
+void test_release_tracking_helpers_retain_failed_transient_release() {
+    using namespace gestureflow::platform;
+    std::unordered_set<unsigned int> held_wheel_buttons;
+    bool release_ok = false;
+
+    const bool first_tap = detail::press_release_tracked(
+        held_wheel_buttons,
+        4u,
+        [](unsigned int) { return true; },
+        [&](unsigned int) { return release_ok; }
+    );
+    ASSERT_FALSE(first_tap, "ReleaseTracking: failed wheel release reports failure");
+    ASSERT_EQ(held_wheel_buttons.count(4u), 1u,
+              "ReleaseTracking: pressed wheel button remains tracked after failed release");
+
+    const bool first_cleanup = detail::release_tracked(
+        held_wheel_buttons,
+        [](unsigned int) { return false; }
+    );
+    ASSERT_FALSE(first_cleanup, "ReleaseTracking: failed cleanup reports failure");
+    ASSERT_EQ(held_wheel_buttons.count(4u), 1u,
+              "ReleaseTracking: failed cleanup preserves wheel button for retry");
+
+    release_ok = true;
+    const bool second_cleanup = detail::release_tracked(
+        held_wheel_buttons,
+        [&](unsigned int button) { return button == 4u; }
+    );
+    ASSERT_TRUE(second_cleanup, "ReleaseTracking: subsequent cleanup succeeds");
+    ASSERT_TRUE(held_wheel_buttons.empty(),
+                "ReleaseTracking: successful retry clears held wheel button");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1185,6 +1220,8 @@ int main() {
     // DPI resolution fallback chain & context resolution (Final Hardening §3)
     test_dpi_fallback_chain_resolve_monitor_dpi();
     test_dpi_context_resolution_fallback_matrix();
+
+    test_release_tracking_helpers_retain_failed_transient_release();
 
     // FakeBackend §4 release-tracking safety
     test_fake_backend_failed_button_release_retains_tracking();

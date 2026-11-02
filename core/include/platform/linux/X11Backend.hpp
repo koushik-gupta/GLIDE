@@ -45,6 +45,7 @@ private:
     Display*                     m_display   = nullptr;
     bool                         m_xtest_ok  = false;
     std::unordered_set<uint8_t>  m_buttons_down;
+    std::unordered_set<unsigned int> m_wheel_buttons_down; // Wheel buttons 4..7 awaiting release
     std::unordered_set<uint32_t> m_keys_down;  // X11 KeyCodes
 
     uint32_t semantic_to_keycode(SemanticKey key) const;

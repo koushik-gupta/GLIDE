@@ -224,28 +224,50 @@ class _DefaultWin32PipeApi:
         return int(self.win32event.WaitForSingleObject(h_event, max(0, int(timeout_ms))))
 
     def cancel_io_ex(self, handle, ov=None) -> None:
-        """Cancel in-flight overlapped I/O — tries pywin32 then ctypes kernel32."""
-        try:
-            CancelIoEx = getattr(self.win32file, "CancelIoEx", None)
-            if CancelIoEx is not None:
-                CancelIoEx(handle, ov)
+        """Use CancelIoEx; never substitute cross-thread CancelIo.
+
+        If pywin32 does not expose CancelIoEx, targeted cancellation is reported
+        as unavailable so the issuing thread can use cancel_io_current_thread().
+        A handle-wide cancellation (ov=None) uses kernel32 CancelIoEx.
+        """
+        cancel = getattr(self.win32file, "CancelIoEx", None) if self.win32file is not None else None
+        if cancel is not None:
+            try:
+                cancel(handle, ov)
                 return
-        except Exception:
-            pass
+            except Exception as exc:
+                error_code = getattr(exc, "args", [None])[0] if getattr(exc, "args", None) else None
+                if error_code == 1168:  # ERROR_NOT_FOUND: no matching pending I/O remains.
+                    return
+                if ov is not None:
+                    raise
+
+        if ov is not None:
+            raise NotImplementedError(
+                "pywin32 does not expose targeted CancelIoEx; use same-thread CancelIo fallback"
+            )
+
         try:
             import ctypes
             from ctypes import wintypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-            k32.CancelIoEx.restype  = wintypes.BOOL
-            k32.CancelIoEx(wintypes.HANDLE(int(handle)), None)
-            return
-        except Exception:
-            pass
-        try:
-            self.win32file.CancelIo(handle)
-        except Exception:
-            pass
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            cancel_io_ex = kernel32.CancelIoEx
+            cancel_io_ex.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            cancel_io_ex.restype = wintypes.BOOL
+            succeeded = cancel_io_ex(wintypes.HANDLE(int(handle)), None)
+            if not succeeded:
+                error_code = ctypes.get_last_error()
+                if error_code != 1168:  # ERROR_NOT_FOUND means no matching operation remains.
+                    raise OSError(error_code, "CancelIoEx failed")
+        except AttributeError as exc:
+            raise OSError("CancelIoEx is unavailable on this Windows installation") from exc
+
+    def cancel_io_current_thread(self, handle) -> None:
+        """Same-thread timeout fallback. This must never be used by close()."""
+        if self.win32file is None:
+            raise RuntimeError("pywin32 is unavailable")
+        self.win32file.CancelIo(handle)
 
     def get_overlapped_result(self, handle, ov, wait: bool) -> int:
         return int(self.win32file.GetOverlappedResult(handle, ov, bool(wait)))
@@ -363,36 +385,40 @@ class _Win32PipeSocket:
         else:
             timeout_ms = max(1, int(remaining * 1000.0)) if remaining > 0 else 0
         wait_result = api.wait_for_single_object(getattr(overlapped, "hEvent", None), timeout_ms)
-        if wait_result == api.WAIT_TIMEOUT:
-            # This operation was issued on the current thread; CancelIo is
-            # sufficient for per-operation timeouts.
+        def cancel_and_drain() -> None:
+            # Prefer targeted CancelIoEx. If unavailable, this code is still
+            # executing on the operation's issuing thread, so CancelIo is valid.
+            # GetOverlappedResult(wait=True) is the completion/lifetime barrier.
             try:
                 api.cancel_io_ex(handle, overlapped)
             except Exception:
-                pass
+                cancel_current = getattr(api, "cancel_io_current_thread", None)
+                if callable(cancel_current):
+                    try:
+                        cancel_current(handle)
+                    except Exception:
+                        pass
             try:
                 api.get_overlapped_result(handle, overlapped, True)
             except Exception:
+                # ERROR_OPERATION_ABORTED is expected after cancellation; the
+                # wait=True call has still waited until the request completed.
                 pass
+
+        if wait_result == api.WAIT_TIMEOUT:
+            cancel_and_drain()
             raise socket.timeout(f"Win32 named-pipe {operation} timed out")
 
         if wait_result != api.WAIT_OBJECT_0:
-            try:
-                api.cancel_io_ex(handle, overlapped)
-            except Exception:
-                pass
-            try:
-                api.get_overlapped_result(handle, overlapped, True)
-            except Exception:
-                pass
+            cancel_and_drain()
             raise OSError(f"Win32 named-pipe {operation} wait failed (result={wait_result})")
 
         try:
             return int(api.get_overlapped_result(handle, overlapped, False))
         except Exception as exc:
             err_code = getattr(exc, "args", [0])[0] if getattr(exc, "args", None) else 0
-            if err_code in (109, 233, 6):
-                raise BrokenPipeError(f"Win32 named pipe disconnected during {operation}") from exc
+            if err_code in (995, 109, 233, 6):
+                raise BrokenPipeError(f"Win32 named pipe operation was cancelled or disconnected during {operation}") from exc
             raise OSError(f"Win32 named-pipe {operation} completion failed: {exc}") from exc
 
     def sendall(self, data: bytes) -> None:
