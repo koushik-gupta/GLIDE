@@ -339,15 +339,20 @@ Result<void> QuartzBackend::key_action(const KeyAction& action) {
         return Result<void>::ok();
     };
 
+    auto rollback_mods = [&](const std::vector<uint16_t>& pressed_mods) {
+        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+            if (post_key(*it, false, 0).is_ok()) {
+                m_keys_down.erase(*it);
+            }
+        }
+    };
+
     if (resolved.atomic_chord) {
         std::vector<uint16_t> pressed_mods;
         for (uint16_t mkc : mod_kcs) {
             auto r = post_key(mkc, true, flags);
             if (r.is_error()) {
-                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                    post_key(*it, false, 0);
-                    m_keys_down.erase(*it);
-                }
+                rollback_mods(pressed_mods);
                 return r;
             }
             m_keys_down.insert(mkc);
@@ -356,42 +361,64 @@ Result<void> QuartzBackend::key_action(const KeyAction& action) {
 
         auto r_down = post_key(main_kc, true, flags);
         if (r_down.is_error()) {
-            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                post_key(*it, false, 0);
-                m_keys_down.erase(*it);
-            }
+            rollback_mods(pressed_mods);
             return r_down;
         }
         m_keys_down.insert(main_kc);
 
         auto r_up = post_key(main_kc, false, flags);
-        m_keys_down.erase(main_kc);
-
-        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-            post_key(*it, false, 0);
-            m_keys_down.erase(*it);
+        // §4: only erase main_kc if release succeeded
+        if (r_up.is_ok()) {
+            m_keys_down.erase(main_kc);
         }
-        return r_up;
+
+        // §4: release modifiers, collect first error but attempt all
+        Result<void> mod_err = Result<void>::ok();
+        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+            auto mr = post_key(*it, false, 0);
+            if (mr.is_ok()) {
+                m_keys_down.erase(*it);
+            } else if (mod_err.is_ok()) {
+                mod_err = mr;
+            }
+        }
+        return r_up.is_error() ? r_up : mod_err;
     }
 
     if (resolved.down) {
+        std::vector<uint16_t> pressed_mods;
         for (uint16_t mkc : mod_kcs) {
             auto r = post_key(mkc, true, flags);
-            if (r.is_error()) return r;
+            if (r.is_error()) {
+                rollback_mods(pressed_mods);
+                return r;
+            }
             m_keys_down.insert(mkc);
+            pressed_mods.push_back(mkc);
         }
         auto r = post_key(main_kc, true, flags);
-        if (r.is_error()) return r;
+        if (r.is_error()) {
+            rollback_mods(pressed_mods);
+            return r;
+        }
         m_keys_down.insert(main_kc);
         return Result<void>::ok();
     } else {
-        auto r = post_key(main_kc, false, 0);
-        m_keys_down.erase(main_kc);
-        for (auto it = mod_kcs.rbegin(); it != mod_kcs.rend(); ++it) {
-            post_key(*it, false, 0);
-            m_keys_down.erase(*it);
+        auto r_main = post_key(main_kc, false, 0);
+        // §4: only erase on success
+        if (r_main.is_ok()) {
+            m_keys_down.erase(main_kc);
         }
-        return r;
+        Result<void> mod_err = Result<void>::ok();
+        for (auto it = mod_kcs.rbegin(); it != mod_kcs.rend(); ++it) {
+            auto mr = post_key(*it, false, 0);
+            if (mr.is_ok()) {
+                m_keys_down.erase(*it);
+            } else if (mod_err.is_ok()) {
+                mod_err = mr;
+            }
+        }
+        return r_main.is_error() ? r_main : mod_err;
     }
 }
 
@@ -402,21 +429,37 @@ Result<void> QuartzBackend::release_all() noexcept {
     CGPoint cur_pt = tmp ? CGEventGetLocation(tmp) : CGPointMake(0, 0);
     if (tmp) CFRelease(tmp);
 
-    for (uint8_t btn : m_buttons_down) {
+    // §4: iterate snapshots; only erase entries for which the OS call succeeds.
+    bool all_ok = true;
+    std::vector<uint8_t> btns(m_buttons_down.begin(), m_buttons_down.end());
+    for (uint8_t btn : btns) {
         CGEventType etype = mouse_event_type(btn, false);
         CGMouseButton cg_btn = cg_mouse_button(btn);
         CGEventRef ev = CGEventCreateMouseEvent(nullptr, etype, cur_pt, cg_btn);
-        if (ev) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); }
+        if (ev) {
+            CGEventPost(kCGSessionEventTap, ev);
+            CFRelease(ev);
+            m_buttons_down.erase(btn);
+        } else {
+            all_ok = false;
+        }
     }
-    m_buttons_down.clear();
 
-    for (uint16_t kc : m_keys_down) {
+    std::vector<uint16_t> keys(m_keys_down.begin(), m_keys_down.end());
+    for (uint16_t kc : keys) {
         CGEventRef ev = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(kc), false);
-        if (ev) { CGEventPost(kCGSessionEventTap, ev); CFRelease(ev); }
+        if (ev) {
+            CGEventPost(kCGSessionEventTap, ev);
+            CFRelease(ev);
+            m_keys_down.erase(kc);
+        } else {
+            all_ok = false;
+        }
     }
-    m_keys_down.clear();
 
-    return Result<void>::ok();
+    return all_ok
+        ? Result<void>::ok()
+        : Result<void>::fail("[QuartzBackend] release_all: one or more releases failed", ResultStatus::BACKEND_FAILURE);
 }
 
 Result<void> QuartzBackend::shutdown() noexcept {

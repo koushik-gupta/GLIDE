@@ -916,6 +916,174 @@ void test_win32_failed_releases_remain_tracked_for_retry() {
 #endif
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 6a. Final Hardening §3: DPI resolution fallback chain tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+void test_dpi_fallback_chain_resolve_monitor_dpi() {
+    using namespace gestureflow::platform;
+
+    // 1. GetDpiForWindow result wins (primary path)
+    {
+        auto r = resolve_monitor_dpi(144, 0, 0, 0);
+        ASSERT_EQ(r.source, DpiQuerySource::WindowDpi, "DPI chain: WindowDpi wins when valid");
+        ASSERT_NEAR(r.scale_factor, 1.5, 0.001, "DPI chain: 144 DPI -> scale 1.5");
+        ASSERT_EQ(r.dpi, 144u, "DPI chain: dpi=144");
+    }
+    // 2. Invalid window DPI (0) -> falls through to GetDpiForMonitor
+    {
+        auto r = resolve_monitor_dpi(0, 192, 0, 0);
+        ASSERT_EQ(r.source, DpiQuerySource::MonitorEffectiveDpi, "DPI chain: MonitorEffectiveDpi fallback");
+        ASSERT_NEAR(r.scale_factor, 2.0, 0.001, "DPI chain: 192 DPI -> scale 2.0");
+    }
+    // 3. Both primary sources invalid -> falls through to GetDpiForSystem
+    {
+        auto r = resolve_monitor_dpi(0, 0, 120, 0);
+        ASSERT_EQ(r.source, DpiQuerySource::SystemDpi, "DPI chain: SystemDpi fallback");
+        ASSERT_NEAR(r.scale_factor, 1.25, 0.001, "DPI chain: 120 DPI -> scale 1.25");
+    }
+    // 4. Only GDI DeviceCaps available
+    {
+        auto r = resolve_monitor_dpi(0, 0, 0, 96);
+        ASSERT_EQ(r.source, DpiQuerySource::DeviceCapsDpi, "DPI chain: DeviceCapsDpi last resort");
+        ASSERT_NEAR(r.scale_factor, 1.0, 0.001, "DPI chain: 96 DPI -> scale 1.0");
+    }
+    // 5. All sources invalid -> default 96
+    {
+        auto r = resolve_monitor_dpi(0, 0, 0, 0);
+        ASSERT_EQ(r.source, DpiQuerySource::Default96, "DPI chain: Default96 when all sources fail");
+        ASSERT_NEAR(r.scale_factor, 1.0, 0.001, "DPI chain: default scale=1.0");
+        ASSERT_EQ(r.dpi, 96u, "DPI chain: default dpi=96");
+    }
+    // 6. Out-of-range DPI (>960) treated as invalid
+    {
+        auto r = resolve_monitor_dpi(1000, 2000, 3000, 4000);
+        ASSERT_EQ(r.source, DpiQuerySource::Default96, "DPI chain: out-of-range values all rejected");
+    }
+    // 7. Below-minimum DPI (<48) treated as invalid
+    {
+        auto r = resolve_monitor_dpi(47, 47, 47, 47);
+        ASSERT_EQ(r.source, DpiQuerySource::Default96, "DPI chain: below-minimum DPI values rejected");
+    }
+}
+
+void test_dpi_context_resolution_fallback_matrix() {
+    using namespace gestureflow::platform;
+
+    // 1. V2 set succeeded
+    {
+        auto r = resolve_dpi_context_after_set_attempt(true, false, DpiContextMode::Unknown, false, false, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::PerMonitorV2, "DpiCtx: success -> PerMonitorV2");
+        ASSERT_FALSE(r.promoted_thread_context,   "DpiCtx: no thread promotion needed");
+        ASSERT_FALSE(r.context_mismatch_detected, "DpiCtx: no mismatch on success");
+    }
+    // 2. ERROR_ACCESS_DENIED + existing context is already PerMonitorV2 (manifest)
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, true, DpiContextMode::PerMonitorV2, false, false, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::PerMonitorV2, "DpiCtx: access denied + PerMonitorV2 manifest");
+        ASSERT_FALSE(r.context_mismatch_detected, "DpiCtx: no mismatch when manifest already set");
+    }
+    // 3. ERROR_ACCESS_DENIED, mismatch, thread promotion succeeded
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, true, DpiContextMode::SystemAware, true, false, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::PerMonitorV2, "DpiCtx: access denied + thread promotion -> PerMonitorV2");
+        ASSERT_TRUE(r.promoted_thread_context,   "DpiCtx: thread was promoted");
+        ASSERT_TRUE(r.context_mismatch_detected, "DpiCtx: mismatch flagged");
+    }
+    // 4. ERROR_ACCESS_DENIED, mismatch, thread promotion failed -> keep existing
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, true, DpiContextMode::PerMonitorV1, false, false, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::PerMonitorV1, "DpiCtx: access denied + no promotion -> existing mode");
+        ASSERT_TRUE(r.context_mismatch_detected, "DpiCtx: mismatch flagged");
+    }
+    // 5. V1 fallback
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, false, DpiContextMode::Unknown, false, true, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::PerMonitorV1, "DpiCtx: V1 fallback");
+    }
+    // 6. Thread promotion fallback without access_denied
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, false, DpiContextMode::Unknown, true, false, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::PerMonitorV2, "DpiCtx: thread promotion without access_denied");
+        ASSERT_TRUE(r.promoted_thread_context, "DpiCtx: thread was promoted");
+    }
+    // 7. SystemAware as last real fallback
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, false, DpiContextMode::Unknown, false, false, true);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::SystemAware, "DpiCtx: SystemAware fallback");
+    }
+    // 8. All fallbacks fail -> Unaware + mismatch flagged
+    {
+        auto r = resolve_dpi_context_after_set_attempt(false, false, DpiContextMode::Unknown, false, false, false);
+        ASSERT_EQ(r.effective_mode, DpiContextMode::Unaware, "DpiCtx: all fallbacks failed -> Unaware");
+        ASSERT_TRUE(r.context_mismatch_detected, "DpiCtx: mismatch flagged when all fail");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6b. Final Hardening §4: FakeBackend release-tracking safety tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+void test_fake_backend_failed_button_release_retains_tracking() {
+    // §4: a failed button release MUST NOT remove the button from m_buttons_down
+    FakeBackend::Config cfg;
+    cfg.fail_button_release_times = 1; // first release fails, second succeeds
+    FakeBackend b(cfg);
+
+    ASSERT_TRUE(b.set_button(MouseButton::Left, true).is_ok(), "§4 btn: press succeeds");
+    ASSERT_EQ(b.buttons_down_count(), 1u, "§4 btn: 1 button tracked");
+
+    auto r1 = b.set_button(MouseButton::Left, false);
+    ASSERT_TRUE(r1.is_error(), "§4 btn: first release fails as configured");
+    ASSERT_EQ(b.buttons_down_count(), 1u, "§4 btn: button STILL tracked after failed release");
+    ASSERT_TRUE(b.is_button_down(MouseButton::Left), "§4 btn: button still marked down");
+
+    auto r2 = b.set_button(MouseButton::Left, false);
+    ASSERT_TRUE(r2.is_ok(), "§4 btn: second release succeeds");
+    ASSERT_EQ(b.buttons_down_count(), 0u, "§4 btn: button cleared after successful release");
+}
+
+void test_fake_backend_failed_release_all_retains_tracking() {
+    // §4: if release_all() fails, m_buttons_down / m_keys_down must be preserved
+    FakeBackend::Config cfg;
+    cfg.fail_release_all_times = 1;
+    FakeBackend b(cfg);
+
+    b.set_button(MouseButton::Right, true);
+    b.key_action({SemanticKey::LeftControl, {}, true, false});
+    ASSERT_EQ(b.buttons_down_count(), 1u, "§4 release_all: 1 button held");
+    ASSERT_EQ(b.keys_down_count(),    1u, "§4 release_all: 1 key held");
+
+    auto r1 = b.release_all();
+    ASSERT_TRUE(r1.is_error(), "§4 release_all: first call fails as configured");
+    ASSERT_EQ(b.buttons_down_count(), 1u, "§4 release_all: buttons STILL tracked after failed release_all");
+    ASSERT_EQ(b.keys_down_count(),    1u, "§4 release_all: keys STILL tracked after failed release_all");
+
+    auto r2 = b.release_all();
+    ASSERT_TRUE(r2.is_ok(), "§4 release_all: second call succeeds");
+    ASSERT_EQ(b.buttons_down_count(), 0u, "§4 release_all: buttons cleared on second call");
+    ASSERT_EQ(b.keys_down_count(),    0u, "§4 release_all: keys cleared on second call");
+}
+
+void test_fake_backend_modifier_rollback_failure_retains_modifier_tracking() {
+    // §4: if rollback_pressed_mods fails to release a modifier, it must remain tracked.
+    FakeBackend::Config cfg;
+    cfg.fail_modifier_press_after   = 1; // first modifier (idx=0) succeeds, second (idx=1) fails
+    cfg.fail_rollback_release_times = 1; // rollback of the first modifier also fails
+    FakeBackend b(cfg);
+
+    auto r = b.key_action({
+        SemanticKey::Tab,
+        {SemanticKey::LeftControl, SemanticKey::LeftAlt},
+        true, true
+    });
+    ASSERT_TRUE(r.is_error(), "§4 rollback: chord with mid-modifier failure returns error");
+    // Ctrl pressed (idx=0 ok), Alt failed (idx=1). Rollback of Ctrl also fails.
+    // Ctrl MUST still be in m_keys_down for retry.
+    ASSERT_TRUE(b.is_key_down(SemanticKey::LeftControl),
+                "§4 rollback: Ctrl still tracked when rollback release also fails");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 6. Unsupported backend & Emergency stop tests
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1013,6 +1181,15 @@ int main() {
 #if defined(_WIN32)
     test_win32_failed_releases_remain_tracked_for_retry();
 #endif
+
+    // DPI resolution fallback chain & context resolution (Final Hardening §3)
+    test_dpi_fallback_chain_resolve_monitor_dpi();
+    test_dpi_context_resolution_fallback_matrix();
+
+    // FakeBackend §4 release-tracking safety
+    test_fake_backend_failed_button_release_retains_tracking();
+    test_fake_backend_failed_release_all_retains_tracking();
+    test_fake_backend_modifier_rollback_failure_retains_modifier_tracking();
 
     // Unsupported backend & Emergency stop
     test_unsupported_backend_reports_empty_caps();

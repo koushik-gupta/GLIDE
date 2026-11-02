@@ -26,10 +26,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-build-and-test:
     name: Build and test (Windows x64)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,4 +60,4 @@ jobs:
         run: ctest --test-dir build -C Debug --output-on-failure
 
       - name: Run Windows Named-Pipe C++/Python integration tests
-        run: pytest ai/tests/test_cpp_python_ipc.py -v
+        run: pytest ai/tests/test_cpp_python_ipc.py ai/tests/test_ipc_integration.py -v

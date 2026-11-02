@@ -11,6 +11,7 @@
 #ifdef _WIN32
 
 #include "platform/IInputBackend.hpp"
+#include "platform/DisplayMath.hpp"
 #include <cstdint>
 #include <mutex>
 #include <unordered_set>
@@ -68,6 +69,12 @@ private:
     int                          m_screen_ox = 0;
     int                          m_screen_oy = 0;
     std::vector<DisplayInfo>     m_displays;
+
+    // Cached hidden probe HWND used exclusively during topology refresh to
+    // call GetDpiForWindow() on each monitor.  Created once; repositioned per
+    // monitor; never created or destroyed during cursor movement (§3).
+    void*                        m_probe_hwnd = nullptr;
+    DpiContextResolution         m_dpi_ctx;
 
     std::unordered_set<uint8_t>  m_buttons_down;   // MouseButton values
     std::unordered_set<uint16_t> m_keys_down;       // VK codes

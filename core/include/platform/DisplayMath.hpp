@@ -1,15 +1,22 @@
 /**
  * @file platform/DisplayMath.hpp
- * @brief Platform-independent multi-monitor coordinate conversion and DPI geometry helpers.
+ * @brief Platform-independent multi-monitor coordinate conversion and DPI resolution helpers.
  *
- * Coordinate Contract (§12 & Phase 2.2 §7):
+ * Coordinate & DPI Contract (§12, Phase 2.2 §7, Final Hardening §3):
  *   - Under Per-Monitor DPI Awareness V2, monitor origins (origin_x, origin_y)
  *     and dimensions (width, height) are reported in physical virtual-desktop pixels,
- *     and scale_factor = monitor_dpi / 96.0 (e.g., 1.0 at 96 DPI, 1.5 at 144 DPI).
- *   - Because monitor bounds are already in physical pixels when the process is
- *     Per-Monitor DPI Aware V2, normalized display coordinates [0.0, 1.0] map
- *     directly into [origin_x, origin_x + width - 1] without multiplying or
- *     dividing by scale_factor a second time.
+ *     and scale_factor = monitor_dpi / 96.0 (1.0 at 100%, 1.25 at 125%, 1.5 at 150%, 2.0 at 200%).
+ *   - If SetProcessDpiAwarenessContext returns ERROR_ACCESS_DENIED because DPI awareness
+ *     was locked earlier in the process, the existing context is verified and the calling
+ *     thread is promoted via SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+ *     if a context mismatch is detected.
+ *   - Monitor DPI is resolved using DPI-aware GetDpiForWindow on a single cached hidden
+ *     probe HWND positioned on the target monitor during topology refresh (never creating
+ *     or destroying windows on cursor movement), with ordered fallbacks to GetDpiForMonitor,
+ *     GetDpiForSystem, and GetDeviceCaps(LOGPIXELSX).
+ *   - Because monitor bounds are already in physical pixels under Per-Monitor V2,
+ *     normalized display coordinates [0.0, 1.0] map directly into [origin_x, origin_x + width - 1]
+ *     without multiplying or dividing by scale_factor a second time.
  *   - Virtual desktop bounds span [min(origin_x), max(origin_x + width)) across
  *     all active monitors, supporting negative secondary-monitor origins.
  */
@@ -25,6 +32,105 @@
 
 namespace gestureflow {
 namespace platform {
+
+// ─── DPI Resolution Enums & Structs (Final Hardening §3) ─────────────────────
+
+enum class DpiContextMode {
+    PerMonitorV2,
+    PerMonitorV1,
+    SystemAware,
+    Unaware,
+    Unknown,
+};
+
+enum class DpiQuerySource {
+    WindowDpi,
+    MonitorEffectiveDpi,
+    SystemDpi,
+    DeviceCapsDpi,
+    Default96,
+};
+
+struct DpiContextResolution {
+    DpiContextMode effective_mode            = DpiContextMode::Unknown;
+    bool           promoted_thread_context   = false;
+    bool           context_mismatch_detected = false;
+};
+
+struct MonitorDpiResolution {
+    double         scale_factor = 1.0;
+    uint32_t       dpi          = 96;
+    DpiQuerySource source       = DpiQuerySource::Default96;
+};
+
+/// Resolve the effective DPI awareness state after attempting process-wide
+/// Per-Monitor V2 initialization, including verification of an already-locked
+/// process context (ERROR_ACCESS_DENIED) and per-thread promotion fallback.
+inline DpiContextResolution resolve_dpi_context_after_set_attempt(
+    bool           set_pm_v2_succeeded,
+    bool           access_denied,
+    DpiContextMode existing_thread_mode,
+    bool           thread_promote_pm_v2_succeeded,
+    bool           set_pm_v1_succeeded,
+    bool           set_system_dpi_succeeded
+) noexcept {
+    if (set_pm_v2_succeeded) {
+        return {DpiContextMode::PerMonitorV2, false, false};
+    }
+    if (access_denied) {
+        if (existing_thread_mode == DpiContextMode::PerMonitorV2) {
+            return {DpiContextMode::PerMonitorV2, false, false};
+        }
+        // Existing process/thread context is NOT PerMonitorV2 (mismatch detected)
+        if (thread_promote_pm_v2_succeeded) {
+            return {DpiContextMode::PerMonitorV2, true, true};
+        }
+        if (existing_thread_mode != DpiContextMode::Unknown) {
+            return {existing_thread_mode, false, true};
+        }
+        return {DpiContextMode::SystemAware, false, true};
+    }
+    if (set_pm_v1_succeeded) {
+        return {DpiContextMode::PerMonitorV1, false, false};
+    }
+    if (thread_promote_pm_v2_succeeded) {
+        return {DpiContextMode::PerMonitorV2, true, false};
+    }
+    if (set_system_dpi_succeeded) {
+        return {DpiContextMode::SystemAware, false, false};
+    }
+    return {DpiContextMode::Unaware, false, true};
+}
+
+/// Resolve a monitor's DPI and scale factor using the ordered API fallback chain:
+///   1. GetDpiForWindow(cached_probe_hwnd) — primary DPI-aware path
+///   2. GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI) — Windows 8.1 fallback
+///   3. GetDpiForSystem() — Windows 10 system fallback
+///   4. GetDeviceCaps(LOGPIXELSX) — legacy GDI fallback
+///   5. Default 96 DPI (scale_factor = 1.0)
+inline MonitorDpiResolution resolve_monitor_dpi(
+    uint32_t window_dpi_at_monitor,
+    uint32_t shcore_effective_dpi,
+    uint32_t system_dpi,
+    uint32_t gdi_device_caps_dpi
+) noexcept {
+    auto valid_dpi = [](uint32_t d) noexcept { return d >= 48u && d <= 960u; };
+    if (valid_dpi(window_dpi_at_monitor)) {
+        return {static_cast<double>(window_dpi_at_monitor) / 96.0, window_dpi_at_monitor, DpiQuerySource::WindowDpi};
+    }
+    if (valid_dpi(shcore_effective_dpi)) {
+        return {static_cast<double>(shcore_effective_dpi) / 96.0, shcore_effective_dpi, DpiQuerySource::MonitorEffectiveDpi};
+    }
+    if (valid_dpi(system_dpi)) {
+        return {static_cast<double>(system_dpi) / 96.0, system_dpi, DpiQuerySource::SystemDpi};
+    }
+    if (valid_dpi(gdi_device_caps_dpi)) {
+        return {static_cast<double>(gdi_device_caps_dpi) / 96.0, gdi_device_caps_dpi, DpiQuerySource::DeviceCapsDpi};
+    }
+    return {1.0, 96u, DpiQuerySource::Default96};
+}
+
+// ─── Virtual Desktop & Coordinate Math ───────────────────────────────────────
 
 struct VirtualDesktopBounds {
     int64_t origin_x = 0;

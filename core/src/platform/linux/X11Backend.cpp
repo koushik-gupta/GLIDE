@@ -271,21 +271,25 @@ Result<void> X11Backend::scroll(double horizontal, double vertical) {
     if (!is_available()) return Result<void>::fail("[X11Backend] Backend not available", ResultStatus::BACKEND_FAILURE);
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    auto send_scroll = [&](unsigned int btn, double amount) {
+    auto send_scroll = [&](unsigned int btn, double amount) -> bool {
         int ticks = std::max(1, static_cast<int>(std::ceil(std::abs(amount))));
         for (int i = 0; i < ticks && i < 10; ++i) {
-            XTestFakeButtonEvent(m_display, btn, True,  CurrentTime);
-            XTestFakeButtonEvent(m_display, btn, False, CurrentTime);
+            if (!XTestFakeButtonEvent(m_display, btn, True,  CurrentTime)) return false;
+            if (!XTestFakeButtonEvent(m_display, btn, False, CurrentTime)) return false;
         }
+        return true;
     };
 
-    if (vertical > 0.0)   send_scroll(4, vertical);
-    if (vertical < 0.0)   send_scroll(5, -vertical);
-    if (horizontal > 0.0) send_scroll(7, horizontal);
-    if (horizontal < 0.0) send_scroll(6, -horizontal);
+    bool ok = true;
+    if (vertical > 0.0)   ok = send_scroll(4, vertical)    && ok;
+    if (vertical < 0.0)   ok = send_scroll(5, -vertical)   && ok;
+    if (horizontal > 0.0) ok = send_scroll(7, horizontal)  && ok;
+    if (horizontal < 0.0) ok = send_scroll(6, -horizontal) && ok;
 
     XFlush(m_display);
-    return Result<void>::ok();
+    return ok
+        ? Result<void>::ok()
+        : Result<void>::fail("[X11Backend] XTestFakeButtonEvent scroll failed", ResultStatus::BACKEND_FAILURE);
 }
 
 Result<void> X11Backend::key_action(const KeyAction& action) {
@@ -332,15 +336,21 @@ Result<void> X11Backend::key_action(const KeyAction& action) {
         mod_kcs.push_back(mkc);
     }
 
+    // §4 rollback helper: only erases from m_keys_down if the XTest release succeeds.
+    auto rollback_mods = [&](const std::vector<uint32_t>& pressed_mods) {
+        for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+            if (XTestFakeKeyEvent(m_display, *it, False, CurrentTime) != 0) {
+                m_keys_down.erase(*it);
+            }
+        }
+        XFlush(m_display);
+    };
+
     if (resolved.atomic_chord) {
         std::vector<uint32_t> pressed_mods;
         for (uint32_t mkc : mod_kcs) {
             if (!XTestFakeKeyEvent(m_display, mkc, True, CurrentTime)) {
-                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                    XTestFakeKeyEvent(m_display, *it, False, CurrentTime);
-                    m_keys_down.erase(*it);
-                }
-                XFlush(m_display);
+                rollback_mods(pressed_mods);
                 return Result<void>::fail("[X11Backend] Failed pressing modifier key", ResultStatus::BACKEND_FAILURE);
             }
             m_keys_down.insert(mkc);
@@ -348,65 +358,104 @@ Result<void> X11Backend::key_action(const KeyAction& action) {
         }
 
         if (!XTestFakeKeyEvent(m_display, main_kc, True, CurrentTime)) {
-            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                XTestFakeKeyEvent(m_display, *it, False, CurrentTime);
-                m_keys_down.erase(*it);
-            }
-            XFlush(m_display);
+            rollback_mods(pressed_mods);
             return Result<void>::fail("[X11Backend] Failed pressing main key", ResultStatus::BACKEND_FAILURE);
         }
         m_keys_down.insert(main_kc);
 
-        bool release_ok = XTestFakeKeyEvent(m_display, main_kc, False, CurrentTime) != 0;
-        m_keys_down.erase(main_kc);
+        // §4: only erase main_kc if release succeeds
+        bool main_release_ok = XTestFakeKeyEvent(m_display, main_kc, False, CurrentTime) != 0;
+        if (main_release_ok) {
+            m_keys_down.erase(main_kc);
+        }
 
+        // §4: release modifiers, only erase those that succeed
+        bool mod_release_ok = true;
         for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-            XTestFakeKeyEvent(m_display, *it, False, CurrentTime);
-            m_keys_down.erase(*it);
+            if (XTestFakeKeyEvent(m_display, *it, False, CurrentTime) != 0) {
+                m_keys_down.erase(*it);
+            } else {
+                mod_release_ok = false;
+            }
         }
         XFlush(m_display);
-        return release_ok
-            ? Result<void>::ok()
-            : Result<void>::fail("[X11Backend] Failed releasing main key", ResultStatus::BACKEND_FAILURE);
+        if (!main_release_ok) {
+            return Result<void>::fail("[X11Backend] Failed releasing main key", ResultStatus::BACKEND_FAILURE);
+        }
+        if (!mod_release_ok) {
+            return Result<void>::fail("[X11Backend] Failed releasing modifier key", ResultStatus::BACKEND_FAILURE);
+        }
+        return Result<void>::ok();
     }
 
     if (resolved.down) {
+        std::vector<uint32_t> pressed_mods;
         for (uint32_t mkc : mod_kcs) {
-            XTestFakeKeyEvent(m_display, mkc, True, CurrentTime);
+            if (!XTestFakeKeyEvent(m_display, mkc, True, CurrentTime)) {
+                rollback_mods(pressed_mods);
+                return Result<void>::fail("[X11Backend] Failed pressing modifier key", ResultStatus::BACKEND_FAILURE);
+            }
             m_keys_down.insert(mkc);
+            pressed_mods.push_back(mkc);
         }
-        XTestFakeKeyEvent(m_display, main_kc, True, CurrentTime);
+        if (!XTestFakeKeyEvent(m_display, main_kc, True, CurrentTime)) {
+            rollback_mods(pressed_mods);
+            return Result<void>::fail("[X11Backend] Failed pressing main key", ResultStatus::BACKEND_FAILURE);
+        }
         m_keys_down.insert(main_kc);
+        XFlush(m_display);
+        return Result<void>::ok();
     } else {
-        XTestFakeKeyEvent(m_display, main_kc, False, CurrentTime);
-        m_keys_down.erase(main_kc);
-        for (auto it = mod_kcs.rbegin(); it != mod_kcs.rend(); ++it) {
-            XTestFakeKeyEvent(m_display, *it, False, CurrentTime);
-            m_keys_down.erase(*it);
+        // §4: only erase on successful release
+        bool main_ok = XTestFakeKeyEvent(m_display, main_kc, False, CurrentTime) != 0;
+        if (main_ok) {
+            m_keys_down.erase(main_kc);
         }
+        bool mods_ok = true;
+        for (auto it = mod_kcs.rbegin(); it != mod_kcs.rend(); ++it) {
+            if (XTestFakeKeyEvent(m_display, *it, False, CurrentTime) != 0) {
+                m_keys_down.erase(*it);
+            } else {
+                mods_ok = false;
+            }
+        }
+        XFlush(m_display);
+        if (!main_ok || !mods_ok) {
+            return Result<void>::fail("[X11Backend] Failed releasing key or modifier", ResultStatus::BACKEND_FAILURE);
+        }
+        return Result<void>::ok();
     }
-
-    XFlush(m_display);
-    return Result<void>::ok();
 }
 
 Result<void> X11Backend::release_all() noexcept {
     if (!m_display) return Result<void>::ok();
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    for (uint8_t btn : m_buttons_down) {
+    // §4: iterate snapshot so in-flight set is stable; only erase entries that succeed.
+    bool all_ok = true;
+    std::vector<uint8_t> btns(m_buttons_down.begin(), m_buttons_down.end());
+    for (uint8_t btn : btns) {
         unsigned int x11_btn = (btn == 0) ? 1 : (btn == 2) ? 2 : 3;
-        XTestFakeButtonEvent(m_display, x11_btn, False, CurrentTime);
+        if (XTestFakeButtonEvent(m_display, x11_btn, False, CurrentTime) != 0) {
+            m_buttons_down.erase(btn);
+        } else {
+            all_ok = false;
+        }
     }
-    m_buttons_down.clear();
 
-    for (uint32_t kc : m_keys_down) {
-        XTestFakeKeyEvent(m_display, kc, False, CurrentTime);
+    std::vector<uint32_t> keys(m_keys_down.begin(), m_keys_down.end());
+    for (uint32_t kc : keys) {
+        if (XTestFakeKeyEvent(m_display, kc, False, CurrentTime) != 0) {
+            m_keys_down.erase(kc);
+        } else {
+            all_ok = false;
+        }
     }
-    m_keys_down.clear();
 
     XFlush(m_display);
-    return Result<void>::ok();
+    return all_ok
+        ? Result<void>::ok()
+        : Result<void>::fail("[X11Backend] release_all: one or more releases failed", ResultStatus::BACKEND_FAILURE);
 }
 
 Result<void> X11Backend::shutdown() noexcept {

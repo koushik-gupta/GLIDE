@@ -160,6 +160,100 @@ def _get_default_ipc_endpoint() -> str:
     return f"/tmp/glide-runtime-{uid}/gestureflow-input.sock"
 
 
+class _DefaultWin32PipeApi:
+    """Production Win32 API bindings for overlapped named-pipe I/O.
+
+    Wraps pywin32 and ctypes calls behind a stable, injectable interface so
+    that unit tests can substitute a deterministic simulator without touching
+    real Win32 handles (Phase 2 Final Hardening §7).
+    """
+
+    ERROR_IO_PENDING         = 997
+    ERROR_OPERATION_ABORTED  = 995
+    ERROR_BROKEN_PIPE        = 109
+    ERROR_PIPE_NOT_CONNECTED = 233
+    ERROR_INVALID_HANDLE     = 6
+    ERROR_MORE_DATA          = 234
+    WAIT_OBJECT_0            = 0
+    WAIT_TIMEOUT             = 258
+
+    def __init__(self) -> None:
+        try:
+            import pywintypes
+            import win32event
+            import win32file
+            self.pywintypes = pywintypes
+            self.win32event  = win32event
+            self.win32file   = win32file
+            self.error_cls   = pywintypes.error
+        except ImportError:
+            self.pywintypes  = None  # type: ignore[assignment]
+            self.win32event  = None  # type: ignore[assignment]
+            self.win32file   = None  # type: ignore[assignment]
+            self.error_cls   = OSError  # type: ignore[assignment]
+        try:
+            import ctypes
+            self._kernel32 = getattr(ctypes, "windll", None)
+        except Exception:
+            self._kernel32 = None
+
+    def create_overlapped(self):
+        ov = self.pywintypes.OVERLAPPED()
+        ov.hEvent = self.win32event.CreateEvent(None, True, False, None)
+        return ov
+
+    def close_event(self, h_event) -> None:
+        if h_event is not None:
+            try:
+                self.win32file.CloseHandle(h_event)
+            except Exception:
+                pass
+
+    def allocate_read_buffer(self, size: int):
+        return self.win32file.AllocateReadBuffer(size)
+
+    def read_file(self, handle, buf, ov) -> Tuple[int, object]:
+        hr, data = self.win32file.ReadFile(handle, buf, ov)
+        return int(hr), data
+
+    def write_file(self, handle, data: bytes, ov) -> Tuple[int, int]:
+        hr, written = self.win32file.WriteFile(handle, data, ov)
+        return int(hr), int(written)
+
+    def wait_for_single_object(self, h_event, timeout_ms: int) -> int:
+        return int(self.win32event.WaitForSingleObject(h_event, max(0, int(timeout_ms))))
+
+    def cancel_io_ex(self, handle, ov=None) -> None:
+        """Cancel in-flight overlapped I/O — tries pywin32 then ctypes kernel32."""
+        try:
+            CancelIoEx = getattr(self.win32file, "CancelIoEx", None)
+            if CancelIoEx is not None:
+                CancelIoEx(handle, ov)
+                return
+        except Exception:
+            pass
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+            k32.CancelIoEx.restype  = wintypes.BOOL
+            k32.CancelIoEx(wintypes.HANDLE(int(handle)), None)
+            return
+        except Exception:
+            pass
+        try:
+            self.win32file.CancelIo(handle)
+        except Exception:
+            pass
+
+    def get_overlapped_result(self, handle, ov, wait: bool) -> int:
+        return int(self.win32file.GetOverlappedResult(handle, ov, bool(wait)))
+
+    def close_handle(self, handle) -> None:
+        self.win32file.CloseHandle(handle)
+
+
 class _Win32PipeSocket:
     """
     Duplex socket-compatible wrapper around an overlapped Win32 named-pipe handle.
@@ -169,21 +263,41 @@ class _Win32PipeSocket:
     is released. Handle closure is deferred until all active operations have
     completed, preventing a concurrent disconnect from closing a handle beneath
     the reader or writer thread.
+
+    The Win32 API surface is injectable via `_api` for deterministic testing
+    (Phase 2 Final Hardening §7).
     """
 
     ERROR_IO_PENDING = 997
 
-    def __init__(self, handle) -> None:
+    def __init__(
+        self,
+        handle,
+        *,
+        read_timeout: Optional[float] = 2.0,
+        write_timeout: Optional[float] = None,
+        _api: Optional[object] = None,
+    ) -> None:
         self._handle = handle
         self._closed = False
         self._close_requested = False
         self._active_io = 0
         self._state_lock = threading.RLock()
-        self._timeout: Optional[float] = 2.0
+        self._timeout: Optional[float] = read_timeout
+        self._write_timeout: Optional[float] = write_timeout  # None => use self._timeout
         self._write_lock = threading.Lock()
+        self._api = _api  # injectable for testing; lazy-initialised on first use
 
     def settimeout(self, timeout: Optional[float]) -> None:
         self._timeout = timeout
+
+    def set_write_timeout(self, timeout: Optional[float]) -> None:
+        self._write_timeout = timeout
+
+    def _get_api(self) -> _DefaultWin32PipeApi:
+        if self._api is None:
+            self._api = _DefaultWin32PipeApi()
+        return self._api  # type: ignore[return-value]
 
     def _begin_io(self):
         with self._state_lock:
@@ -200,8 +314,7 @@ class _Win32PipeSocket:
         if handle is None:
             return
         try:
-            import win32file
-            win32file.CloseHandle(handle)
+            self._get_api().close_handle(handle)
         except Exception:
             pass
 
@@ -216,72 +329,69 @@ class _Win32PipeSocket:
             self._close_handle(handle_to_close)
 
     @staticmethod
-    def _cancel_all_io(handle) -> None:
-        # CancelIoEx can cancel operations issued by other threads. pywin32
-        # exposes CancelIo (same-thread only), so use the stable kernel32 API
-        # for cross-thread disconnect/shutdown cancellation.
+    def _cancel_all_io(handle, api=None) -> None:
+        # CancelIoEx cancels operations issued by other threads.
+        try:
+            if api is not None:
+                api.cancel_io_ex(handle, None)
+                return
+        except Exception:
+            pass
         try:
             import ctypes
             from ctypes import wintypes
-
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             cancel_io_ex = kernel32.CancelIoEx
             cancel_io_ex.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-            cancel_io_ex.restype = wintypes.BOOL
+            cancel_io_ex.restype  = wintypes.BOOL
             cancel_io_ex(wintypes.HANDLE(int(handle)), None)
         except Exception:
-            # A per-operation timeout still calls CancelIo from the issuing
-            # thread. If cross-thread cancellation is unavailable, retain the
-            # handle until those bounded operations reach their own deadlines.
             pass
 
     def _new_overlapped(self):
-        import pywintypes
-        import win32event
+        return self._get_api().create_overlapped()
 
-        overlapped = pywintypes.OVERLAPPED()
-        overlapped.hEvent = win32event.CreateEvent(None, True, False, None)
-        return overlapped
+    def _close_overlapped_event(self, overlapped) -> None:
+        self._get_api().close_event(getattr(overlapped, "hEvent", None))
 
     def _finish_overlapped(self, handle, overlapped, deadline: float, operation: str) -> int:
-        import pywintypes
-        import win32event
-        import win32file
+        api = self._get_api()
 
         remaining = deadline - time.monotonic()
         if deadline == float("inf"):
-            timeout_ms = win32event.INFINITE
+            timeout_ms = 0x7FFFFFFF  # INFINITE equivalent
         else:
             timeout_ms = max(1, int(remaining * 1000.0)) if remaining > 0 else 0
-        wait_result = win32event.WaitForSingleObject(overlapped.hEvent, timeout_ms)
-        if wait_result == win32event.WAIT_TIMEOUT:
+        wait_result = api.wait_for_single_object(getattr(overlapped, "hEvent", None), timeout_ms)
+        if wait_result == api.WAIT_TIMEOUT:
             # This operation was issued on the current thread; CancelIo is
             # sufficient for per-operation timeouts.
             try:
-                win32file.CancelIo(handle)
+                api.cancel_io_ex(handle, overlapped)
             except Exception:
                 pass
             try:
-                win32file.GetOverlappedResult(handle, overlapped, True)
+                api.get_overlapped_result(handle, overlapped, True)
             except Exception:
                 pass
             raise socket.timeout(f"Win32 named-pipe {operation} timed out")
 
-        if wait_result != win32event.WAIT_OBJECT_0:
+        if wait_result != api.WAIT_OBJECT_0:
             try:
-                win32file.CancelIo(handle)
+                api.cancel_io_ex(handle, overlapped)
             except Exception:
                 pass
             try:
-                win32file.GetOverlappedResult(handle, overlapped, True)
+                api.get_overlapped_result(handle, overlapped, True)
             except Exception:
                 pass
             raise OSError(f"Win32 named-pipe {operation} wait failed (result={wait_result})")
 
         try:
-            return int(win32file.GetOverlappedResult(handle, overlapped, False))
-        except pywintypes.error as exc:
-            if exc.args and exc.args[0] in (109, 233, 6):
+            return int(api.get_overlapped_result(handle, overlapped, False))
+        except Exception as exc:
+            err_code = getattr(exc, "args", [0])[0] if getattr(exc, "args", None) else 0
+            if err_code in (109, 233, 6):
                 raise BrokenPipeError(f"Win32 named pipe disconnected during {operation}") from exc
             raise OSError(f"Win32 named-pipe {operation} completion failed: {exc}") from exc
 
@@ -289,8 +399,9 @@ class _Win32PipeSocket:
         view = memoryview(data)
         total = len(view)
         sent = 0
-        timeout = self._timeout
+        timeout = self._write_timeout if self._write_timeout is not None else self._timeout
         deadline = float("inf") if timeout is None else time.monotonic() + max(0.0, timeout)
+        api = self._get_api()
 
         with self._write_lock:
             while sent < total:
@@ -298,41 +409,31 @@ class _Win32PipeSocket:
                     raise socket.timeout("Win32 named-pipe write timed out before next chunk")
                 handle = self._begin_io()
                 overlapped = None
-                win32file = None
                 try:
-                    import pywintypes
-                    import win32file as _win32file
-                    win32file = _win32file
-
                     chunk = bytes(view[sent : min(total, sent + 65536)])
                     overlapped = self._new_overlapped()
                     try:
-                        error_code, written = win32file.WriteFile(handle, chunk, overlapped)
-                    except pywintypes.error as exc:
-                        raise BrokenPipeError(f"Win32 pipe WriteFile failed: {exc}") from exc
-
-                    if error_code == self.ERROR_IO_PENDING:
-                        # Close may have raced with WriteFile after its initial
-                        # cancellation pass. Re-issue same-thread cancellation
-                        # after the operation is known to be pending.
-                        if self._is_closed():
-                            try:
-                                win32file.CancelIo(handle)
-                            except Exception:
-                                pass
-                        written = self._finish_overlapped(handle, overlapped, deadline, "write")
-                    elif error_code != 0:
-                        raise OSError(f"Win32 pipe WriteFile returned error {error_code}")
-
-                    if written <= 0:
-                        raise BrokenPipeError("Win32 pipe WriteFile wrote 0 bytes")
-                    sent += int(written)
-                finally:
-                    if overlapped is not None and win32file is not None:
                         try:
-                            win32file.CloseHandle(overlapped.hEvent)
-                        except Exception:
-                            pass
+                            error_code, written = api.write_file(handle, chunk, overlapped)
+                        except api.error_cls as exc:
+                            raise BrokenPipeError(f"Win32 pipe WriteFile failed: {exc}") from exc
+
+                        if error_code == self.ERROR_IO_PENDING:
+                            if self._is_closed():
+                                try:
+                                    api.cancel_io_ex(handle, overlapped)
+                                except Exception:
+                                    pass
+                            written = self._finish_overlapped(handle, overlapped, deadline, "write")
+                        elif error_code != 0:
+                            raise OSError(f"Win32 pipe WriteFile returned error {error_code}")
+
+                        if written <= 0:
+                            raise BrokenPipeError("Win32 pipe WriteFile wrote 0 bytes")
+                        sent += int(written)
+                    finally:
+                        self._close_overlapped_event(overlapped)
+                finally:
                     self._end_io()
 
     def recv(self, bufsize: int) -> bytes:
@@ -342,20 +443,17 @@ class _Win32PipeSocket:
             return b""
 
         overlapped = None
-        win32file = None
+        api = self._get_api()
         try:
-            import pywintypes
-            import win32file as _win32file
-            win32file = _win32file
-
             timeout = self._timeout
             deadline = float("inf") if timeout is None else time.monotonic() + max(0.0, timeout)
             overlapped = self._new_overlapped()
-            buffer = win32file.AllocateReadBuffer(max(1, int(bufsize)))
+            buffer = api.allocate_read_buffer(max(1, int(bufsize)))
             try:
-                error_code, data = win32file.ReadFile(handle, buffer, overlapped)
-            except pywintypes.error as exc:
-                if exc.args and exc.args[0] in (109, 233, 6):
+                error_code, data = api.read_file(handle, buffer, overlapped)
+            except api.error_cls as exc:
+                err = getattr(exc, "args", [0])[0] if getattr(exc, "args", None) else 0
+                if err in (109, 233, 6):
                     return b""
                 raise OSError(f"Win32 pipe ReadFile failed: {exc}") from exc
 
@@ -364,24 +462,21 @@ class _Win32PipeSocket:
                 # again after ReadFile confirms that this thread has a pending op.
                 if self._is_closed():
                     try:
-                        win32file.CancelIo(handle)
+                        api.cancel_io_ex(handle, overlapped)
                     except Exception:
                         pass
                 count = self._finish_overlapped(handle, overlapped, deadline, "read")
             elif error_code == 0:
-                count = int(win32file.GetOverlappedResult(handle, overlapped, False))
+                count = int(api.get_overlapped_result(handle, overlapped, False))
             else:
                 raise OSError(f"Win32 pipe ReadFile returned error {error_code}")
 
             if count <= 0:
                 return b""
-            return bytes(data[:count])
+            return bytes(buffer[:count])
         finally:
-            if overlapped is not None and win32file is not None:
-                try:
-                    win32file.CloseHandle(overlapped.hEvent)
-                except Exception:
-                    pass
+            if overlapped is not None:
+                self._close_overlapped_event(overlapped)
             self._end_io()
 
     def shutdown(self, _how: int) -> None:
@@ -389,7 +484,7 @@ class _Win32PipeSocket:
             self._closed = True
             handle = self._handle
         if handle is not None:
-            self._cancel_all_io(handle)
+            self._cancel_all_io(handle, self._api)
 
     def close(self) -> None:
         with self._state_lock:
@@ -402,7 +497,7 @@ class _Win32PipeSocket:
             handle_to_cancel = self._handle
 
         if handle_to_cancel is not None:
-            self._cancel_all_io(handle_to_cancel)
+            self._cancel_all_io(handle_to_cancel, self._api)
         if handle_to_close is not None:
             self._close_handle(handle_to_close)
 
@@ -437,7 +532,7 @@ def _connect_pipe_or_socket(path: str, timeout: float):
                 win32pipe.SetNamedPipeHandleState(
                     handle, win32pipe.PIPE_READMODE_BYTE, None, None
                 )
-                return _Win32PipeSocket(handle)
+                return _Win32PipeSocket(handle, read_timeout=0.1, write_timeout=max(1.0, timeout))
             except pywintypes.error as exc:
                 err_code = exc.args[0] if exc.args else 0
                 # 2 = ERROR_FILE_NOT_FOUND, 231 = ERROR_PIPE_BUSY

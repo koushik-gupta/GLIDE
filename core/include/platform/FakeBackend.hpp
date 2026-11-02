@@ -3,8 +3,12 @@
  * @brief In-process fake backend for unit and integration testing.
  *
  * Records all calls, tracks logical button/key state, validates bounds,
- * and supports failure injection for modifiers, main keys, buttons, moves,
- * displays, and cursor queries. Does NOT inject any OS input.
+ * and supports failure injection for modifiers, main keys, rollback releases,
+ * buttons, moves, displays, and cursor queries.
+ *
+ * Invariant (Final Hardening §4):
+ *   A failed key, modifier, rollback, or mouse-button release NEVER erases
+ *   the corresponding held key/button from m_keys_down or m_buttons_down.
  */
 
 #pragma once
@@ -40,17 +44,26 @@ struct FakeBackendObserver {
 class FakeBackend final : public IInputBackend {
 public:
     struct Config {
-        bool fail_move_to        = false;
-        bool fail_set_button     = false;
-        bool fail_scroll         = false;
-        bool fail_key_action     = false;
-        bool fail_modifier_press = false;
-        bool fail_key_release    = false;
-        bool fail_release_all    = false;
-        bool fail_shutdown       = false;
-        bool fail_displays       = false;
-        bool fail_cursor_query   = false;
-        bool permission_denied   = false;  // reports empty capabilities
+        bool fail_move_to                = false;
+        bool fail_set_button             = false;
+        bool fail_button_release         = false;
+        int  fail_button_release_times   = 0;
+        bool fail_scroll                 = false;
+        bool fail_key_action             = false;
+        bool fail_modifier_press         = false;
+        int  fail_modifier_press_after   = -1; // if >= 0, fail after N successful modifier presses
+        bool fail_key_release            = false;
+        int  fail_key_release_times      = 0;
+        bool fail_modifier_release       = false;
+        int  fail_modifier_release_times = 0;
+        bool fail_rollback_release       = false;
+        int  fail_rollback_release_times = 0;
+        bool fail_release_all            = false;
+        int  fail_release_all_times      = 0;
+        bool fail_shutdown               = false;
+        bool fail_displays               = false;
+        bool fail_cursor_query           = false;
+        bool permission_denied           = false;  // reports empty capabilities
         std::shared_ptr<FakeBackendObserver> observer;
     };
 
@@ -133,7 +146,7 @@ public:
         return Result<void>::ok();
     }
 
-    // ─── Buttons ──────────────────────────────────────────────────────────
+    // ─── Buttons (§4: failed button release never erases m_buttons_down) ──
 
     Result<void> set_button(MouseButton button, bool down) override {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -144,6 +157,10 @@ public:
         }
         if (m_cfg.fail_set_button) {
             return Result<void>::fail("fake: set_button failed", ResultStatus::BACKEND_FAILURE);
+        }
+        if (!down && should_fail(m_cfg.fail_button_release, m_cfg.fail_button_release_times)) {
+            record("button_up_failed", std::to_string(key));
+            return Result<void>::fail("fake: button release failed", ResultStatus::BACKEND_FAILURE);
         }
         if (down) {
             m_buttons_down.insert(key);
@@ -180,7 +197,7 @@ public:
         return Result<void>::ok();
     }
 
-    // ─── Keyboard ─────────────────────────────────────────────────────────
+    // ─── Keyboard (§4: failed release/rollback never erases m_keys_down) ──
 
     Result<void> key_action(const KeyAction& action) override {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -206,18 +223,29 @@ public:
             }
         }
 
+        // §4 rollback helper: only erases m_keys_down if release succeeds.
+        auto rollback_pressed_mods = [&](const std::vector<uint16_t>& pressed_mods) {
+            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                if (should_fail(m_cfg.fail_rollback_release, m_cfg.fail_rollback_release_times)) {
+                    record("mod_up_rollback_failed", std::to_string(*it));
+                } else {
+                    m_keys_down.erase(*it);
+                    ++m_key_up_count;
+                    record("mod_up_rollback", std::to_string(*it));
+                }
+            }
+        };
+
         if (action.atomic_chord) {
             // 1. Press modifiers in deterministic order
             std::vector<uint16_t> pressed_mods;
-            for (SemanticKey mod : action.modifiers) {
-                uint16_t mk = static_cast<uint16_t>(mod);
-                if (m_cfg.fail_modifier_press) {
-                    // Rollback already-pressed modifiers in reverse order
-                    for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                        m_keys_down.erase(*it);
-                        ++m_key_up_count;
-                        record("mod_up_rollback", std::to_string(*it));
-                    }
+            for (std::size_t idx = 0; idx < action.modifiers.size(); ++idx) {
+                uint16_t mk = static_cast<uint16_t>(action.modifiers[idx]);
+                const bool fail_this_mod = m_cfg.fail_modifier_press ||
+                    (m_cfg.fail_modifier_press_after >= 0 &&
+                     static_cast<int>(idx) >= m_cfg.fail_modifier_press_after);
+                if (fail_this_mod) {
+                    rollback_pressed_mods(pressed_mods);
                     return Result<void>::fail("fake: modifier press failed", ResultStatus::BACKEND_FAILURE);
                 }
                 m_keys_down.insert(mk);
@@ -229,62 +257,97 @@ public:
             // 2. Press main key
             uint16_t main_k = static_cast<uint16_t>(action.key);
             if (m_cfg.fail_key_action) {
-                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                    m_keys_down.erase(*it);
-                    ++m_key_up_count;
-                    record("mod_up_rollback", std::to_string(*it));
-                }
+                rollback_pressed_mods(pressed_mods);
                 return Result<void>::fail("fake: key_action failed", ResultStatus::BACKEND_FAILURE);
             }
             m_keys_down.insert(main_k);
             ++m_key_down_count;
             record("key_down", std::to_string(main_k));
 
-            // 3. Release main key
-            if (m_cfg.fail_key_release) {
+            // 3. Release main key — DO NOT erase main_k if release fails!
+            bool main_release_failed = should_fail(m_cfg.fail_key_release, m_cfg.fail_key_release_times);
+            if (main_release_failed) {
+                record("key_up_failed", std::to_string(main_k));
+            } else {
                 m_keys_down.erase(main_k);
-                for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                ++m_key_up_count;
+                record("key_up", std::to_string(main_k));
+            }
+
+            // 4. Release modifiers in reverse order — DO NOT erase any modifier whose release fails!
+            bool mod_release_failed = false;
+            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+                if (should_fail(m_cfg.fail_modifier_release, m_cfg.fail_modifier_release_times)) {
+                    mod_release_failed = true;
+                    record("mod_up_failed", std::to_string(*it));
+                } else {
                     m_keys_down.erase(*it);
                     ++m_key_up_count;
+                    record("mod_up", std::to_string(*it));
                 }
+            }
+
+            if (main_release_failed) {
                 return Result<void>::fail("fake: key release failed", ResultStatus::BACKEND_FAILURE);
             }
-            m_keys_down.erase(main_k);
-            ++m_key_up_count;
-            record("key_up", std::to_string(main_k));
-
-            // 4. Release modifiers in reverse order
-            for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
-                m_keys_down.erase(*it);
-                ++m_key_up_count;
-                record("mod_up", std::to_string(*it));
+            if (mod_release_failed) {
+                return Result<void>::fail("fake: modifier release failed", ResultStatus::BACKEND_FAILURE);
             }
             ++m_chord_count;
             return Result<void>::ok();
         }
 
-        if (m_cfg.fail_key_action) {
-            return Result<void>::fail("fake: key_action failed", ResultStatus::BACKEND_FAILURE);
-        }
         auto key = static_cast<uint16_t>(action.key);
         if (action.down) {
-            for (SemanticKey mod : action.modifiers) {
-                uint16_t mk = static_cast<uint16_t>(mod);
+            std::vector<uint16_t> pressed_mods;
+            for (std::size_t idx = 0; idx < action.modifiers.size(); ++idx) {
+                uint16_t mk = static_cast<uint16_t>(action.modifiers[idx]);
+                const bool fail_this_mod = m_cfg.fail_modifier_press ||
+                    (m_cfg.fail_modifier_press_after >= 0 &&
+                     static_cast<int>(idx) >= m_cfg.fail_modifier_press_after);
+                if (fail_this_mod) {
+                    rollback_pressed_mods(pressed_mods);
+                    return Result<void>::fail("fake: modifier press failed", ResultStatus::BACKEND_FAILURE);
+                }
                 m_keys_down.insert(mk);
                 ++m_key_down_count;
+                pressed_mods.push_back(mk);
+                record("mod_down", std::to_string(mk));
+            }
+            if (m_cfg.fail_key_action) {
+                rollback_pressed_mods(pressed_mods);
+                return Result<void>::fail("fake: key_action failed", ResultStatus::BACKEND_FAILURE);
             }
             m_keys_down.insert(key);
             ++m_key_down_count;
+            record("key_down", std::to_string(key));
+            return Result<void>::ok();
         } else {
+            if (m_cfg.fail_key_action || should_fail(m_cfg.fail_key_release, m_cfg.fail_key_release_times)) {
+                record("key_up_failed", std::to_string(key));
+                return Result<void>::fail("fake: key release failed", ResultStatus::BACKEND_FAILURE);
+            }
             m_keys_down.erase(key);
             ++m_key_up_count;
+            record("key_up", std::to_string(key));
+
+            bool mod_release_failed = false;
             for (auto it = action.modifiers.rbegin(); it != action.modifiers.rend(); ++it) {
                 uint16_t mk = static_cast<uint16_t>(*it);
-                m_keys_down.erase(mk);
-                ++m_key_up_count;
+                if (should_fail(m_cfg.fail_modifier_release, m_cfg.fail_modifier_release_times)) {
+                    mod_release_failed = true;
+                    record("mod_up_failed", std::to_string(mk));
+                } else {
+                    m_keys_down.erase(mk);
+                    ++m_key_up_count;
+                    record("mod_up", std::to_string(mk));
+                }
             }
+            if (mod_release_failed) {
+                return Result<void>::fail("fake: modifier release failed", ResultStatus::BACKEND_FAILURE);
+            }
+            return Result<void>::ok();
         }
-        return Result<void>::ok();
     }
 
     bool is_key_down(SemanticKey key) const {
@@ -300,17 +363,46 @@ public:
         if (m_cfg.observer) {
             m_cfg.observer->release_all_calls.fetch_add(1, std::memory_order_relaxed);
         }
-        if (m_cfg.fail_release_all) {
+        if (should_fail(m_cfg.fail_release_all, m_cfg.fail_release_all_times)) {
+            if (m_cfg.observer) {
+                m_cfg.observer->buttons_down_after_release.store(
+                    m_buttons_down.size(), std::memory_order_relaxed);
+                m_cfg.observer->keys_down_after_release.store(
+                    m_keys_down.size(), std::memory_order_relaxed);
+            }
             return Result<void>::fail("fake: release_all failed", ResultStatus::BACKEND_FAILURE);
         }
-        m_buttons_down.clear();
-        m_keys_down.clear();
+
+        // Also honour per-button / per-key release failures during release_all if configured
+        bool any_failed = false;
+        std::vector<uint8_t> btns(m_buttons_down.begin(), m_buttons_down.end());
+        for (uint8_t b : btns) {
+            if (should_fail(m_cfg.fail_button_release, m_cfg.fail_button_release_times)) {
+                any_failed = true;
+            } else {
+                m_buttons_down.erase(b);
+                ++m_button_up_count;
+            }
+        }
+        std::vector<uint16_t> keys(m_keys_down.begin(), m_keys_down.end());
+        for (uint16_t k : keys) {
+            if (should_fail(m_cfg.fail_key_release, m_cfg.fail_key_release_times)) {
+                any_failed = true;
+            } else {
+                m_keys_down.erase(k);
+                ++m_key_up_count;
+            }
+        }
+
         ++m_release_all_count;
         if (m_cfg.observer) {
             m_cfg.observer->buttons_down_after_release.store(
                 m_buttons_down.size(), std::memory_order_relaxed);
             m_cfg.observer->keys_down_after_release.store(
                 m_keys_down.size(), std::memory_order_relaxed);
+        }
+        if (any_failed) {
+            return Result<void>::fail("fake: partial release_all failure", ResultStatus::BACKEND_FAILURE);
         }
         return Result<void>::ok();
     }
@@ -381,6 +473,15 @@ public:
     void set_config(Config cfg) { std::lock_guard<std::mutex> l(m_mutex); m_cfg = std::move(cfg); }
 
 private:
+    static bool should_fail(bool permanent_flag, int& countdown) noexcept {
+        if (permanent_flag) return true;
+        if (countdown > 0) {
+            --countdown;
+            return true;
+        }
+        return false;
+    }
+
     void record(std::string method, std::string args) {
         m_calls.push_back({std::move(method), std::move(args)});
     }

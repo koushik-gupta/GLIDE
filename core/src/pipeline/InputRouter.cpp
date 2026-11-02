@@ -285,20 +285,15 @@ Result<void> InputRouter::release_all_locked() noexcept {
         return Result<void>::ok();
     }
 
-    // Release router-tracked buttons in deterministic order
-    for (MouseButton btn : m_held_buttons) {
-        m_backend->set_button(btn, false);
+    // Delegate release of all held buttons and keys to the authoritative backend
+    // and only clear router-level tracking if the backend confirms release succeeded (§4).
+    auto rel = m_backend->release_all();
+    if (rel.is_ok()) {
+        m_held_buttons.clear();
+        m_held_keys.clear();
+        m_is_dragging = false;
     }
-    m_held_buttons.clear();
-
-    // Release router-tracked keys in reverse press order
-    for (auto it = m_held_keys.rbegin(); it != m_held_keys.rend(); ++it) {
-        m_backend->key_action({*it, {}, false, false});
-    }
-    m_held_keys.clear();
-    m_is_dragging = false;
-
-    return m_backend->release_all();
+    return rel;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
