@@ -32,6 +32,13 @@ enum class DpiAwarenessLevel {
 /// Safe to call multiple times or when awareness was already configured by a manifest.
 DpiAwarenessLevel establish_dpi_awareness() noexcept;
 
+#if defined(GESTUREFLOW_TESTING)
+/// Deterministic SendInput seam for Windows backend regression tests only.
+void configure_test_sendinput(bool emulate_success, int fail_next_key_ups, int fail_next_mouse_ups) noexcept;
+int test_key_up_attempts() noexcept;
+int test_mouse_up_attempts() noexcept;
+#endif
+
 class Win32Backend final : public IInputBackend {
 public:
     Win32Backend();
