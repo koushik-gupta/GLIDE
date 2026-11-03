@@ -2095,8 +2095,8 @@ mod tests {
     fn test_bounded_unix_ipc_line_reader() {
         use std::io::Cursor;
 
-        let mut valid = Cursor::new(b"{\\"ok\\":true}\\r\\n".to_vec());
-        assert_eq!(read_line_bounded(&mut valid).unwrap(), "{\\"ok\\":true}");
+        let mut valid = Cursor::new(b"{\"ok\":true}\r\n".to_vec());
+        assert_eq!(read_line_bounded(&mut valid).unwrap(), "{\"ok\":true}");
 
         let oversized = vec![b'x'; MAX_UNIX_IPC_FRAME_BYTES + 2];
         let mut oversized = Cursor::new(oversized);
