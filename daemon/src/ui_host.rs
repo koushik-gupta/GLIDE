@@ -46,7 +46,9 @@ fn reticle_rgba(size: u32) -> Vec<u8> {
             let dy = y as f32 + 0.5 - centre;
             let distance = (dx * dx + dy * dy).sqrt();
 
-            let ring_alpha = (ring_outer - distance).min(distance - ring_inner).clamp(0.0, 1.0);
+            let ring_alpha = (ring_outer - distance)
+                .min(distance - ring_inner)
+                .clamp(0.0, 1.0);
             let dot_alpha = (dot - distance).clamp(0.0, 1.0);
 
             let pixel = if dot_alpha > 0.0 {
@@ -118,8 +120,7 @@ pub fn run(
     let open_item = MenuItem::new("Open GestureFlow", true, None);
     let pause_item = MenuItem::new("Pause tracking", true, None);
     let resume_item = MenuItem::new("Resume tracking", true, None);
-    let autostart_item =
-        CheckMenuItem::new("Start at login", true, autostart::is_enabled(), None);
+    let autostart_item = CheckMenuItem::new("Start at login", true, autostart::is_enabled(), None);
     let quit_item = MenuItem::new("Quit", true, None);
 
     menu.append_items(&[
@@ -180,7 +181,11 @@ pub fn run(
             Event::NewEvents(StartCause::Init) => {
                 info!(
                     "GestureFlow window {}",
-                    if open_window_on_start { "open" } else { "hidden in the tray" }
+                    if open_window_on_start {
+                        "open"
+                    } else {
+                        "hidden in the tray"
+                    }
                 );
                 let _ = &webview;
             }

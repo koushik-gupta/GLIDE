@@ -12,7 +12,10 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::{
     extract::State,
-    http::{header::{HOST, ORIGIN}, Method, Request, StatusCode},
+    http::{
+        header::{HOST, ORIGIN},
+        Method, Request, StatusCode,
+    },
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -24,9 +27,7 @@ use tower_http::services::ServeDir;
 use tracing::{info, warn};
 
 use crate::config::AppConfig;
-use crate::engine_supervisor::{
-    ControlDispatchError, EngineSupervisor, ShutdownCoordinator,
-};
+use crate::engine_supervisor::{ControlDispatchError, EngineSupervisor, ShutdownCoordinator};
 
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -147,10 +148,7 @@ async fn get_config(State(st): State<ApiState>) -> impl IntoResponse {
     Json(serde_json::to_value(&*config).unwrap_or(json!({})))
 }
 
-async fn update_config(
-    State(st): State<ApiState>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
+async fn update_config(State(st): State<ApiState>, Json(body): Json<Value>) -> impl IntoResponse {
     let mut config = st.config.write().await;
 
     if let Some(v) = body.get("sensitivity").and_then(|v| v.as_f64()) {

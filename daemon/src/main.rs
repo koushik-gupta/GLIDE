@@ -83,11 +83,9 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("gestureflow-supervisor".into())
             .spawn(move || {
-                if let Err(err) = sup_clone.start_all(
-                    Duration::from_secs(8),
-                    Duration::from_secs(12),
-                    &[],
-                ) {
+                if let Err(err) =
+                    sup_clone.start_all(Duration::from_secs(8), Duration::from_secs(12), &[])
+                {
                     warn!("Initial runtime startup did not complete: {err}");
                 }
                 while !shutdown_clone.is_triggered() {
@@ -119,7 +117,8 @@ fn main() -> Result<()> {
                 let server_shutdown = runtime_shutdown.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        ipc::api_server::start(server_config, server_sup, server_shutdown, port).await
+                        ipc::api_server::start(server_config, server_sup, server_shutdown, port)
+                            .await
                     {
                         error!("API server error: {err}");
                     }
