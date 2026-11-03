@@ -1,10 +1,10 @@
 # 08 — Engineering Quality
 ## Testing, Observability, Performance, CI/CD, Packaging
 
-> **Document class: quality plan.** The current evidence supersedes historical test/build statements: the audited Python suite is 70 passed / 1 failed, Rust has zero tests, the Vite production build passes, and a clean C++ rebuild was not reproduced in the audit environment. See [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28.
+> **Document class: quality plan and evidence log.** The test inventory below is a historical plan and must not be read as current test status. The 2026-11-03 IPC validation snapshot is recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md); it applies to feature branch `feat/cross-platform-ipc-phase2` at `44f17e0`, not to `main`. Other product-wide audit statements remain governed by [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md).
 
 **Status:** 📋 PLANNED (tests are stubs; CI/CD does not exist)  
-**Last updated:** 2026-10-30  
+**Last updated:** 2026-11-03  
 **Audience:** QA Engineers, DevOps Engineers, All Developers  
 **Related docs:** [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md) · [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md)
 
@@ -573,3 +573,22 @@ Add the following independent test areas to the existing Python/C++/Rust/UI qual
 
 Report measured gaze error/jitter/recovery, false and missed voice commands, one-shot action correctness, command latency and resource cost. Choose numerical thresholds from pilot baselines; do not fabricate pass status.
 
+
+
+---
+
+## 9. IPC validation evidence — 2026-11-03
+
+The following results were run manually against feature branch `feat/cross-platform-ipc-phase2`, commit `44f17e0`. They are not GitHub Actions results and do not certify the current `main` source.
+
+| Check | Linux (WSL Ubuntu) | Windows 11 |
+|---|---:|---:|
+| C++ configure/build | Passed | Passed |
+| CTest | 3/3 passed | 3/3 passed |
+| Rust daemon unit tests | 17/17 passed | Not run on Windows |
+| IPC integration selection | 22/22 passed | 12 passed, 10 expected platform-specific skips |
+| Full `ai/tests` suite | 93/93 passed | 83 passed, 10 expected platform-specific skips |
+
+The Windows skips are tests that use the Unix-domain-socket mock server; the Windows-specific named-pipe and overlapped-I/O tests ran and passed. Linux IPC tests ran without skips. No macOS validation was performed. The test runs were local; CI was deliberately not triggered.
+
+For the detailed scope, interpretation, and follow-up backlog, see [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md).

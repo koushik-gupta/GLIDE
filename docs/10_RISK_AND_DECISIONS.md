@@ -4,7 +4,7 @@
 > **Document class: living risk/decision baseline.** Historical risk statuses are retained for traceability; current code/test status is governed by the [audit report](./GESTUREFLOW_FULL_AUDIT_REPORT.md). Phase 0 documentation review was closed on 2026-10-28.
 
 **Status:** 🔧 LIVING DOCUMENT — update when new risks or decisions are identified  
-**Last updated:** 2026-10-30  
+**Last updated:** 2026-11-03  
 **Audience:** Everyone — especially useful at project decision points  
 **Related docs:** [09_ROADMAP_AND_PHASES](./09_ROADMAP_AND_PHASES.md) · [02_SYSTEM_ARCHITECTURE](./02_SYSTEM_ARCHITECTURE.md)
 
@@ -428,3 +428,23 @@ All items in Section 6 (Production Release Checklist) must be checked. There are
 The pre-existing ADR-008/009/010 decisions (update mechanism, logging framework, model registry) retain their original identifiers. This amendment does not mark the new modalities as implemented. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for the accepted scope and implementation gates.
 
 
+
+
+---
+
+## 5. IPC implementation decision and follow-up risks — 2026-11-03
+
+**Decision:** Freeze the current IPC implementation for feature development and move on to the next GLIDE subsystem. The implementation on `feat/cross-platform-ipc-phase2` at `44f17e0` passed the recorded Linux and Windows regression matrix. This is a feature-branch result; it is not evidence that the implementation has been merged into `main`.
+
+| Follow-up risk | Priority | Mitigation / exit evidence |
+|---|---|---|
+| Local IPC endpoint permissions may be broader than intended | High before shared-machine deployment | Verify current-user-only named-pipe security descriptor, Unix socket mode and parent-directory ownership; add negative tests for unauthorized peers |
+| Parser and frame edge cases beyond current fixtures | Medium | Add fuzz/property tests for malformed JSON, invalid UTF-8, oversized and unterminated frames, replayed sequences and unexpected response envelopes |
+| Timing guarantees under slow or malicious peers | Medium | Measure and test end-to-end deadlines across connect, partial read/write, timeout, cancellation and shutdown paths |
+| Sustained load and tail latency are not quantified | Medium | Add reproducible throughput and p50/p95/p99 latency benchmarks, queue saturation tests and soak runs |
+| Platform coverage is incomplete | High before claiming full cross-platform support | Keep macOS unvalidated until implemented; test Linux on a native X11 desktop and supported Wayland session, not only WSL |
+| MSVC secure-CRT warnings remain in `IpcServer.cpp` | Low / maintenance | Replace or justify `getenv()` and `strcpy()` usage; preserve explicit bounds and rerun Windows build/tests |
+
+The Windows test-host build emitted MSVC C4996 warnings for `getenv()` and `strcpy()` in `core/src/pipeline/IpcServer.cpp`. They did not fail the build, but should be cleaned up in a separate maintenance change. The warnings are not proof of an exploitable defect; review the actual buffer sizes and call sites before selecting replacements.
+
+See [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) for the exact validation record and branch boundary.

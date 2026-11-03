@@ -10,6 +10,8 @@
 
 > **Execution backlog:** [GitHub issue tracker #1 — ordered GLIDE / GestureFlow project roadmap](https://github.com/koushik-gupta/GLIDE/issues/1). It links 46 dependency-aware child issues covering stabilization through post-release iteration.
 
+> **IPC implementation update (2026-11-03):** The cross-platform IPC implementation and test results have been recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md). Important: the validated implementation is on `feat/cross-platform-ipc-phase2` at `44f17e0`; it has **not** been merged into `main`. The documentation update on `main` does not imply that the implementation code is present on `main`.
+
 ## Document Library
 
 | # | File | Purpose | Audience |
@@ -26,6 +28,7 @@
 | 10 | [RISK_AND_DECISIONS.md](./10_RISK_AND_DECISIONS.md) | Risk register, technical debt rules, feature prioritisation, license inventory | All |
 | 11 | [MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) | Accepted hand-first interaction direction: hand gestures, gaze-only pointer tracking, voice commands, arbitration, safety and privacy | All |
 | 12 | [CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) | Target architecture for Windows, macOS, Linux X11 and supported Wayland sessions; platform adapters, IPC, permissions, safety, CI and migration roadmap | Developers / QA |
+| 13 | [IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) | Evidence-based IPC implementation status, cross-platform validation results, branch boundary, and deferred hardening backlog | Developers / QA |
 | Audit | [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) | Evidence-based implementation, test/build results, deficits, and priorities | All |
 | Phase 0 | [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) | Closure decision, review evidence, scope and maintenance rules | All |
 
@@ -63,4 +66,4 @@ The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine
 
 ---
 
-*Index version: 1.2 — Last updated: 2026-11-01*
+*Index version: 1.3 — Last updated: 2026-11-03*

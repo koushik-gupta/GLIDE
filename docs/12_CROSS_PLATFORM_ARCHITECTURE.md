@@ -1,7 +1,7 @@
 # 12 — GLIDE Cross-Platform Architecture
 
 **Status:** APPROVED TARGET ARCHITECTURE — implementation baseline  
-**Last updated:** 2026-11-01  
+**Last updated:** 2026-11-03  
 **Document class:** Architecture decision and implementation specification  
 **Scope:** Windows, macOS, and Linux desktop systems  
 **Audience:** All developers  
@@ -881,3 +881,21 @@ The architecture is based on the following upstream platform contracts. Re-check
 ---
 
 **Final architectural rule:** GLIDE's behaviour is shared; only its operating-system boundary changes. If a new feature requires a separate gesture implementation for Windows, macOS, and Linux, the platform boundary has leaked and the design should be revisited.
+
+
+---
+
+## 19. Implementation status and validation checkpoint — 2026-11-03
+
+The IPC design in §7 has a working implementation checkpoint on `feat/cross-platform-ipc-phase2`, commit `44f17e0`:
+
+- Windows transport: named pipes; the Windows C++ build and named-pipe integration tests passed.
+- Linux transport: Unix-domain sockets; Linux build, Rust daemon tests and IPC integration tests passed in the WSL Ubuntu validation environment.
+- Protocol hardening includes version/session/sequence envelope checks, monotonic sequence validation, correlated readiness and command acknowledgements, bounded line/frame reading, and lifecycle/timeout regression coverage.
+- The C++ Windows named-pipe shutdown path no longer uses blocking `FlushFileBuffers`; it disconnects without waiting indefinitely for a client to consume all buffered bytes.
+
+**Validation results:** Linux CTest 3/3, Rust daemon 17/17, IPC integration 22/22, and full Python suite 93/93. Windows CTest 3/3, IPC integration 12 passed / 10 expected Unix-mock skips, and full Python suite 83 passed / 10 expected platform-specific skips. Both C++ builds succeeded. These were local manual runs; no CI workflows were triggered. macOS was not tested.
+
+**Branch boundary:** the implementation commit is on `feat/cross-platform-ipc-phase2` and has not been merged into `main`. This documentation amendment is on `main` only; it does not copy or imply the presence of the feature-branch source changes.
+
+The implementation is frozen for feature work. The remaining non-blocking hardening items are endpoint permission verification, fuzz/property testing, latency/throughput and soak benchmarks, strict deadline review, native Linux desktop and macOS validation, and cleanup of the remaining MSVC `getenv()` / `strcpy()` warnings. Track the detailed acceptance evidence and follow-up work in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md).

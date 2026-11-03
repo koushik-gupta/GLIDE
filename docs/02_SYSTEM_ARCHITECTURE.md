@@ -6,11 +6,13 @@
 > **Cross-platform architecture amendment (2026-11-01):** The long-term target is one shared GLIDE vision/interaction core and C++ input router with platform-specific Windows, macOS, Linux X11 and consent-based Linux Wayland adapters. See [12_CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) for the target, capability contract, IPC, permission model and migration plan. This is a design baseline, not a claim that macOS/Linux are implemented. The code in this document remains a Windows-oriented reference until migrated and audited.
 
 **Status:** 🔧 IN PROGRESS  
-**Last updated:** 2026-10-30  
+**Last updated:** 2026-11-03  
 **Audience:** All developers  
 **Related docs:** [03_GESTURE_ENGINE](./03_GESTURE_ENGINE.md) · [05_CROSS_DEVICE_TRANSFER](./05_CROSS_DEVICE_TRANSFER.md)
 
 ---
+
+> **IPC implementation status (2026-11-03):** The protocol and transport description in the legacy sections below is retained as historical Windows/TCP reference material. A newer local-IPC implementation has been developed and validated on the separate branch `feat/cross-platform-ipc-phase2` at commit `44f17e0`. It uses Windows named pipes and Unix-domain sockets on Linux, with bounded newline-delimited JSON frames and correlated session/sequence responses. The branch has **not** been merged into `main`; the current `main` source must not be assumed to contain these changes. See [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) for exact test evidence and remaining refinements.
 
 ## 1. System Overview
 

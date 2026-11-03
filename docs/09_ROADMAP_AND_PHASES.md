@@ -2,7 +2,7 @@
 ## 31-Phase Roadmap, Dependency Graph, MVP/V1/V2 Boundaries, Phase Table
 
 **Status:** 📋 PLANNING  
-**Last updated:** 2026-10-30  
+**Last updated:** 2026-11-03  
 **Audience:** Everyone  
 **Related docs:** [01_PROJECT_OVERVIEW](./01_PROJECT_OVERVIEW.md) · [10_RISK_AND_DECISIONS](./10_RISK_AND_DECISIONS.md)
 
@@ -599,3 +599,23 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6    ← hand-control foundation
 ---
 
 *Document 09 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+
+---
+
+## Cross-platform IPC implementation checkpoint — 2026-11-03
+
+**Checkpoint status:** Implementation and regression testing completed on the feature branch; integration into `main` remains pending and is a separate decision.
+
+The local IPC work on `feat/cross-platform-ipc-phase2` at `44f17e0` passed the Linux and Windows validation matrix recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md). This checkpoint does not mark the complete GLIDE runtime or every platform backend as complete.
+
+**Deferred IPC refinements (non-blocking for the next product milestone):**
+- Replace the remaining MSVC-flagged `getenv()` / `strcpy()` usage and review the surrounding buffer handling.
+- Add parser/frame fuzzing and property-based protocol tests.
+- Measure p50/p95/p99 latency, throughput, queue pressure, and long-running stability.
+- Verify Windows named-pipe ACLs and Unix-socket directory/file permissions against the current-user-only security requirement.
+- Perform native desktop/hardware testing; WSL validation is not a substitute for a native Linux desktop session.
+- Add macOS transport implementation and validation only when macOS becomes an active target.
+- Review strict end-to-end deadlines, disconnect/reconnect behaviour, and shutdown when a peer stalls or stops reading.
+
+These are follow-up hardening and platform-acceptance tasks. Do not reopen the IPC implementation without a reproducible defect, a security gap, or a measured performance issue. Do not infer that these refinements block work on unrelated GLIDE components.
