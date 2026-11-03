@@ -1135,3 +1135,183 @@ def test_win32_overlapped_timeout_uses_same_thread_cancel_fallback():
     assert len(api.closed_events) == 1
     sock.close()
     assert api.closed_handles == ["simulated-pipe"]
+
+
+
+def test_d1_heartbeat_with_stopped_vision_processing_releases_and_pauses():
+    """A live heartbeat thread must fail closed when vision processing stalls."""
+    ep = _make_temp_sock_path()
+    srv = MockEngineServer(ep)
+    srv.start()
+    client = InputClient(endpoint=ep, heartbeat_interval=0.08)
+    try:
+        assert client.connect(timeout=2.0) is True
+        assert client.resume(wait=True) is True
+        assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+        assert len(srv.buttons_down) == 1
+        assert client.paused is False
+        client.set_vision_liveness_timeout(0.15)
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            if client.vision_stalled and len(srv.buttons_down) == 0 and client.paused:
+                break
+            time.sleep(0.03)
+        assert client.vision_stalled is True
+        assert client.vision_stall_count >= 1
+        assert len(srv.buttons_down) == 0
+        assert client.paused is True
+    finally:
+        client.disconnect()
+        srv.stop()
+
+
+
+def test_d2_supervisor_loss_idle_drag_eof_failure_and_normal_shutdown():
+    """
+    D2 Regression Suite:
+      1. Daemon terminates while idle (via dead supervisor_pid) -> worker enters fail-closed
+         state, disconnects IPC, and stops.
+      2. Daemon terminates during drag (via control stdin EOF while left button is held) ->
+         worker immediately releases held button on native engine, enters fail-closed state,
+         and rejects any further input commands.
+      3. Control listener fails (broken pipe / stream exception) -> fail-closed state.
+      4. Normal shutdown ("action": "shutdown") -> releases held inputs cleanly without
+         triggering false supervisor_lost crash path.
+      5. Python worker cannot continue injecting after supervisor loss (step_frame and
+         InputClient.move / set_button return False / SUPERVISOR_LOST).
+    """
+    import io
+    from main_hybrid import start_daemon_control_listener
+
+    # ── Scenario 1 & 2: Daemon terminates during drag (stdin EOF + active button) ──
+    ep1 = _make_temp_sock_path()
+    srv1 = MockEngineServer(ep1)
+    srv1.start()
+    client1 = InputClient(endpoint=ep1, heartbeat_interval=0.2)
+    try:
+        assert client1.connect(timeout=2.0) is True
+        assert client1.resume(wait=True) is True
+        adapter1 = IpcMouseAdapter(ipc_client=client1, wait_for_move_ack=True)
+        orch1 = HybridOrchestrator(mouse=adapter1)
+
+        # Press left mouse button (simulate drag in progress)
+        adapter1.mouse_down("left")
+        assert len(srv1.buttons_down) == 1
+
+        # Create a pipe simulating daemon -> worker stdin and close write end (EOF)
+        r_fd, w_fd = os.pipe()
+        in_stream = os.fdopen(r_fd, "r", encoding="utf-8")
+        out_stream = io.StringIO()
+        stop_ev1 = threading.Event()
+
+        start_daemon_control_listener(
+            client1,
+            orch1,
+            stdin_stream=in_stream,
+            stdout_stream=out_stream,
+            stop_event=stop_ev1,
+            supervised=True,
+        )
+        # Close daemon write end to simulate unexpected daemon crash/EOF during drag
+        os.close(w_fd)
+
+        assert stop_ev1.wait(timeout=1.5), "Worker stop_event must fire on supervisor stdin EOF"
+        assert orch1.supervisor_lost is True
+        assert client1.supervisor_lost is True
+        assert orch1.normal_shutdown_requested is False
+        assert len(srv1.buttons_down) == 0, "Held drag button must be released on supervisor loss"
+        assert client1.connected is False, "IPC connection must be closed on supervisor loss"
+
+        # Verify worker cannot continue injecting after supervisor loss
+        lms = make_hand_landmarks((340.0, 240.0), d_index_palm=0.20)
+        info_after = orch1.step_frame(TrackerFrame(None, 640, 480, 5.0, hand_landmarks=lms))
+        assert info_after["mode"] == "SUPERVISOR_LOST"
+        assert client1.move(0.5, 0.5, wait=True) is False
+        assert client1.set_button(MouseButton.LEFT, True, wait=True) is False
+    finally:
+        try:
+            in_stream.close()
+        except Exception:
+            pass
+        client1.disconnect()
+        srv1.stop()
+
+    # ── Scenario 3: Daemon terminates while idle (detected via dead supervisor PID) ──
+    ep2 = _make_temp_sock_path()
+    srv2 = MockEngineServer(ep2)
+    srv2.start()
+    client2 = InputClient(endpoint=ep2, heartbeat_interval=0.2)
+    try:
+        assert client2.connect(timeout=2.0) is True
+        assert client2.resume(wait=True) is True
+        adapter2 = IpcMouseAdapter(ipc_client=client2)
+        # Spawn a short-lived dummy process as the "supervisor" and let it exit
+        import subprocess
+        dummy_sup = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.08)"])
+        orch2 = HybridOrchestrator(mouse=adapter2, supervisor_pid=dummy_sup.pid)
+        dummy_sup.wait(timeout=1.0)
+
+        # Next step_frame detects dead supervisor_pid even without stdin EOF!
+        info_pid = orch2.step_frame(TrackerFrame(None, 640, 480, 1.0, hand_landmarks=None))
+        assert info_pid["mode"] == "SUPERVISOR_LOST"
+        assert orch2.supervisor_lost is True
+        assert client2.supervisor_lost is True
+        assert client2.connected is False
+    finally:
+        client2.disconnect()
+        srv2.stop()
+
+    # ── Scenario 4: Control listener stream failure (exception) -> fail-closed ──
+    ep3 = _make_temp_sock_path()
+    srv3 = MockEngineServer(ep3)
+    srv3.start()
+    client3 = InputClient(endpoint=ep3, heartbeat_interval=0.2)
+    try:
+        assert client3.connect(timeout=2.0) is True
+        orch3 = HybridOrchestrator(mouse=IpcMouseAdapter(ipc_client=client3))
+
+        class _FailingStream:
+            def readline(self):
+                raise OSError("Simulated broken control pipe")
+
+        stop_ev3 = threading.Event()
+        start_daemon_control_listener(
+            client3, orch3, stdin_stream=_FailingStream(), stop_event=stop_ev3, supervised=True
+        )
+        assert stop_ev3.wait(timeout=1.0)
+        assert orch3.supervisor_lost is True
+        assert client3.supervisor_lost is True
+    finally:
+        client3.disconnect()
+        srv3.stop()
+
+    # ── Scenario 5: Normal shutdown does NOT trigger false crash / supervisor_lost path ──
+    ep4 = _make_temp_sock_path()
+    srv4 = MockEngineServer(ep4)
+    srv4.start()
+    client4 = InputClient(endpoint=ep4, heartbeat_interval=0.2)
+    try:
+        assert client4.connect(timeout=2.0) is True
+        assert client4.resume(wait=True) is True
+        adapter4 = IpcMouseAdapter(ipc_client=client4)
+        orch4 = HybridOrchestrator(mouse=adapter4)
+        adapter4.mouse_down("left")
+        assert len(srv4.buttons_down) == 1
+
+        in_norm = io.StringIO('GLIDE_CTRL_REQ {"request_id":"shut-1","action":"shutdown"}\n')
+        out_norm = io.StringIO()
+        stop_ev4 = threading.Event()
+        th4 = start_daemon_control_listener(
+            client4, orch4, stdin_stream=in_norm, stdout_stream=out_norm, stop_event=stop_ev4, supervised=True
+        )
+        th4.join(timeout=1.0)
+        assert stop_ev4.is_set() is True
+        assert orch4.normal_shutdown_requested is True
+        assert client4.normal_shutdown_requested is True
+        assert orch4.supervisor_lost is False, "Normal shutdown must not set supervisor_lost"
+        assert client4.supervisor_lost is False
+        assert len(srv4.buttons_down) == 0, "Normal shutdown must release held inputs"
+        assert "GLIDE_CTRL_RESP" in out_norm.getvalue()
+    finally:
+        client4.disconnect()
+        srv4.stop()

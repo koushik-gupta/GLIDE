@@ -96,6 +96,9 @@ class CursorInfo:
     fresh: bool = False
     age_ms: int = 0
     received_monotonic: float = 0.0
+    physical_button_down: bool = False
+    physical_scroll: bool = False
+    physical_key_down: bool = False
 
 
 @dataclass
@@ -107,6 +110,8 @@ class CommandRecord:
     coalesce_key: Optional[str] = None
     sequence: int = -1
     session_id: str = ""
+    pause_epoch: int = 0
+    invalidated_by_pause: bool = False
     state: DeliveryState = DeliveryState.QUEUED
     status_code: str = ""
     error_message: str = ""
@@ -630,6 +635,7 @@ class InputClient:
     _EMERGENCY_RELEASE_TYPES = frozenset({
         "input.release_all",
         "control.pause",
+        "control.emergency_stop",
         "session.shutdown",
     })
 
@@ -639,6 +645,7 @@ class InputClient:
         "key.chord",
         "control.pause",
         "control.resume",
+        "control.emergency_stop",
         "input.release_all",
     })
 
@@ -717,6 +724,23 @@ class InputClient:
         self._handshake_ok = False
         self._handshake_error = ""
         self._coalesced_moves_count = 0
+
+        # Vision-loop liveness guard (D1)
+        self._vision_liveness_timeout_s: Optional[float] = None
+        self._last_vision_frame_monotonic: float = time.monotonic()
+        self._vision_stalled: bool = False
+        self._vision_stall_pause_sent: bool = False
+        self._vision_stall_count: int = 0
+
+        # Supervisor-loss fail-closed latch (D2)
+        self._supervisor_lost: bool = False
+        self._supervisor_loss_reason: str = ""
+        self._normal_shutdown_requested: bool = False
+
+        # Authoritative pause-epoch & state listeners for pause reconciliation (D5)
+        self._pause_epoch: int = 0
+        self._cancelled_by_pause_count: int = 0
+        self._state_listeners: List[Callable[[str, bool], None]] = []
 
         # Background threads
         self._reader_thread: Optional[threading.Thread] = None
@@ -820,6 +844,77 @@ class InputClient:
     def late_acks_ignored_count(self) -> int:
         with self._lock:
             return self._late_acks_ignored_count
+
+    @property
+    def pause_epoch(self) -> int:
+        with self._lock:
+            return self._pause_epoch
+
+    @property
+    def cancelled_by_pause_count(self) -> int:
+        with self._lock:
+            return self._cancelled_by_pause_count
+
+    def register_state_listener(self, listener: Callable[[str, bool], None]) -> None:
+        """Register a callback invoked whenever authoritative (session_state, paused) changes (D5)."""
+        with self._lock:
+            if listener not in self._state_listeners:
+                self._state_listeners.append(listener)
+
+    def _notify_state_listeners(self, session_state: str, paused: bool) -> None:
+        with self._lock:
+            listeners = list(self._state_listeners)
+        for fn in listeners:
+            try:
+                fn(session_state, paused)
+            except Exception:
+                pass
+
+    def _purge_queued_inputs_on_pause_locked(self, reason: str) -> List[CommandRecord]:
+        """
+        Atomically purge queued input actions and invalidate pre-pause in-flight input
+        initiations when transitioning to a paused/stopped/disconnected state (D5).
+        Guarantees:
+          - No queued pointer/button-down/scroll/key action executes after pause.
+          - Old queued commands cannot execute after a subsequent resume.
+          - Late acknowledgements from pre-pause commands cannot re-latch held state.
+        """
+        self._pause_epoch += 1
+        with self._lock_buttons:
+            self._buttons_down.clear()
+            self._keys_down.clear()
+
+        kept: Deque[CommandRecord] = deque()
+        cancelled_list: List[CommandRecord] = []
+        while self._send_queue:
+            cmd = self._send_queue.popleft()
+            if cmd.msg_type in (
+                "session.hello",
+                "control.pause",
+                "input.release_all",
+                "session.shutdown",
+                "health.heartbeat",
+                "health.status",
+                "display.query",
+                "cursor.query",
+            ):
+                kept.append(cmd)
+            else:
+                cmd.state = DeliveryState.CANCELLED
+                cmd.status_code = "CANCELLED_BY_PAUSE"
+                cmd.error_message = reason
+                cmd.invalidated_by_pause = True
+                cmd.done_event.set()
+                self._cancelled_by_pause_count += 1
+                cancelled_list.append(cmd)
+        self._send_queue = kept
+
+        for p_cmd in self._pending.values():
+            if p_cmd.msg_type in ("button.set", "key.set", "key.chord", "pointer.move", "scroll"):
+                p_cmd.invalidated_by_pause = True
+
+        self._queue_cond.notify_all()
+        return cancelled_list
 
     # ── Connection Lifecycle ──────────────────────────────────────────────────
 
@@ -1115,6 +1210,9 @@ class InputClient:
                 return None
             if not self._connected or self._stopped:
                 return None
+            # D2: after supervisor loss, reject all non-emergency commands.
+            if self._supervisor_lost and not is_emergency:
+                return None
 
             # 1. Coalesce low-priority commands (such as pointer.move) if one is already queued
             if not critical and coalesce_key is not None:
@@ -1187,6 +1285,13 @@ class InputClient:
                     return rec
 
             if fail_closed_reason is None:
+                # Ifcontrol.pause or input.release_all is enqueued, purge any queued input actions ahead of it (D5)
+                cancelled_by_pause: List[CommandRecord] = []
+                if msg_type in ("control.pause", "control.emergency_stop"):
+                    cancelled_by_pause = self._purge_queued_inputs_on_pause_locked(
+                        f"Cancelled by explicit {msg_type}"
+                    )
+
                 rec = CommandRecord(
                     msg_type=msg_type,
                     payload=payload,
@@ -1194,12 +1299,19 @@ class InputClient:
                     emergency_release=is_emergency,
                     coalesce_key=coalesce_key,
                     session_id=self._session_id,
+                    pause_epoch=self._pause_epoch,
                     state=DeliveryState.QUEUED,
                     on_complete=on_complete,
                 )
                 self._send_queue.append(rec)
                 assert len(self._send_queue) <= self._max_queue_size
                 self._queue_cond.notify_all()
+                for c_cmd in cancelled_by_pause:
+                    if c_cmd.on_complete is not None:
+                        try:
+                            c_cmd.on_complete(c_cmd)
+                        except Exception:
+                            pass
                 return rec
 
         # Fail closed outside the queue lock if an emergency/state-changing command was blocked
@@ -1377,9 +1489,28 @@ class InputClient:
                 log.debug("Ignoring late response for timed-out sequence=%d", seq)
                 return
 
+            prev_state = self._session_state
+            prev_paused = self._paused
+            cancelled_on_transition: List[CommandRecord] = []
+
             if "session_state" in payload and isinstance(payload["session_state"], str):
                 self._session_state = payload["session_state"]
                 self._paused = (self._session_state != "SESSION_ACTIVE")
+            elif status_str == "PAUSED":
+                if self._session_state == "SESSION_ACTIVE":
+                    self._session_state = "SESSION_READY_PAUSED"
+                self._paused = True
+            elif status_str == "EMERGENCY_STOPPED":
+                self._session_state = "STOPPED"
+                self._paused = True
+
+            if (not prev_paused and self._paused) or (
+                status_str in ("PAUSED", "EMERGENCY_STOPPED")
+                and (self._send_queue or self._buttons_down or self._keys_down)
+            ):
+                cancelled_on_transition = self._purge_queued_inputs_on_pause_locked(
+                    f"Session transitioned to paused/stopped ({self._session_state})"
+                )
 
             if msg_type == "session.ready":
                 self._backend_name = str(payload.get("backend", "Unknown"))
@@ -1441,6 +1572,9 @@ class InputClient:
                     fresh=bool(payload.get("fresh", ok_flag)),
                     age_ms=int(payload.get("age_ms", 0)),
                     received_monotonic=time.monotonic(),
+                    physical_button_down=bool(payload.get("physical_button_down", False)),
+                    physical_scroll=bool(payload.get("physical_scroll", False)),
+                    physical_key_down=bool(payload.get("physical_key_down", False)),
                 )
 
             elif msg_type == "health.status":
@@ -1485,11 +1619,57 @@ class InputClient:
                     completed_cmd = cmd
                     self._queue_cond.notify_all()
 
+        for c_cmd in cancelled_on_transition:
+            if c_cmd.on_complete is not None:
+                try:
+                    c_cmd.on_complete(c_cmd)
+                except Exception:
+                    pass
+
         if completed_cmd is not None and completed_cmd.on_complete is not None:
             try:
                 completed_cmd.on_complete(completed_cmd)
             except Exception:
                 pass
+
+        if prev_state != self._session_state or prev_paused != self._paused:
+            self._notify_state_listeners(self._session_state, self._paused)
+
+    # ── Vision Liveness Guard (D1) ────────────────────────────────────────────
+
+    def set_vision_liveness_timeout(self, timeout_s: Optional[float]) -> None:
+        """Enable fail-closed input release when successful vision frames stop."""
+        with self._lock:
+            if timeout_s is None or float(timeout_s) <= 0.0:
+                self._vision_liveness_timeout_s = None
+                self._vision_stalled = False
+                self._vision_stall_pause_sent = False
+            else:
+                self._vision_liveness_timeout_s = float(timeout_s)
+                self._last_vision_frame_monotonic = time.monotonic()
+                self._vision_stalled = False
+                self._vision_stall_pause_sent = False
+
+    def notify_vision_frame_processed(self) -> None:
+        """Record completion of a usable vision frame."""
+        with self._lock:
+            self._last_vision_frame_monotonic = time.monotonic()
+            self._vision_stalled = False
+            self._vision_stall_pause_sent = False
+
+    @property
+    def vision_stalled(self) -> bool:
+        with self._lock:
+            if self._vision_liveness_timeout_s is not None:
+                self._vision_stalled = (
+                    time.monotonic() - self._last_vision_frame_monotonic
+                ) > self._vision_liveness_timeout_s
+            return self._vision_stalled
+
+    @property
+    def vision_stall_count(self) -> int:
+        with self._lock:
+            return self._vision_stall_count
 
     def _start_heartbeat(self, generation: int, session_id: str) -> None:
         # Always start a thread for the new connection generation. A previous
@@ -1514,6 +1694,8 @@ class InputClient:
         thread.start()
 
     def _heartbeat_loop(self, generation: int, session_id: str) -> None:
+        last_hb_sent = time.monotonic()
+        poll_step = min(0.05, max(0.01, self.HEARTBEAT_INTERVAL * 0.25))
         while True:
             with self._lock:
                 if (
@@ -1525,25 +1707,53 @@ class InputClient:
                 ):
                     return
 
-            time.sleep(self.HEARTBEAT_INTERVAL)
-
+            time.sleep(poll_step)
+            now = time.monotonic()
+            trigger_stall_release = False
+            withhold_heartbeat = False
+            v_timeout = None
             with self._lock:
                 if (
-                    self._stopped
-                    or not self._connected
+                    self._stopped or not self._connected
                     or self._connection_generation != generation
-                    or self._session_id != session_id
-                    or not self._handshake_ok
+                    or self._session_id != session_id or not self._handshake_ok
                 ):
                     return
+                v_timeout = self._vision_liveness_timeout_s
+                if v_timeout is not None:
+                    vision_idle = now - self._last_vision_frame_monotonic
+                    if vision_idle > v_timeout:
+                        self._vision_stalled = True
+                        if not self._vision_stall_pause_sent:
+                            self._vision_stall_pause_sent = True
+                            self._vision_stall_count += 1
+                            trigger_stall_release = True
+                        if vision_idle > max(v_timeout * 1.8, v_timeout + 0.15):
+                            withhold_heartbeat = True
 
-            self._enqueue_command(
-                "health.heartbeat",
-                {},
-                critical=True,
-                enqueue_timeout=0.05,
-                expected_generation=generation,
-            )
+            if trigger_stall_release:
+                log.warning(
+                    "Vision liveness timeout exceeded (%.3fs); releasing inputs and pausing session",
+                    v_timeout or 0.0,
+                )
+                with self._lock_buttons:
+                    self._buttons_down.clear()
+                    self._keys_down.clear()
+                self._enqueue_command(
+                    "input.release_all", {}, critical=True, emergency_release=True,
+                    enqueue_timeout=0.05, expected_generation=generation,
+                )
+                self._enqueue_command(
+                    "control.pause", {}, critical=True, emergency_release=True,
+                    enqueue_timeout=0.05, expected_generation=generation,
+                )
+
+            if not withhold_heartbeat and (now - last_hb_sent) >= self.HEARTBEAT_INTERVAL:
+                last_hb_sent = now
+                self._enqueue_command(
+                    "health.heartbeat", {}, critical=True, enqueue_timeout=0.05,
+                    expected_generation=generation,
+                )
 
     # ── Command Execution & Verification Helpers (§2) ─────────────────────────
 
@@ -1676,6 +1886,7 @@ class InputClient:
             timeout=timeout,
         )
         if not wait:
+            time.sleep(0)
             return rec.state in (
                 DeliveryState.QUEUED,
                 DeliveryState.TRANSMITTING,
@@ -1782,9 +1993,9 @@ class InputClient:
         is_down = bool(down)
 
         def _on_key_complete(cmd: CommandRecord) -> None:
-            if cmd.state == DeliveryState.COMPLETED:
+            if cmd.state == DeliveryState.COMPLETED and not cmd.invalidated_by_pause:
                 with self._lock_buttons:
-                    if is_down:
+                    if is_down and not self._paused:
                         self._keys_down.add(key)
                     else:
                         self._keys_down.discard(key)
@@ -1929,24 +2140,82 @@ class InputClient:
             return self.displays
         return []
 
+    @property
+    def last_cursor(self) -> Optional[CursorInfo]:
+        with self._lock:
+            return self._last_cursor
+
+    def emergency_stop(
+        self,
+        reason: str = "Emergency stop triggered",
+        *,
+        wait: bool = True,
+        timeout: Optional[float] = None,
+    ) -> bool:
+        """
+        Trigger an immediate emergency stop on the native C++ engine (D4):
+          1. Purges all queued automated input commands.
+          2. Releases all held mouse buttons and keys.
+          3. Transitions native SessionState to STOPPED and prevents further input.
+        """
+        def _on_estop_complete(cmd: CommandRecord) -> None:
+            with self._lock_buttons:
+                self._buttons_down.clear()
+                self._keys_down.clear()
+            with self._lock:
+                self._paused = True
+                self._session_state = "STOPPED"
+
+        rec = self.send_command(
+            "control.emergency_stop",
+            {"reason": str(reason or "Emergency stop triggered")},
+            critical=True,
+            emergency_release=True,
+            wait=wait,
+            timeout=timeout,
+            on_complete=_on_estop_complete,
+        )
+        if not wait:
+            return rec.state in (
+                DeliveryState.QUEUED,
+                DeliveryState.TRANSMITTING,
+                DeliveryState.SENT,
+                DeliveryState.COMPLETED,
+            )
+        return rec.state == DeliveryState.COMPLETED
+
     def query_cursor(
         self,
         *,
         max_age_s: float = 0.0,
+        wait: bool = True,
         timeout: Optional[float] = None,
     ) -> Optional[CursorInfo]:
         """
         Query current OS cursor position via the native engine.
         If max_age_s > 0 and a cached sample is newer than max_age_s, returns cached sample.
+        When wait=False (D6 non-blocking camera-thread mode), enqueues a coalesced
+        background cursor.query refresh if stale and immediately returns the cached sample.
         """
         with self._lock:
+            cached = self._last_cursor
             if (
                 max_age_s > 0.0
-                and self._last_cursor is not None
-                and self._last_cursor.ok
-                and (time.monotonic() - self._last_cursor.received_monotonic) <= max_age_s
+                and cached is not None
+                and cached.ok
+                and (time.monotonic() - cached.received_monotonic) <= max_age_s
             ):
-                return self._last_cursor
+                return cached
+
+        if not wait:
+            self._enqueue_command(
+                "cursor.query",
+                {},
+                critical=False,
+                coalesce_key="cursor.query",
+                enqueue_timeout=0.0,
+            )
+            return cached
 
         rec = self.send_command("cursor.query", {}, critical=True, wait=True, timeout=timeout)
         if rec.state != DeliveryState.COMPLETED:
@@ -1973,6 +2242,66 @@ class InputClient:
         )
         return rec.state == DeliveryState.COMPLETED
 
+    @property
+    def supervisor_lost(self) -> bool:
+        with self._lock:
+            return self._supervisor_lost
+
+    @property
+    def supervisor_loss_reason(self) -> str:
+        with self._lock:
+            return self._supervisor_loss_reason
+
+    @property
+    def normal_shutdown_requested(self) -> bool:
+        with self._lock:
+            return self._normal_shutdown_requested
+
+    def mark_normal_shutdown(self) -> None:
+        with self._lock:
+            self._normal_shutdown_requested = True
+
+    def trigger_supervisor_loss(self, reason: str = "Supervisor terminated unexpectedly") -> None:
+        """
+        Fail-closed handler on supervisor loss (D2):
+          1. Latches `_supervisor_lost = True` so no thread can enqueue new input commands.
+          2. Sends emergency `input.release_all` and `control.pause` if still connected.
+          3. Tears down the IPC connection (`mark_stopped=True`) so the native C++ engine
+             also executes `on_disconnect()` -> `release_all()` and invalidates the session.
+        """
+        with self._lock:
+            if self._supervisor_lost or self._normal_shutdown_requested:
+                return
+            self._supervisor_lost = True
+            self._supervisor_loss_reason = reason
+            was_connected = self._connected
+
+        log.error("Supervisor loss detected (%s); entering fail-closed state and releasing inputs", reason)
+        if was_connected:
+            try:
+                self.send_command(
+                    "input.release_all",
+                    {},
+                    critical=True,
+                    emergency_release=True,
+                    wait=True,
+                    timeout=0.20,
+                )
+            except Exception:
+                pass
+            try:
+                self.send_command(
+                    "control.pause",
+                    {},
+                    critical=True,
+                    emergency_release=True,
+                    wait=True,
+                    timeout=0.15,
+                )
+            except Exception:
+                pass
+        self._cleanup_connection(mark_stopped=True)
+
     # ── Internal Helpers ──────────────────────────────────────────────────────
 
     def _send_button(
@@ -1992,9 +2321,9 @@ class InputClient:
         is_down = bool(down)
 
         def _on_btn_complete(cmd: CommandRecord) -> None:
-            if cmd.state == DeliveryState.COMPLETED:
+            if cmd.state == DeliveryState.COMPLETED and not cmd.invalidated_by_pause:
                 with self._lock_buttons:
-                    if is_down:
+                    if is_down and not self._paused:
                         self._buttons_down.add(button_str)
                     else:
                         self._buttons_down.discard(button_str)
@@ -2039,6 +2368,7 @@ def execute_daemon_control_command(
     request: dict,
     *,
     on_pause_state_changed: Optional[Callable[[bool], None]] = None,
+    on_shutdown_requested: Optional[Callable[[], None]] = None,
 ) -> dict:
     """
     Execute a structured control command (`pause`, `resume`, `release_all`, `status`)
@@ -2122,6 +2452,25 @@ def execute_daemon_control_command(
             "error": "" if ok else (rec.error_message or f"control.resume failed ({rec.state.value})"),
         }
 
+    if action == "emergency_stop":
+        reason = str(request.get("reason", "Daemon emergency_stop requested"))
+        if on_pause_state_changed is not None:
+            try:
+                on_pause_state_changed(True)
+            except Exception:
+                pass
+        ok = client.emergency_stop(reason=reason, wait=True, timeout=timeout_s)
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": ok,
+            "status": "SUCCESS" if ok else "BACKEND_FAILURE",
+            "session_state": client.session_state,
+            "paused": client.paused,
+            "session_id": client.session_id,
+            "error": "" if ok else "control.emergency_stop failed",
+        }
+
     if action == "release_all":
         rec = client.send_command(
             "input.release_all",
@@ -2152,6 +2501,33 @@ def execute_daemon_control_command(
             "paused": client.paused,
             "session_id": client.session_id,
             "error": "" if ok else (rec.error_message or f"input.release_all failed ({rec.state.value})"),
+        }
+
+    if action in ("shutdown", "quit", "stop"):
+        client.mark_normal_shutdown()
+        if on_pause_state_changed is not None:
+            try:
+                on_pause_state_changed(True)
+            except Exception:
+                pass
+        try:
+            client.release_all(wait=True, timeout=min(0.3, timeout_s))
+        except Exception:
+            pass
+        if on_shutdown_requested is not None:
+            try:
+                on_shutdown_requested()
+            except Exception:
+                pass
+        return {
+            "request_id": req_id,
+            "action": action,
+            "ok": True,
+            "status": "SUCCESS",
+            "session_state": "STOPPED",
+            "paused": True,
+            "session_id": client.session_id,
+            "error": "",
         }
 
     if action == "status":
@@ -2185,6 +2561,7 @@ def handle_daemon_control_line(
     client: Optional[InputClient],
     *,
     on_pause_state_changed: Optional[Callable[[bool], None]] = None,
+    on_shutdown_requested: Optional[Callable[[], None]] = None,
 ) -> Optional[str]:
     """
     Parse a single `GLIDE_CTRL_REQ {...}` line from the Rust supervisor, execute it
@@ -2213,6 +2590,9 @@ def handle_daemon_control_line(
         return CONTROL_RESP_PREFIX + json.dumps(resp, separators=(",", ":"))
 
     resp = execute_daemon_control_command(
-        client, req, on_pause_state_changed=on_pause_state_changed
+        client,
+        req,
+        on_pause_state_changed=on_pause_state_changed,
+        on_shutdown_requested=on_shutdown_requested,
     )
     return CONTROL_RESP_PREFIX + json.dumps(resp, separators=(",", ":"))

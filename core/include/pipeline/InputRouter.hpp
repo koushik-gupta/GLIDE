@@ -109,8 +109,12 @@ public:
     /// invalidate session, and transition to WATCHDOG_TRIGGERED.
     platform::Result<void> on_watchdog_timeout(const std::string& session_id = "");
 
-    /// Trigger emergency stop: release all held input and transition to STOPPED.
-    platform::Result<void> emergency_stop();
+    /// Trigger emergency stop: release all held input, record reason, and transition to STOPPED (D4).
+    platform::Result<void> emergency_stop(const std::string& reason = "Emergency stop triggered");
+    std::string emergency_stop_reason() const;
+
+    /// Poll backend for native hardware emergency hotkey (Ctrl+Shift+Q / Ctrl+Shift+G) (D4).
+    platform::EmergencyHotkeyAction poll_emergency_hotkey();
 
     /// Orderly shutdown: release all held input, shut down backend, transition to STOPPED.
     platform::Result<void> shutdown();
@@ -198,6 +202,7 @@ private:
     float        m_sensitivity       = 1.0f;
     bool         m_enabled           = false;  // Starts paused/disabled (§3)
     bool         m_emergency_stopped = false;
+    std::string  m_emergency_stop_reason;
     SessionState m_session_state     = SessionState::WAITING_FOR_SESSION;
     std::string  m_active_session_id;
     std::unordered_set<std::string> m_invalidated_sessions;

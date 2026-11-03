@@ -85,6 +85,8 @@ public:
             BackendCapability::HorizontalScroll,
             BackendCapability::KeyboardInput,
             BackendCapability::CursorPositionReadback,
+            BackendCapability::GlobalPhysicalInputMonitor,
+            BackendCapability::EmergencyHotkey,
             BackendCapability::MultiDisplayGeometry,
         };
     }
@@ -435,6 +437,35 @@ public:
         m_cursor_display = std::move(display_id);
     }
 
+    Result<CursorTelemetry> query_cursor_telemetry() override {
+        auto base = IInputBackend::query_cursor_telemetry();
+        if (base.is_error()) return base;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        base.value().physical_button_down = m_ext_physical_button_down;
+        base.value().physical_scroll      = m_ext_physical_scroll;
+        base.value().physical_key_down    = m_ext_physical_key_down;
+        return base;
+    }
+
+    void set_external_physical_input(bool button_down, bool scroll, bool key_down) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_ext_physical_button_down = button_down;
+        m_ext_physical_scroll      = scroll;
+        m_ext_physical_key_down    = key_down;
+    }
+
+    void trigger_fake_hotkey(EmergencyHotkeyAction action) noexcept {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_pending_hotkey = action;
+    }
+
+    EmergencyHotkeyAction poll_emergency_hotkey() noexcept override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        EmergencyHotkeyAction act = m_pending_hotkey;
+        m_pending_hotkey = EmergencyHotkeyAction::None;
+        return act;
+    }
+
     // ─── Inspection (test helpers) ────────────────────────────────────────
 
     std::vector<FakeCall> calls_snapshot() const {
@@ -511,6 +542,11 @@ private:
     int    m_release_all_count = 0;
     double m_last_scroll_h     = 0.0;
     double m_last_scroll_v     = 0.0;
+
+    bool                  m_ext_physical_button_down = false;
+    bool                  m_ext_physical_scroll      = false;
+    bool                  m_ext_physical_key_down    = false;
+    EmergencyHotkeyAction m_pending_hotkey           = EmergencyHotkeyAction::None;
 };
 
 } // namespace platform

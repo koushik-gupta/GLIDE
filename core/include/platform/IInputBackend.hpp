@@ -83,6 +83,12 @@ public:
     /// Orderly shutdown. Must call release_all() internally.
     virtual Result<void> shutdown() noexcept = 0;
 
+    /// Poll native hardware/OS state for emergency hotkeys (Ctrl+Shift+Q = EmergencyStop,
+    /// Ctrl+Shift+G = TogglePause) independent of Python, daemon, and UI (D4).
+    virtual EmergencyHotkeyAction poll_emergency_hotkey() noexcept {
+        return EmergencyHotkeyAction::None;
+    }
+
     // ─── Cursor query ─────────────────────────────────────────────────────
 
     /// Returns current cursor position in normalized coordinates on its display.

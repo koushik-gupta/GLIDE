@@ -121,6 +121,11 @@ int main(int argc, char* argv[]) {
 
     // ── 4. Main event loop ────────────────────────────────────────────────────
     while (g_running.load()) {
+        if (router.poll_emergency_hotkey() == gestureflow::platform::EmergencyHotkeyAction::EmergencyStop) {
+            std::cout << "[GestureFlow Engine] Native emergency stop triggered.\n";
+            g_running.store(false);
+            break;
+        }
 #if defined(_WIN32)
         MSG message{};
         while (PeekMessage(&message, nullptr, 0, 0, PM_REMOVE)) {

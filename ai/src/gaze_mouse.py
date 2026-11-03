@@ -159,6 +159,12 @@ class Win32Mouse:
         self.fy = float(pos[1])
         self.left_down = False
         self.right_down = False
+        self.last_button_ok = True
+        self.fail_button_down = False
+        self.fail_button_up = False
+        self.external_physical_button_down = False
+        self.external_physical_scroll = False
+        self.external_physical_key_down = False
 
     def refresh_metrics(self) -> None:
         if self.user32 is None:
@@ -254,6 +260,10 @@ class Win32Mouse:
         cx, cy = self._clamp(x, y)
         self.fx, self.fy = cx, cy
         ix, iy = int(round(cx)), int(round(cy))
+        if self.fail_button_down:
+            self.last_button_ok = False
+            return ix, iy
+        self.last_button_ok = True
         nx, ny = self._to_normalized_abs(ix, iy)
         btn_flag = MOUSEEVENTF_LEFTDOWN if button == "left" else MOUSEEVENTF_RIGHTDOWN
         if button == "left":
@@ -270,21 +280,40 @@ class Win32Mouse:
         )
         return ix, iy
 
-    def mouse_down(self, button: str = "left") -> None:
+    def mouse_down(self, button: str = "left") -> bool:
+        if self.fail_button_down:
+            self.last_button_ok = False
+            return False
+        self.last_button_ok = True
         if button == "left" and not self.left_down:
             self.left_down = True
             self._send_input(0, 0, MOUSEEVENTF_LEFTDOWN)
         elif button == "right" and not self.right_down:
             self.right_down = True
             self._send_input(0, 0, MOUSEEVENTF_RIGHTDOWN)
+        return True
 
-    def mouse_up(self, button: str = "left") -> None:
+    def mouse_up(self, button: str = "left") -> bool:
+        if self.fail_button_up:
+            self.last_button_ok = False
+            return False
+        self.last_button_ok = True
         if button == "left" and self.left_down:
             self.left_down = False
             self._send_input(0, 0, MOUSEEVENTF_LEFTUP)
         elif button == "right" and self.right_down:
             self.right_down = False
             self._send_input(0, 0, MOUSEEVENTF_RIGHTUP)
+        return True
+
+    def has_physical_input(self) -> Tuple[bool, str]:
+        if self.external_physical_button_down:
+            return (True, "physical_button")
+        if self.external_physical_scroll:
+            return (True, "physical_scroll")
+        if self.external_physical_key_down:
+            return (True, "physical_key")
+        return (False, "")
 
     def release_all(self) -> None:
         if self.left_down:
@@ -623,11 +652,16 @@ class HandController:
         return max(self.pinch_enter + 0.08, self.pinch_enter * 1.70)
 
     def suppress(self, t: float) -> None:
-        """Called every frame while in mouse-override; clears any latched click state (fixes C8)."""
+        """Called on pause, override, vision stall, or rejected button op; clears any latched click/drag/scroll state (C8, D5)."""
         self.active_button = None
         self.is_dragging = False
+        self._pinch_anchor_px = None
         self.pinch.button = None
         self.pinch.reset()
+        self._scroll_state = "NEUTRAL"
+        self._scroll_pose_since = None
+        self._scroll_lost_since = None
+        self._scroll_dir_prev = "NEUTRAL"
         self.armer.block(t, 0.25)
 
     def notify_gaze_jump(self, t: float, new_cursor_x: float, new_cursor_y: float) -> None:
@@ -1215,7 +1249,10 @@ class GazeExtractor:
         enable_winks: bool = False,
     ) -> None:
         self.calibrator = _PercentileCalibrator(screen_w=screen_w, screen_h=screen_h)
-        self.enable_winks = bool(enable_winks)
+        # Product safety invariant (D7): wink/blink-based clicking is strictly prohibited.
+        # Parameter is accepted only for signature compatibility and hard-locked to False.
+        _ = enable_winks
+        self.enable_winks: bool = False
         # Fixed open-eye EAR baselines (fit from calibration if available; see fit_ear_baseline)
         self._left_ear_open: float = 0.30
         self._right_ear_open: float = 0.30
@@ -1269,27 +1306,12 @@ class GazeExtractor:
         raw_rx = 0.5 * (l_along + r_along)
         raw_ry = 0.5 * (l_perp  + r_perp)
 
-        # Wink detection (right-eye only to avoid accidental bilateral blinks)
+        # Product safety invariant (D7): wink/blink clicking is prohibited.
+        # Unilateral or bilateral eyelid closure only gates noisy iris samples (any_closed -> is_blink=True)
+        # and never emits a click button.
+        _ = (both_closed, hand_active)
+        self._right_wink_since = None
         wink_btn: Optional[str] = None
-        if (
-            self.enable_winks
-            and not both_closed
-            and not hand_active
-            and (t - self._last_wink_fire_t) >= self.WINK_COOLDOWN_S
-        ):
-            right_wink_thresh = self.WINK_K * max(0.15, self._right_ear_open)
-            left_open_thresh  = self.WINK_OPEN_RATIO * max(0.15, self._left_ear_open)
-            if right_ear < right_wink_thresh and left_ear > left_open_thresh:
-                if self._right_wink_since is None:
-                    self._right_wink_since = t
-                elif (t - self._right_wink_since) >= self.WINK_HOLD_S:
-                    wink_btn = "right"
-                    self._last_wink_fire_t = t
-                    self._right_wink_since = None
-            else:
-                self._right_wink_since = None
-        else:
-            self._right_wink_since = None
 
         if any_closed:
             return GazeSample(
@@ -1355,6 +1377,16 @@ class GazeFixationDetector:
         self.bias_y: float = 0.0
         self.max_bias_px: float = 280.0
 
+        # Product safety invariant (D7): gaze-dwell-triggered pointer jumps or actions are prohibited.
+        # Gaze is used exclusively for smooth continuous pointer movement.
+        self.dwell_jumps_prohibited: bool = True
+        self._smooth_filter = OneEuroFilter2D(
+            fc_min=1.0, beta=2.4, d_cutoff=1.0, speed_floor=0.20
+        )
+        self.smooth_deadband_px: float = 16.0
+        self.smooth_max_step_px: float = 65.0
+        self.smooth_blend_alpha: float = 0.30
+
         self._samples: Deque[Tuple[float, float, float]] = deque()
         self._pending_spike: Optional[Tuple[float, float, float]] = None
         self._blink_holdoff_until: float = -1e9
@@ -1371,6 +1403,7 @@ class GazeFixationDetector:
     def reset(self) -> None:
         self._samples.clear()
         self._pending_spike = None
+        self._smooth_filter.reset()
 
     def notify_blink(self, t: float) -> None:
         self._blink_holdoff_until = max(self._blink_holdoff_until, float(t) + 0.120)
@@ -1562,7 +1595,50 @@ class GazeFixationDetector:
         self._last_stable_fixation = (t, mx, my, p85)
         self._last_stable_dur = stable_span
 
-        if inhibit_jump:
+        if inhibit_jump or self.dwell_jumps_prohibited:
             return None
 
-        return self.notify_jump_committed(mx, my)
+        return None
+
+    def smooth_step(
+        self,
+        t: float,
+        gaze_x: float,
+        gaze_y: float,
+        current_cursor: Tuple[float, float],
+        *,
+        is_blink: bool = False,
+        inhibit: bool = False,
+    ) -> Optional[Tuple[float, float]]:
+        """
+        Compute a smooth, bounded gaze pointer target without discrete dwell jumps (D7).
+        Returns None during blinks, post-blink hold-off, or when inhibited by hand activity.
+        """
+        t = float(t)
+        self._decay_bias(t)
+        if is_blink or not (math.isfinite(gaze_x) and math.isfinite(gaze_y)):
+            self.notify_blink(t)
+            return None
+        if t < self._blink_holdoff_until or inhibit:
+            return None
+
+        target_x = max(0.0, min(float(self.screen_w - 1), float(gaze_x) + self.bias_x))
+        target_y = max(0.0, min(float(self.screen_h - 1), float(gaze_y) + self.bias_y))
+
+        fx, fy, _ = self._smooth_filter.filter(target_x, target_y, t, palm_len=120.0)
+        cur_x, cur_y = float(current_cursor[0]), float(current_cursor[1])
+        dx = fx - cur_x
+        dy = fy - cur_y
+        dist = math.hypot(dx, dy)
+        if dist <= self.smooth_deadband_px:
+            return None
+
+        eff_dist = (dist - self.smooth_deadband_px) * self.smooth_blend_alpha
+        step = min(self.smooth_max_step_px, eff_dist)
+        if step < 0.5:
+            return None
+
+        nx = max(0.0, min(float(self.screen_w - 1), cur_x + (dx / dist) * step))
+        ny = max(0.0, min(float(self.screen_h - 1), cur_y + (dy / dist) * step))
+        self._ref_cursor_xy = (nx, ny)
+        return (nx, ny)

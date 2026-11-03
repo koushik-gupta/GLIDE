@@ -249,19 +249,46 @@ Result<void> InputRouter::on_watchdog_timeout(const std::string& session_id) {
     return rel;
 }
 
-Result<void> InputRouter::emergency_stop() {
+Result<void> InputRouter::emergency_stop(const std::string& reason) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     if (!m_active_session_id.empty()) {
         m_invalidated_sessions.insert(m_active_session_id);
         m_active_session_id.clear();
     }
-    m_emergency_stopped = true;
-    m_enabled           = false;
-    m_is_dragging       = false;
-    m_session_state     = SessionState::STOPPED;
+    m_emergency_stopped     = true;
+    m_emergency_stop_reason = reason.empty() ? "Emergency stop triggered" : reason;
+    m_enabled               = false;
+    m_is_dragging           = false;
+    m_session_state         = SessionState::STOPPED;
+    m_command_timestamps.clear();
     reset_safety_state();
+    std::cerr << "[InputRouter] EMERGENCY STOP: " << m_emergency_stop_reason << "\n";
     return release_all_locked();
+}
+
+std::string InputRouter::emergency_stop_reason() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_emergency_stop_reason;
+}
+
+EmergencyHotkeyAction InputRouter::poll_emergency_hotkey() {
+    EmergencyHotkeyAction act = EmergencyHotkeyAction::None;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_backend) return EmergencyHotkeyAction::None;
+        act = m_backend->poll_emergency_hotkey();
+    }
+    if (act == EmergencyHotkeyAction::EmergencyStop) {
+        emergency_stop("Native hardware emergency hotkey (Ctrl+Shift+Q)");
+    } else if (act == EmergencyHotkeyAction::TogglePause) {
+        if (session_state() == SessionState::SESSION_ACTIVE) {
+            pause_session();
+        } else if (session_state() == SessionState::SESSION_READY_PAUSED) {
+            resume_session();
+        }
+    }
+    return act;
 }
 
 Result<void> InputRouter::shutdown() {

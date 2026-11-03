@@ -274,27 +274,28 @@ class TestGazeExtractor:
         assert sample.wink_button is None, "Bilateral blink must not fire wink"
 
     def test_right_wink_requires_hold_before_firing(self):
-        """Right-eye wink only fires after WINK_HOLD_S seconds of sustained closure."""
-        # First set a baseline so the extractor has good open EAR
+        """D7 Safety Policy: Sustained right-eye or left-eye winks are prohibited and never fire wink_button."""
         lms_open = _make_face_landmarks(right_blink=False, left_blink=False)
         for _ in range(5):
             self.ge.extract(lms_open, t=0.0)
-        self.ge._right_ear_open = 0.27   # force a known baseline
+        self.ge._right_ear_open = 0.27
         self.ge._left_ear_open  = 0.27
 
         lms_wink = _make_face_landmarks(right_blink=True, left_blink=False)
-        # Feed only 1 frame — not long enough to hold
-        s = self.ge.extract(lms_wink, t=1.0, frame_w=640, frame_h=480)
-        assert s is None or s.wink_button is None, \
-            "Single-frame right wink should not fire immediately"
+        for i in range(40):
+            s = self.ge.extract(lms_wink, t=1.0 + i * 0.033, frame_w=640, frame_h=480)
+            assert s is None or s.wink_button is None, (
+                "Prohibited wink-click must never fire even after sustained closure (D7)"
+            )
 
     def test_wink_disabled_by_default(self):
-        ge_no_wink = GazeExtractor(screen_w=SW, screen_h=SH, enable_winks=False)
+        """D7 Safety Policy: enable_winks is hard-disabled even when enable_winks=True is requested."""
+        ge_forced = GazeExtractor(screen_w=SW, screen_h=SH, enable_winks=True)
+        assert ge_forced.enable_winks is False
         lms = _make_face_landmarks(right_blink=True, left_blink=False)
-        for _ in range(30):
-            sample = ge_no_wink.extract(lms, t=float(_ * 0.033), frame_w=640, frame_h=480)
-        assert sample is None or sample.wink_button is None, \
-            "Winks disabled: no wink_button should fire"
+        for i in range(30):
+            sample = ge_forced.extract(lms, t=float(i * 0.033), frame_w=640, frame_h=480)
+            assert sample is None or sample.wink_button is None
 
     def test_raw_rx_changes_with_iris_position(self):
         """raw_rx should be different when iris is left vs right."""
@@ -319,21 +320,30 @@ class TestGazeExtractor:
 class TestGazeFixationDetector:
 
     def test_single_fixation_fires_once_during_stable_stare(self):
-        """8 seconds of gaze noise around one point → exactly 1 jump."""
+        """D7 Safety Policy: Gaze dwell never triggers discrete teleport jumps; smooth_step moves smoothly."""
         rng = np.random.default_rng(12)
         det = GazeFixationDetector(dwell_ms=250, fixation_radius=110, jump_min_dist=145)
+        assert det.dwell_jumps_prohibited is True
         t = 0.0
         jumps = []
+        cur = (960.0, 540.0)
+        steps = 0
         for _ in range(240):   # 8 s @ 30 fps
             t += 1.0 / 30.0
-            gx = 1200.0 + float(rng.normal(0, 30.0))
-            gy =  600.0 + float(rng.normal(0, 30.0))
+            gx = 1200.0 + float(rng.normal(0, 15.0))
+            gy =  600.0 + float(rng.normal(0, 15.0))
             j = det.update(t, gx, gy)
             if j is not None:
                 jumps.append(j)
-        assert len(jumps) == 1, f"Expected 1 jump, got {len(jumps)}"
-        jx, jy = jumps[0]
-        assert math.hypot(jx - 1200.0, jy - 600.0) < 40.0
+            sm = det.smooth_step(t, gx, gy, cur)
+            if sm is not None:
+                step_dist = math.hypot(sm[0] - cur[0], sm[1] - cur[1])
+                assert step_dist <= det.smooth_max_step_px + 1e-5
+                cur = sm
+                steps += 1
+        assert len(jumps) == 0, "Dwell-triggered pointer jumps are prohibited (D7)"
+        assert steps > 5, "Smooth gaze tracking must move cursor progressively toward target"
+        assert math.hypot(cur[0] - 1200.0, cur[1] - 600.0) < 45.0
 
     def test_no_jump_below_min_dist(self):
         """Gaze that stays close to previous cursor should NOT jump."""

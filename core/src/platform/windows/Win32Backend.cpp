@@ -544,6 +544,7 @@ BackendCapabilities Win32Backend::capabilities() const {
         BackendCapability::HorizontalScroll,
         BackendCapability::KeyboardInput,
         BackendCapability::CursorPositionReadback,
+        BackendCapability::GlobalPhysicalInputMonitor,
         BackendCapability::EmergencyHotkey,
         BackendCapability::MultiDisplayGeometry,
     };
@@ -661,6 +662,9 @@ Result<void> Win32Backend::set_button(MouseButton button, bool down) {
     } else {
         m_buttons_down.erase(key);
     }
+    m_last_injected_button_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
     return Result<void>::ok();
 }
 
@@ -681,6 +685,9 @@ Result<void> Win32Backend::scroll(double horizontal, double vertical) {
         auto res = send_mouse_input(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<uint32_t>(data));
         if (res.is_error()) return res;
     }
+    m_last_injected_scroll_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
     return Result<void>::ok();
 }
 
@@ -725,6 +732,12 @@ Result<void> Win32Backend::send_key_input(uint16_t vk, bool key_up) {
 
 Result<void> Win32Backend::key_action(const KeyAction& action) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_injected_key_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    m_last_injected_key_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
 
     // Only forget a key after Windows confirms its KEYUP was injected. If release
     // fails, retain it in m_keys_down so release_all() can retry during cleanup.
@@ -996,6 +1009,77 @@ Result<PointerTarget> Win32Backend::get_cursor_position() {
         m_displays,
         vdesk
     );
+}
+
+Result<CursorTelemetry> Win32Backend::query_cursor_telemetry() {
+    auto base = IInputBackend::query_cursor_telemetry();
+    if (base.is_error()) return base;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+
+    if ((now_ms - m_last_injected_button_ms) >= 60) {
+        const bool phys_l = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) && (m_buttons_down.count(0) == 0);
+        const bool phys_r = ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) && (m_buttons_down.count(1) == 0);
+        const bool phys_m = ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) && (m_buttons_down.count(2) == 0);
+        base.value().physical_button_down = (phys_l || phys_r || phys_m);
+    }
+
+    if ((now_ms - m_last_injected_key_ms) >= 80) {
+        static constexpr uint16_t kWatchedVks[] = {
+            VK_BACK, VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE, VK_DELETE,
+            VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+            VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN,
+            VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12
+        };
+        for (uint16_t vk : kWatchedVks) {
+            if (((GetAsyncKeyState(vk) & 0x8000) != 0) && m_keys_down.count(vk) == 0) {
+                base.value().physical_key_down = true;
+                break;
+            }
+        }
+        if (!base.value().physical_key_down) {
+            for (uint16_t vk = 0x30; vk <= 0x5A; ++vk) {
+                if (((GetAsyncKeyState(vk) & 0x8000) != 0) && m_keys_down.count(vk) == 0) {
+                    base.value().physical_key_down = true;
+                    break;
+                }
+            }
+        }
+    }
+    return base;
+}
+
+EmergencyHotkeyAction Win32Backend::poll_emergency_hotkey() noexcept {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const bool ctrl_down =
+        ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) ||
+        ((GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0) ||
+        ((GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0);
+    const bool shift_down =
+        ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) ||
+        ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0) ||
+        ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0);
+
+    if (!ctrl_down || !shift_down) {
+        m_pause_hotkey_down = false;
+        return EmergencyHotkeyAction::None;
+    }
+
+    if (((GetAsyncKeyState('Q') & 0x8000) != 0) && m_keys_down.count('Q') == 0) {
+        return EmergencyHotkeyAction::EmergencyStop;
+    }
+    if (((GetAsyncKeyState('G') & 0x8000) != 0) && m_keys_down.count('G') == 0) {
+        if (!m_pause_hotkey_down) {
+            m_pause_hotkey_down = true;
+            return EmergencyHotkeyAction::TogglePause;
+        }
+    } else {
+        m_pause_hotkey_down = false;
+    }
+    return EmergencyHotkeyAction::None;
 }
 
 } // namespace windows

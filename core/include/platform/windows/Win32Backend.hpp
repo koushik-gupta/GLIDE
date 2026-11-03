@@ -56,6 +56,8 @@ public:
     Result<void> release_all() noexcept                    override;
     Result<void> shutdown()    noexcept                    override;
     Result<PointerTarget> get_cursor_position()            override;
+    Result<CursorTelemetry> query_cursor_telemetry()       override;
+    EmergencyHotkeyAction poll_emergency_hotkey() noexcept override;
 
 private:
     Result<void> send_mouse_input(uint32_t flags, int32_t dx = 0, int32_t dy = 0, uint32_t data = 0);
@@ -80,6 +82,10 @@ private:
 
     std::unordered_set<uint8_t>  m_buttons_down;   // MouseButton values
     std::unordered_set<uint16_t> m_keys_down;       // VK codes
+    int64_t                      m_last_injected_button_ms = 0;
+    int64_t                      m_last_injected_scroll_ms = 0;
+    int64_t                      m_last_injected_key_ms    = 0;
+    bool                         m_pause_hotkey_down       = false;
 };
 
 } // namespace windows

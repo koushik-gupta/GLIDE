@@ -25,6 +25,17 @@ class LandmarkPoint:
     visibility: float = 1.0
 
 
+class FrameStatus:
+    """Explicit camera & vision frame acquisition states (D1)."""
+    OK                      = "OK"
+    NO_FRAME_AVAILABLE      = "NO_FRAME_AVAILABLE"
+    INVALID_FRAME           = "INVALID_FRAME"
+    CAMERA_DISCONNECTED     = "CAMERA_DISCONNECTED"
+    CAMERA_READ_EXCEPTION   = "CAMERA_READ_EXCEPTION"
+    CAMERA_PROCESSING_STALL = "CAMERA_PROCESSING_STALL"
+    NO_HAND_DETECTED        = "NO_HAND_DETECTED"
+
+
 @dataclass
 class TrackerFrame:
     """Container for a single captured frame and its MediaPipe detections."""
@@ -38,6 +49,25 @@ class TrackerFrame:
     face_landmarks:  Optional[List[LandmarkPoint]] = None
     raw_hand_result: Any = field(default=None, repr=False)
     raw_face_result: Any = field(default=None, repr=False)
+    status:          str = FrameStatus.OK
+    error:           str = ""
+    age_s:           float = 0.0
+
+    @property
+    def is_usable(self) -> bool:
+        return (
+            self.status == FrameStatus.OK
+            and self.frame_w > 0
+            and self.frame_h > 0
+        )
+
+    @property
+    def detailed_state(self) -> str:
+        if self.status != FrameStatus.OK:
+            return self.status
+        if self.hand_landmarks is None or len(self.hand_landmarks) < 21:
+            return FrameStatus.NO_HAND_DETECTED
+        return FrameStatus.OK
 
 
 class HybridTracker:
@@ -196,25 +226,150 @@ class HybridTracker:
             raw_face_result=face_res,
         )
 
+    DISCONNECT_FAILURE_THRESHOLD = 5
+    RECONNECT_COOLDOWN_S = 0.25
+
+    def read_with_status(
+        self, run_face: bool = True, flip_horizontal: bool = True
+    ) -> TrackerFrame:
+        """
+        Acquire and process a camera frame, always returning a TrackerFrame with
+        an explicit `status` (OK, NO_FRAME_AVAILABLE, INVALID_FRAME,
+        CAMERA_DISCONNECTED, CAMERA_READ_EXCEPTION) so the caller never silently
+        skips safety/liveness handling on `None` (D1).
+        """
+        t_start = time.perf_counter()
+        if not hasattr(self, "_consecutive_failures"):
+            self._consecutive_failures = 0
+            self._last_reconnect_attempt_t = -1e9
+
+        if self.cap is None or not self.cap.isOpened():
+            if (t_start - self._last_reconnect_attempt_t) < self.RECONNECT_COOLDOWN_S:
+                return TrackerFrame(
+                    frame_bgr=None,
+                    frame_w=0,
+                    frame_h=0,
+                    capture_t=t_start,
+                    status=FrameStatus.CAMERA_DISCONNECTED,
+                    error="Camera disconnected; awaiting reconnect cooldown",
+                )
+            self._last_reconnect_attempt_t = t_start
+            try:
+                started = self.start()
+            except Exception as exc:
+                self._consecutive_failures += 1
+                return TrackerFrame(
+                    frame_bgr=None,
+                    frame_w=0,
+                    frame_h=0,
+                    capture_t=time.perf_counter(),
+                    status=FrameStatus.CAMERA_READ_EXCEPTION,
+                    error=f"Camera start exception: {exc}",
+                )
+            if not started:
+                self._consecutive_failures += 1
+                return TrackerFrame(
+                    frame_bgr=None,
+                    frame_w=0,
+                    frame_h=0,
+                    capture_t=time.perf_counter(),
+                    status=FrameStatus.CAMERA_DISCONNECTED,
+                    error="Camera device could not be opened",
+                )
+
+        assert self.cap is not None
+        try:
+            ok, frame = self.cap.read()
+        except Exception as exc:
+            self._consecutive_failures += 1
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+            return TrackerFrame(
+                frame_bgr=None,
+                frame_w=0,
+                frame_h=0,
+                capture_t=time.perf_counter(),
+                status=FrameStatus.CAMERA_READ_EXCEPTION,
+                error=f"Camera read exception: {exc}",
+            )
+
+        capture_t = time.perf_counter()
+        if not ok or frame is None:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.DISCONNECT_FAILURE_THRESHOLD:
+                try:
+                    self.cap.release()
+                except Exception:
+                    pass
+                self.cap = None
+                return TrackerFrame(
+                    frame_bgr=None,
+                    frame_w=0,
+                    frame_h=0,
+                    capture_t=capture_t,
+                    status=FrameStatus.CAMERA_DISCONNECTED,
+                    error=f"Camera disconnected after {self._consecutive_failures} consecutive empty reads",
+                )
+            return TrackerFrame(
+                frame_bgr=None,
+                frame_w=0,
+                frame_h=0,
+                capture_t=capture_t,
+                status=FrameStatus.NO_FRAME_AVAILABLE,
+                error="Camera returned no frame",
+            )
+
+        # Validate frame dimensions and buffer integrity (distinguish INVALID_FRAME)
+        shape = getattr(frame, "shape", None)
+        if (
+            shape is None
+            or len(shape) < 2
+            or int(shape[0]) <= 0
+            or int(shape[1]) <= 0
+            or getattr(frame, "size", 0) <= 0
+        ):
+            self._consecutive_failures += 1
+            return TrackerFrame(
+                frame_bgr=None,
+                frame_w=0,
+                frame_h=0,
+                capture_t=capture_t,
+                status=FrameStatus.INVALID_FRAME,
+                error=f"Invalid camera frame shape: {shape}",
+            )
+
+        try:
+            tf = self.process_image(
+                frame,
+                capture_t=capture_t,
+                run_face=run_face,
+                flip_horizontal=flip_horizontal,
+            )
+            tf.status = FrameStatus.OK
+            tf.age_s = max(0.0, time.perf_counter() - capture_t)
+            self._consecutive_failures = 0
+            return tf
+        except Exception as exc:
+            self._consecutive_failures += 1
+            return TrackerFrame(
+                frame_bgr=None,
+                frame_w=0,
+                frame_h=0,
+                capture_t=capture_t,
+                status=FrameStatus.CAMERA_READ_EXCEPTION,
+                error=f"Frame processing exception: {exc}",
+            )
+
     def read(
         self, run_face: bool = True, flip_horizontal: bool = True
     ) -> Optional[TrackerFrame]:
-        if self.cap is None or not self.cap.isOpened():
-            if not self.start():
-                return None
-
-        assert self.cap is not None
-        ok, frame = self.cap.read()
-        capture_t = time.perf_counter()
-        if not ok or frame is None:
+        tf = self.read_with_status(run_face=run_face, flip_horizontal=flip_horizontal)
+        if tf.status != FrameStatus.OK:
             return None
-
-        return self.process_image(
-            frame,
-            capture_t=capture_t,
-            run_face=run_face,
-            flip_horizontal=flip_horizontal,
-        )
+        return tf
 
 
 # Backwards-compatible alias if other modules import HandTracker

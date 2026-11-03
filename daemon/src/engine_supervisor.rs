@@ -1532,6 +1532,8 @@ impl EngineSupervisor {
             .args(extra_args)
             .current_dir(&self.paths.workspace_root)
             .env("GLIDE_IPC_ENDPOINT", &self.paths.ipc_endpoint)
+            .env("GLIDE_SUPERVISED", "1")
+            .env("GLIDE_SUPERVISOR_PID", std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1864,8 +1866,15 @@ impl EngineSupervisor {
             h.state = SupervisorState::ShuttingDown;
         }
 
-        // 1. Close worker stdin control pipe and wake any in-flight control requests
-        *self.worker_stdin.lock().unwrap() = None;
+        // 1. Notify the worker of orderly shutdown before closing its control pipe.
+        if let Some(mut stdin) = self.worker_stdin.lock().unwrap().take() {
+            let shutdown_req = concat!(
+                "GLIDE_CTRL_REQ {\"request_id\":\"supervisor-shutdown\",",
+                "\"action\":\"shutdown\",\"timeout_s\":0.25}\n"
+            );
+            let _ = stdin.write_all(shutdown_req.as_bytes());
+            let _ = stdin.flush();
+        }
         self.pending_ctrl_requests.lock().unwrap().clear();
 
         // 2. Take and stop Python worker FIRST so it stops sending input and releases its IPC session
