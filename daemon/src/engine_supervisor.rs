@@ -1047,13 +1047,96 @@ pub fn send_engine_control_command(endpoint: &str, cmd_type: &str) -> Result<Val
     send_engine_control_command_with_timeout(endpoint, cmd_type, Duration::from_millis(500))
 }
 
-/// Require a positive native acknowledgement before treating a supervisor
-/// lifecycle command as successful. A correlated error frame is not an ACK.
-fn validate_engine_control_ack(response: Value) -> Result<Value> {
-    let payload = response.get("payload").cloned().unwrap_or_else(|| json!({}));
+const MAX_UNIX_IPC_FRAME_BYTES: usize = 16 * 1024;
+
+/// Read one newline-terminated UTF-8 IPC frame without allowing an untrusted
+/// peer to grow the buffer indefinitely. The socket's read timeout supplies
+/// the time bound; this helper supplies the independent size bound.
+fn read_line_bounded<R: std::io::BufRead>(reader: &mut R) -> Result<String> {
+    let mut frame = Vec::with_capacity(1024);
+    loop {
+        let available = reader.fill_buf().context("Failed reading IPC response frame")?;
+        if available.is_empty() {
+            anyhow::bail!("EOF before newline-terminated IPC response frame");
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let count = newline.map_or(available.len(), |index| index + 1);
+        if frame.len() + count > MAX_UNIX_IPC_FRAME_BYTES + 1 {
+            anyhow::bail!("Unix IPC response exceeded maximum frame size");
+        }
+        frame.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if newline.is_some() {
+            frame.pop();
+            if frame.last() == Some(&b'\r') {
+                frame.pop();
+            }
+            return String::from_utf8(frame).context("Invalid UTF-8 in Unix IPC response");
+        }
+    }
+}
+
+/// Verify the common outer envelope before interpreting a response payload.
+fn validate_response_envelope(
+    response: &Value,
+    expected_session_id: &str,
+    expected_sequence: i64,
+) -> Result<&Value> {
+    if response.get("protocol_version").and_then(Value::as_i64) != Some(1) {
+        anyhow::bail!("IPC response has an unsupported or missing protocol_version");
+    }
+    if response.get("session_id").and_then(Value::as_str) != Some(expected_session_id) {
+        anyhow::bail!("IPC response session_id does not match the active request");
+    }
+    if response.get("sequence").and_then(Value::as_i64) != Some(expected_sequence) {
+        anyhow::bail!("IPC response sequence does not match the active request");
+    }
+    Ok(response.get("payload").unwrap_or(&Value::Null))
+}
+
+/// Require a fully correlated session.ready response, not merely a matching type.
+fn validate_session_ready(response: &Value, expected_session_id: &str, expected_sequence: i64) -> Result<()> {
+    let payload = validate_response_envelope(response, expected_session_id, expected_sequence)?;
+    if response.get("type").and_then(Value::as_str) != Some("session.ready") {
+        anyhow::bail!(
+            "Expected session.ready from engine, got '{}'",
+            response.get("type").and_then(Value::as_str).unwrap_or("")
+        );
+    }
+    if payload.get("protocol_version").and_then(Value::as_i64) != Some(1)
+        || payload.get("session_id").and_then(Value::as_str) != Some(expected_session_id)
+    {
+        anyhow::bail!("session.ready payload is not correlated with the active session");
+    }
+    if payload.get("ok").and_then(Value::as_bool) != Some(true)
+        || payload.get("status").and_then(Value::as_str) != Some("SUCCESS")
+    {
+        anyhow::bail!(
+            "Engine did not accept IPC session handshake: {}",
+            payload.get("error").and_then(Value::as_str).unwrap_or("no error detail")
+        );
+    }
+    Ok(())
+}
+
+/// Require a correlated positive native acknowledgement for a supervisor command.
+fn validate_engine_control_ack(
+    response: Value,
+    expected_session_id: &str,
+    expected_sequence: i64,
+    expected_request_type: &str,
+) -> Result<Value> {
+    let payload = validate_response_envelope(&response, expected_session_id, expected_sequence)?;
+    let response_type = response.get("type").and_then(Value::as_str).unwrap_or("");
+    if response_type != "ack" && response_type != "error" {
+        anyhow::bail!("Unexpected IPC control response type '{}'", response_type);
+    }
+    if payload.get("request_type").and_then(Value::as_str) != Some(expected_request_type) {
+        anyhow::bail!("IPC ACK request_type does not match the issued control command");
+    }
     let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
-    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(status == "SUCCESS");
-    if !ok || status != "SUCCESS" {
+    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if response_type != "ack" || !ok || status != "SUCCESS" {
         anyhow::bail!(
             "Native engine rejected supervisor control command (status={}, error={})",
             if status.is_empty() { "UNKNOWN" } else { status },
@@ -1097,25 +1180,29 @@ pub fn send_engine_control_command_with_timeout(
         if rem.is_zero() {
             anyhow::bail!("Timed out before Unix IPC handshake I/O");
         }
-        let _ = stream.set_read_timeout(Some(rem));
-        let _ = stream.set_write_timeout(Some(rem));
+        stream.set_read_timeout(Some(rem))
+            .context("Failed to apply Unix IPC handshake read timeout")?;
+        stream.set_write_timeout(Some(rem))
+            .context("Failed to apply Unix IPC handshake write timeout")?;
 
         writeln!(stream, "{}", hello)?;
         stream.flush()?;
 
         let mut reader = BufReader::new(stream.try_clone()?);
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
+        let ready_line = read_line_bounded(&mut reader)
             .context("Timed out or failed reading session.ready")?;
-        if n == 0 {
-            anyhow::bail!("EOF waiting for session.ready");
-        }
-        let ready_val: Value = serde_json::from_str(line.trim())?;
+        let ready_val: Value = serde_json::from_str(&ready_line)?;
         if ready_val.get("type").and_then(|v| v.as_str()) == Some("session.reject") {
             anyhow::bail!("Engine already has an active worker session");
         }
+        validate_session_ready(&ready_val, &session_id, 1)?;
 
+        let write_rem = deadline.saturating_duration_since(Instant::now());
+        if write_rem.is_zero() {
+            anyhow::bail!("Timed out before Unix IPC control command write");
+        }
+        stream.set_write_timeout(Some(write_rem))
+            .context("Failed to apply Unix IPC command write timeout")?;
         writeln!(stream, "{}", cmd)?;
         stream.flush()?;
 
@@ -1124,16 +1211,11 @@ pub fn send_engine_control_command_with_timeout(
             if rem_loop.is_zero() {
                 anyhow::bail!("Timed out waiting for control command response");
             }
-            let _ = stream.set_read_timeout(Some(rem_loop));
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                anyhow::bail!("EOF before control command response");
-            }
-            let v: Value = serde_json::from_str(line.trim())?;
-            if v.get("sequence").and_then(|s| s.as_i64()) == Some(2) {
-                return validate_engine_control_ack(v);
-            }
+            stream.set_read_timeout(Some(rem_loop))
+                .context("Failed to apply Unix IPC response read timeout")?;
+            let response_line = read_line_bounded(&mut reader)?;
+            let response: Value = serde_json::from_str(&response_line)?;
+            return validate_engine_control_ack(response, &session_id, 2, cmd_type);
         }
     }
 
@@ -1153,16 +1235,15 @@ pub fn send_engine_control_command_with_timeout(
         if ready_val.get("type").and_then(|v| v.as_str()) == Some("session.reject") {
             anyhow::bail!("Engine already has an active worker session");
         }
+        validate_session_ready(&ready_val, &session_id, 1)?;
 
         let cmd_bytes = format!("{}\n", cmd).into_bytes();
         win_pipe_io::write_all_bounded(&mut pipe, &cmd_bytes, deadline)?;
 
         loop {
             let resp_line = win_pipe_io::read_line_bounded(&mut pipe, &mut acc, deadline)?;
-            let v: Value = serde_json::from_str(resp_line.trim())?;
-            if v.get("sequence").and_then(|s| s.as_i64()) == Some(2) {
-                return validate_engine_control_ack(v);
-            }
+            let response: Value = serde_json::from_str(resp_line.trim())?;
+            return validate_engine_control_ack(response, &session_id, 2, cmd_type);
         }
     }
 }
@@ -1188,14 +1269,14 @@ fn try_single_ipc_probe_with_timeout(endpoint: &str, timeout: Duration) -> Resul
         if rem.is_zero() {
             anyhow::bail!("Timed out before Unix IPC handshake I/O");
         }
-        let _ = stream.set_read_timeout(Some(rem));
-        let _ = stream.set_write_timeout(Some(rem));
+        stream.set_read_timeout(Some(rem))
+            .context("Failed to apply Unix IPC probe read timeout")?;
+        stream.set_write_timeout(Some(rem))
+            .context("Failed to apply Unix IPC probe write timeout")?;
         writeln!(stream, "{}", hello)?;
         stream.flush()?;
         let mut reader = BufReader::new(stream);
-        let mut buf = String::new();
-        reader.read_line(&mut buf)?;
-        buf
+        read_line_bounded(&mut reader)?
     };
 
     #[cfg(windows)]
@@ -1215,10 +1296,7 @@ fn try_single_ipc_probe_with_timeout(endpoint: &str, timeout: Duration) -> Resul
     }
 
     let msg: Value = serde_json::from_str(line.trim()).context("Invalid JSON in handshake response")?;
-    let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if msg_type != "session.ready" {
-        anyhow::bail!("Expected session.ready from engine, got '{}'", msg_type);
-    }
+    validate_session_ready(&msg, &session_id, 1)?;
 
     let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
     let backend_name = payload
