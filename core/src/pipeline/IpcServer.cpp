@@ -857,7 +857,9 @@ void IpcServer::listen_loop() {
         if (!watchdog_fired && m_callbacks.on_disconnect) {
             m_callbacks.on_disconnect(session_id);
         }
-        FlushFileBuffers(pipe);
+        // Do not call FlushFileBuffers here: on a named pipe it can block until
+        // the client consumes every buffered byte. DisconnectNamedPipe safely
+        // discards any unread data and keeps client disconnect/shutdown bounded.
         DisconnectNamedPipe(pipe);
 
 #else // ── POSIX (Unix-domain socket) ─────────────────────────────────────────
