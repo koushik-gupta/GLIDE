@@ -1077,11 +1077,11 @@ fn read_line_bounded<R: std::io::BufRead>(reader: &mut R) -> Result<String> {
 }
 
 /// Verify the common outer envelope before interpreting a response payload.
-fn validate_response_envelope(
-    response: &Value,
+fn validate_response_envelope<'a>(
+    response: &'a Value,
     expected_session_id: &str,
     expected_sequence: i64,
-) -> Result<&Value> {
+) -> Result<&'a Value> {
     if response.get("protocol_version").and_then(Value::as_i64) != Some(1) {
         anyhow::bail!("IPC response has an unsupported or missing protocol_version");
     }
@@ -1091,7 +1091,11 @@ fn validate_response_envelope(
     if response.get("sequence").and_then(Value::as_i64) != Some(expected_sequence) {
         anyhow::bail!("IPC response sequence does not match the active request");
     }
-    Ok(response.get("payload").unwrap_or(&Value::Null))
+    let payload = response.get("payload").context("IPC response is missing payload")?;
+    if !payload.is_object() {
+        anyhow::bail!("IPC response payload must be a JSON object");
+    }
+    Ok(payload)
 }
 
 /// Require a fully correlated session.ready response, not merely a matching type.
@@ -2021,6 +2025,85 @@ mod tests {
         let res = probe_engine_ipc(&ep, Duration::from_millis(120));
         assert!(res.is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_session_ready_requires_correlated_envelope() {
+        let valid = json!({
+            "protocol_version": 1,
+            "session_id": "session-a",
+            "sequence": 1,
+            "type": "session.ready",
+            "payload": {
+                "protocol_version": 1,
+                "session_id": "session-a",
+                "ok": true,
+                "status": "SUCCESS"
+            }
+        });
+        assert!(validate_session_ready(&valid, "session-a", 1).is_ok());
+
+        let wrong_session = json!({
+            "protocol_version": 1,
+            "session_id": "session-b",
+            "sequence": 1,
+            "type": "session.ready",
+            "payload": {
+                "protocol_version": 1,
+                "session_id": "session-b",
+                "ok": true,
+                "status": "SUCCESS"
+            }
+        });
+        assert!(validate_session_ready(&wrong_session, "session-a", 1).is_err());
+
+        let wrong_sequence = json!({
+            "protocol_version": 1,
+            "session_id": "session-a",
+            "sequence": 9,
+            "type": "session.ready",
+            "payload": {
+                "protocol_version": 1,
+                "session_id": "session-a",
+                "ok": true,
+                "status": "SUCCESS"
+            }
+        });
+        assert!(validate_session_ready(&wrong_sequence, "session-a", 1).is_err());
+    }
+
+    #[test]
+    fn test_control_ack_requires_correlated_command() {
+        let valid = json!({
+            "protocol_version": 1,
+            "session_id": "session-a",
+            "sequence": 2,
+            "type": "ack",
+            "payload": {
+                "ok": true,
+                "status": "SUCCESS",
+                "request_type": "session.shutdown"
+            }
+        });
+        assert!(validate_engine_control_ack(valid.clone(), "session-a", 2, "session.shutdown").is_ok());
+        assert!(validate_engine_control_ack(valid.clone(), "session-b", 2, "session.shutdown").is_err());
+        assert!(validate_engine_control_ack(valid.clone(), "session-a", 3, "session.shutdown").is_err());
+        assert!(validate_engine_control_ack(valid, "session-a", 2, "input.release_all").is_err());
+    }
+
+    #[test]
+    fn test_bounded_unix_ipc_line_reader() {
+        use std::io::Cursor;
+
+        let mut valid = Cursor::new(b"{\\"ok\\":true}\\r\\n".to_vec());
+        assert_eq!(read_line_bounded(&mut valid).unwrap(), "{\\"ok\\":true}");
+
+        let oversized = vec![b'x'; MAX_UNIX_IPC_FRAME_BYTES + 2];
+        let mut oversized = Cursor::new(oversized);
+        assert!(read_line_bounded(&mut oversized).is_err());
+
+        let mut unterminated = Cursor::new(b"partial".to_vec());
+        assert!(read_line_bounded(&mut unterminated).is_err());
     }
 
     #[test]
