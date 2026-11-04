@@ -599,3 +599,11 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6    ← hand-control foundation
 ---
 
 *Document 09 of 11 — See [00_INDEX.md](./00_INDEX.md) for the full library*
+
+---
+
+## Argon D1–D7 Integration Milestone (2026-11-04)
+
+The runtime safety implementation has been integrated on `integrate/argon-runtime-safety-upload`, based on `feat/cross-platform-ipc-phase2`. The work covers vision-loop liveness (D1), supervisor-loss handling (D2), physical-input override (D3), native emergency stop (D4), pause synchronization (D5), non-blocking camera-thread IPC (D6), and prohibited wink/blink/dwell actions (D7).
+
+The Rust supervisor suite has a recorded result of 17 passing tests. D3/D4 C++ regression tests have been added but still require execution. The remaining C++, Python, subprocess and platform acceptance checks are merge gates, not completed milestones.
