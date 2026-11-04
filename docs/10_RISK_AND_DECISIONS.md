@@ -427,4 +427,16 @@ All items in Section 6 (Production Release Checklist) must be checked. There are
 
 The pre-existing ADR-008/009/010 decisions (update mechanism, logging framework, model registry) retain their original identifiers. This amendment does not mark the new modalities as implemented. See [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) for the accepted scope and implementation gates.
 
+---
 
+## D1–D7 Runtime Safety Mitigations and Remaining Risks (2026-11-04)
+
+- **Vision and camera failure (D1):** classify frame failures, reject stale frames, tie liveness heartbeats to processed frames, and require a safe recovery sequence.
+- **Supervisor loss (D2):** detect parent-process loss and control-channel EOF/errors; fail closed and release held input.
+- **Physical override (D3):** report physical button, scroll and key activity separately from GLIDE-injected events. Validate self-injection suppression and override arbitration.
+- **Emergency stop (D4):** poll native hotkeys independently of the Python worker; release held input, record the stop reason and reject later commands.
+- **Pause synchronization (D5):** treat native session state as authoritative and invalidate queued/in-flight input on pause transitions.
+- **Camera-thread IPC (D6):** avoid blocking frame processing on IPC acknowledgements; preserve command ordering and uncertain-delivery safety.
+- **Discrete gaze actions (D7):** keep wink/blink clicks and gaze-dwell jumps disabled; retain smooth continuous gaze movement.
+
+**Residual risk:** FakeBackend tests cannot establish physical OS behaviour. Native hotkey detection, permissions, physical-input telemetry, multi-monitor behaviour and fail-safe release must be checked on real supported platforms. D3/D4 C++ tests are added but not yet executed on this branch; do not describe them as passing.
