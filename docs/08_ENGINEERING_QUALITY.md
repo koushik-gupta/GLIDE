@@ -573,3 +573,18 @@ Add the following independent test areas to the existing Python/C++/Rust/UI qual
 
 Report measured gaze error/jitter/recovery, false and missed voice commands, one-shot action correctness, command latency and resource cost. Choose numerical thresholds from pilot baselines; do not fabricate pass status.
 
+---
+
+## Runtime Integration & Safety Hardening Status (2026-11-04)
+
+The integration branch contains the Argon D1–D7 runtime safety work. Validation must distinguish implementation from executed test evidence:
+
+| Area | Current evidence |
+|---|---|
+| Rust supervisor | Recorded local run: 17 passed, 0 failed. Formatting and Clippy were reported passing after fixes. |
+| C++ D3 physical-input telemetry | Test added to `core/tests/test_input_backend.cpp`; execution pending. |
+| C++ D4 emergency-stop lifecycle | Test added to `core/tests/test_input_backend.cpp`; execution pending. |
+| Python and C++/Python subprocess suites | Must be run against the final integration branch head. |
+| Native OS/hardware behaviour | Requires platform-specific manual acceptance; FakeBackend tests are not hardware validation. |
+
+Do not mark the complete integration verified until the outstanding suites pass. Numerical latency and memory claims require reproducible measurements and should not be copied into release documentation without evidence.
