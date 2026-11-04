@@ -60,3 +60,19 @@ GLIDE **explicitly marks native Linux Wayland as unsupported in Phase 2.2**:
 | **Python Unit & Mock IPC Protocol** | `ai/tests/test_ipc_integration.py` | `QUEUED` → `CANCELLED` (never transmitted), `SENT` → `DELIVERY_UNKNOWN`, late ack filtering, lost ack after `mouse_down`/`key_down` fail-closed quarantine & recovery, strict queue backpressure with concurrent producers & reserved release capacity, daemon-to-worker `GLIDE_CTRL_REQ`/`GLIDE_CTRL_RESP` bridge, multi-display cursor override. |
 | **Real C++ ↔ Python Subprocess IPC Integration** | `ai/tests/test_cpp_python_ipc.py` + `test_ipc_host` | 20-step end-to-end lifecycle over real OS socket/pipe, real C++ `DROP_NEXT_ACKS` lost-ack quarantine after `mouse_down` and `key_down` verifying `FakeBackend::release_all()`, active-session daemon-to-worker pause/resume routing, watchdog expiration, protocol framing attacks, and burst drag-termination safety stress. |
 | **Rust Supervisor & Daemon Tests** | `cargo test` (`daemon/src/engine_supervisor.rs`) | Collision-resistant session ID generation (2,000 rapid IDs), executable discovery, startup timeout orphan prevention, 8-thread concurrent `shutdown()` serialization via `Condvar`, daemon-to-worker `dispatch_control_action()` routing and mid-request worker crash handling, and bounded IPC timeout on stalled servers. |
+
+---
+
+## 5. D1–D7 Runtime Safety Validation Status (2026-11-04)
+
+| Safety area | Automated coverage | Current integration evidence |
+|---|---|---|
+| D1 — Vision-loop liveness | Python pipeline and IPC fault-injection tests | Integrated; full suite execution on final branch head pending. |
+| D2 — Supervisor loss | Rust lifecycle and process-control tests | Recorded Rust result: 17 passed, 0 failed. |
+| D3 — Physical-input override | FakeBackend telemetry and Python override tests | New C++ telemetry/self-injection test added; execution pending. |
+| D4 — Native emergency stop | Fake hotkey lifecycle and real IPC/process tests | New C++ pause/resume/stop lifecycle test added; execution pending. |
+| D5 — Pause synchronization | Python queue-purge, late-ack and gesture-state tests | Integrated; full suite execution on final branch head pending. |
+| D6 — Non-blocking IPC | Camera-thread latency and command-ordering tests | Integrated; full suite execution on final branch head pending. |
+| D7 — Wink/blink/dwell restrictions | Gaze and pipeline tests | Integrated; full suite execution on final branch head pending. |
+
+FakeBackend coverage is not evidence of physical hardware acceptance. Do not update assertion counts or mark suites CI-verified until the corresponding test executables have actually run and their output has been reviewed.
