@@ -201,15 +201,24 @@ struct PointerTarget {
 };
 
 struct CursorTelemetry {
-    std::string display_id       = "primary";
-    double      normalized_x     = 0.0;
-    double      normalized_y     = 0.0;
-    double      pixel_x          = 0.0;
-    double      pixel_y          = 0.0;
-    int64_t     timestamp_ms     = 0;
-    std::string coordinate_space = "normalized";
-    bool        fresh            = true;
-    int64_t     age_ms           = 0;
+    std::string display_id           = "primary";
+    double      normalized_x         = 0.0;
+    double      normalized_y         = 0.0;
+    double      pixel_x              = 0.0;
+    double      pixel_y              = 0.0;
+    int64_t     timestamp_ms         = 0;
+    std::string coordinate_space     = "normalized";
+    bool        fresh                = true;
+    int64_t     age_ms               = 0;
+    bool        physical_button_down = false;
+    bool        physical_scroll      = false;
+    bool        physical_key_down    = false;
+};
+
+enum class EmergencyHotkeyAction : uint8_t {
+    None          = 0,
+    TogglePause   = 1,  // Ctrl+Shift+G
+    EmergencyStop = 2,  // Ctrl+Shift+Q
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

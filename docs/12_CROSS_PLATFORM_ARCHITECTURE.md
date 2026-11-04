@@ -881,3 +881,15 @@ The architecture is based on the following upstream platform contracts. Re-check
 ---
 
 **Final architectural rule:** GLIDE's behaviour is shared; only its operating-system boundary changes. If a new feature requires a separate gesture implementation for Windows, macOS, and Linux, the platform boundary has leaked and the design should be revisited.
+
+---
+
+## Runtime safety ownership (D1–D7)
+
+The cross-platform safety boundary is split by responsibility:
+
+- Python owns frame-health classification, stale-frame handling, gesture/gaze arbitration, queued-command invalidation and non-blocking camera-thread client behaviour.
+- C++ owns authoritative session state, input release tracking, physical-input telemetry, native emergency-hotkey polling and rejection of commands after emergency stop.
+- Rust owns process supervision and fail-closed handling when the native engine, worker or supervisor lifecycle fails.
+
+The same safety contract should be exercised with deterministic fake-backend tests and real subprocess IPC tests. Platform-specific hotkey and physical-input behaviour still requires manual acceptance on Windows, macOS and supported Linux sessions.

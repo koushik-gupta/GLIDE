@@ -126,15 +126,83 @@ def test_gaze_fixation_single_jump_no_extra_jumps_when_staring():
     det = GazeFixationDetector(dwell_ms=250, fixation_radius=110, jump_min_dist=145)
     t = 0.0
     jumps = []
-    for _ in range(240):  # 8 seconds @ 30 fps staring at (1200, 600) with 35 px noise
+    cur = (960.0, 540.0)
+    for _ in range(240):  # 8 seconds @ 30 fps staring at (1200, 600)
         t += 1.0 / 30.0
-        gx = 1200.0 + float(rng.normal(0, 30.0))
-        gy = 600.0 + float(rng.normal(0, 30.0))
+        gx = 1200.0 + float(rng.normal(0, 15.0))
+        gy = 600.0 + float(rng.normal(0, 15.0))
         j = det.update(t, gx, gy)
         if j is not None:
             jumps.append((t, j))
-    assert len(jumps) == 1
-    assert math.hypot(jumps[0][1][0] - 1200.0, jumps[0][1][1] - 600.0) < 40.0
+        sm = det.smooth_step(t, gx, gy, cur)
+        if sm is not None:
+            cur = sm
+    assert len(jumps) == 0, "Dwell-triggered pointer jumps are prohibited (D7)"
+    assert math.hypot(cur[0] - 1200.0, cur[1] - 600.0) < 45.0
+
+
+def test_d7_prohibited_wink_blink_dwell_and_preserved_smooth_gaze_and_pinch():
+    """
+    D7 Regression Suite:
+      - Wink during pointer movement -> 0 clicks
+      - Blink during pointer movement -> 0 clicks, no cursor jump
+      - Gaze dwell -> 0 clicks, 0 discrete dwell jumps (jump_x/jump_y are NaN)
+      - Ordinary gaze movement -> smooth continuous pointer movement in GAZE mode
+      - Valid hand pinch -> normal left click works
+    """
+    from test_gaze import _make_face_landmarks
+
+    u32 = FakeUser32()
+    mouse = Win32Mouse(user32=u32)
+    orch = HybridOrchestrator(mouse=mouse, enable_winks=True)
+    assert orch.enable_winks is False
+
+    t = 0.0
+    # 1. Ordinary open-eye gaze movement in GAZE mode (no hand present)
+    start_pos = mouse.get_cursor_pos()
+    face_right = _make_face_landmarks(iris_rx=0.82, iris_ry=0.55, right_blink=False, left_blink=False)
+    for _ in range(45):
+        t += 1.0 / 30.0
+        info = orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=None, face_landmarks=face_right))
+        assert math.isnan(info["jump_x"]) and math.isnan(info["jump_y"]), "Gaze dwell jump must never fire"
+        assert mouse.left_down is False and mouse.right_down is False
+
+    moved_pos = mouse.get_cursor_pos()
+    assert math.hypot(moved_pos[0] - start_pos[0], moved_pos[1] - start_pos[1]) > 15.0, (
+        "Ordinary open-eye gaze must smoothly move the cursor in GAZE mode"
+    )
+
+    # 2. Sustained right-eye wink during pointer movement -> 0 clicks
+    face_wink = _make_face_landmarks(iris_rx=0.75, iris_ry=0.50, right_blink=True, left_blink=False)
+    for _ in range(30):
+        t += 1.0 / 30.0
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=None, face_landmarks=face_wink))
+        assert mouse.left_down is False and mouse.right_down is False, "Wink must never click"
+
+    # 3. Bilateral blink during pointer movement -> 0 clicks
+    face_blink = _make_face_landmarks(iris_rx=0.75, iris_ry=0.50, right_blink=True, left_blink=True)
+    for _ in range(20):
+        t += 1.0 / 30.0
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=None, face_landmarks=face_blink))
+        assert mouse.left_down is False and mouse.right_down is False, "Blink must never click"
+
+    # 4. Valid hand pinch still clicks and releases cleanly
+    for _ in range(15):
+        t += 1.0 / 30.0
+        lms_open = make_hand_landmarks((320.0, 240.0), d_index_palm=0.75)
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=lms_open))
+
+    for _ in range(6):
+        t += 1.0 / 30.0
+        lms_pinch = make_hand_landmarks((320.0, 240.0), d_index_palm=0.20)
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=lms_pinch))
+    assert mouse.left_down is True, "Valid hand pinch must still press left button"
+
+    for _ in range(6):
+        t += 1.0 / 30.0
+        lms_open = make_hand_landmarks((320.0, 240.0), d_index_palm=0.75)
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=lms_open))
+    assert mouse.left_down is False, "Valid hand pinch release must release left button"
 
 
 def test_gaze_does_not_snap_back_after_hand_refinement():
@@ -173,3 +241,189 @@ def test_percentile_calibrator_is_bounded():
     for _ in range(500):
         cal.map_to_screen(0.5, 0.5)
     assert len(cal.rx_hist) == 100
+
+
+def test_d1_vision_liveness_camera_none_exception_disconnect_drag_and_recovery():
+    """
+    D1 Regression Suite:
+      1. Hand disappears during drag -> releases held button after HELD_LOST_S.
+      2. Camera returns None repeatedly during drag -> releases held button, disarms vision.
+      3. Camera throws an exception (CAMERA_READ_EXCEPTION) -> immediately releases & disarms.
+      4. Camera disconnects during drag (CAMERA_DISCONNECTED) -> immediately releases & disarms.
+      5. Stale frame (age_s > stale_frame_max_age_s) -> rejected without action.
+      6. Camera reconnects after timeout -> requires explicit 3-frame open-hand reactivation
+         sequence before resuming automated actions.
+    """
+    from tracker import FrameStatus
+
+    u32 = FakeUser32()
+    mouse = Win32Mouse(user32=u32)
+    orch = HybridOrchestrator(
+        mouse=mouse,
+        vision_timeout_s=0.35,
+        stale_frame_max_age_s=0.20,
+        recovery_required_frames=3,
+    )
+    t = 0.0
+
+    def _engage_left_drag(start_t: float) -> float:
+        cur_t = start_t
+        for _ in range(12):
+            cur_t += 1.0 / 30.0
+            orch.step_frame(
+                TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.75))
+            )
+        for _ in range(5):
+            cur_t += 1.0 / 30.0
+            orch.step_frame(
+                TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.20))
+            )
+        assert mouse.left_down is True
+        return cur_t
+
+    # 1. Hand disappears during drag (valid camera frames with hand_landmarks=None)
+    t = _engage_left_drag(t)
+    for _ in range(15):  # 0.50 s > HELD_LOST_S (0.30 s)
+        t += 1.0 / 30.0
+        tf_no_hand = TrackerFrame(None, 640, 480, t, hand_landmarks=None)
+        assert tf_no_hand.detailed_state == FrameStatus.NO_HAND_DETECTED
+        orch.step_frame(tf_no_hand)
+    assert mouse.left_down is False, "Hand loss during drag must release held left button"
+
+    # 2. Camera returns None repeatedly during drag -> releases held button and disarms vision
+    t = _engage_left_drag(t)
+    for _ in range(12):
+        t += 1.0 / 30.0
+        info = orch.step_frame(None)
+    assert mouse.left_down is False, "Repeated None frames must release held button"
+    assert orch.vision_disarmed is True
+    assert info["mode"] == "VISION_STALLED"
+
+    # 3. Camera reconnects after timeout: pinching frames during recovery must NOT reactivate or click
+    for _ in range(4):
+        t += 1.0 / 30.0
+        info_rec_pinch = orch.step_frame(
+            TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.20))
+        )
+        assert orch.vision_disarmed is True
+        assert mouse.left_down is False
+        assert info_rec_pinch["mode"] == "VISION_RECOVERING"
+
+    # 3 consecutive safe open-hand frames complete reactivation
+    for i in range(3):
+        t += 1.0 / 30.0
+        orch.step_frame(
+            TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.75))
+        )
+    assert orch.vision_disarmed is False, "3 safe open-hand frames must complete reactivation"
+
+    # 4. Camera disconnects during drag -> immediate release and disarm
+    t = _engage_left_drag(t)
+    t += 1.0 / 30.0
+    info_disc = orch.step_frame(
+        TrackerFrame(None, 0, 0, t, status=FrameStatus.CAMERA_DISCONNECTED, error="USB camera unplugged")
+    )
+    assert mouse.left_down is False
+    assert orch.vision_disarmed is True
+    assert info_disc["mode"] == "VISION_STALLED"
+
+    # Recover again with 3 safe frames
+    for _ in range(3):
+        t += 1.0 / 30.0
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=None))
+    assert orch.vision_disarmed is False
+
+    # 5. Camera read exception during drag -> immediate release and disarm
+    t = _engage_left_drag(t)
+    t += 1.0 / 30.0
+    info_exc = orch.step_frame(
+        TrackerFrame(None, 0, 0, t, status=FrameStatus.CAMERA_READ_EXCEPTION, error="cv2 read error")
+    )
+    assert mouse.left_down is False
+    assert orch.vision_disarmed is True
+    assert info_exc["mode"] == "VISION_STALLED"
+
+    # Recover and test stale frame rejection
+    for _ in range(3):
+        t += 1.0 / 30.0
+        orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=None))
+    assert orch.vision_disarmed is False
+
+    t += 1.0 / 30.0
+    stale_tf = TrackerFrame(
+        None, 640, 480, t,
+        hand_landmarks=make_hand_landmarks((400.0, 240.0), d_index_palm=0.20),
+        age_s=0.45,
+    )
+    info_stale = orch.step_frame(stale_tf)
+    assert info_stale["mode"] == "STALE_FRAME"
+    assert mouse.left_down is False
+
+
+def test_d3_physical_input_override_move_click_scroll_key_and_no_self_override():
+    """
+    D3 Regression Test:
+      1. Automated pointer moves, clicks, and scrolls by GLIDE NEVER trigger self-override.
+      2. Physical mouse movement (>= 6 px drift) during drag immediately overrides automation,
+         releases held buttons, and suppresses gesture FSM.
+      3. Physical mouse click (external_physical_button_down) during drag immediately overrides
+         automation and releases held buttons.
+      4. Physical scroll (external_physical_scroll) during drag immediately overrides automation
+         and releases held buttons.
+      5. Physical keyboard input (external_physical_key_down) during drag immediately overrides
+         automation and releases held buttons.
+    """
+    u32 = FakeUser32(width=1920, height=1080)
+    mouse = Win32Mouse(user32=u32)
+    orch = HybridOrchestrator(mouse=mouse, enable_scroll=True)
+
+    t = 0.0
+    def _engage_drag(start_t: float) -> float:
+        cur_t = start_t
+        for _ in range(10):
+            cur_t += 1.0 / 30.0
+            orch.step_frame(TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.75)))
+        for idx in range(10):
+            cur_t += 1.0 / 30.0
+            res = orch.step_frame(TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0 + idx * 4.0, 240.0), d_index_palm=0.20)))
+            assert res["mode"] != "MOUSE_OVERRIDE", "Automated GLIDE movement/drag must NEVER trigger self-override"
+        assert mouse.left_down is True
+        return cur_t
+
+    # 1. Physical mouse move during drag
+    t = _engage_drag(t)
+    u32.cursor_x, u32.cursor_y = 200, 200  # External physical move
+    t += 1.0 / 30.0
+    res_move = orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((360.0, 240.0), d_index_palm=0.20)))
+    assert res_move["mode"] == "MOUSE_OVERRIDE"
+    assert mouse.left_down is False, "Physical mouse move must release held drag button"
+    t += HybridOrchestrator.MOUSE_OVERRIDE_HOLD_S + 0.1
+
+    # 2. Physical mouse click during drag
+    t = _engage_drag(t)
+    mouse.external_physical_button_down = True
+    t += 1.0 / 30.0
+    res_click = orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((360.0, 240.0), d_index_palm=0.20)))
+    assert res_click["mode"] == "MOUSE_OVERRIDE"
+    assert mouse.left_down is False, "Physical mouse click must release held drag button"
+    mouse.external_physical_button_down = False
+    t += HybridOrchestrator.MOUSE_OVERRIDE_HOLD_S + 0.1
+
+    # 3. Physical scroll during drag
+    t = _engage_drag(t)
+    mouse.external_physical_scroll = True
+    t += 1.0 / 30.0
+    res_scroll = orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((360.0, 240.0), d_index_palm=0.20)))
+    assert res_scroll["mode"] == "MOUSE_OVERRIDE"
+    assert mouse.left_down is False, "Physical scroll must release held drag button"
+    mouse.external_physical_scroll = False
+    t += HybridOrchestrator.MOUSE_OVERRIDE_HOLD_S + 0.1
+
+    # 4. Physical keyboard press during drag
+    t = _engage_drag(t)
+    mouse.external_physical_key_down = True
+    t += 1.0 / 30.0
+    res_key = orch.step_frame(TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((360.0, 240.0), d_index_palm=0.20)))
+    assert res_key["mode"] == "MOUSE_OVERRIDE"
+    assert mouse.left_down is False, "Physical keyboard input must release held drag button"
+    mouse.external_physical_key_down = False

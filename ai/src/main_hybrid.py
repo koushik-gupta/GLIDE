@@ -5,12 +5,46 @@ import argparse
 import atexit
 import csv
 import math
+import os
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+
+def is_process_alive(pid: int) -> bool:
+    """Cross-platform check whether a supervisor process PID is still alive (D2)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            WAIT_OBJECT_0 = 0
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                rc = k32.WaitForSingleObject(h, 0)
+                return rc != WAIT_OBJECT_0
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
@@ -30,7 +64,7 @@ from input_client import (  # noqa: E402
     handle_daemon_control_line,
 )
 from gestures import StageTimer  # noqa: E402
-from tracker import HybridTracker, TrackerFrame  # noqa: E402
+from tracker import FrameStatus, HybridTracker, TrackerFrame  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -66,14 +100,19 @@ class _VisionOnlyMouseAdapter:
     def move_by(self, dx: float, dy: float) -> Tuple[int, int]:
         return self.move_to(self._x + dx, self._y + dy)
 
+    last_button_ok: bool = True
+
     def press_at(self, _button: str, x_px: float, y_px: float) -> Tuple[int, int]:
+        self.last_button_ok = True
         return self.move_to(x_px, y_px)
 
-    def mouse_down(self, _button: str) -> None:
-        pass
+    def mouse_down(self, _button: str) -> bool:
+        self.last_button_ok = True
+        return True
 
-    def mouse_up(self, _button: str) -> None:
-        pass
+    def mouse_up(self, _button: str) -> bool:
+        self.last_button_ok = True
+        return True
 
     def scroll_units(self, _ticks: int) -> None:
         pass
@@ -141,6 +180,7 @@ class IpcMouseAdapter:
         self._cur_y_px: int = 0
         self._last_automated_move_t: float = -1e9
         self._last_cursor_poll_t: float = -1e9
+        self.last_button_ok: bool = True
 
         self.refresh_displays()
         if self._geometry_valid:
@@ -259,17 +299,38 @@ class IpcMouseAdapter:
             return (self._cur_x_px, self._cur_y_px)
         return self.move_to(self._cur_x_px + dx, self._cur_y_px + dy)
 
+    @property
+    def is_paused(self) -> bool:
+        return self._client.paused
+
+    @property
+    def pause_epoch(self) -> int:
+        return self._client.pause_epoch
+
+    @property
+    def session_id(self) -> str:
+        return self._client.session_id
+
+    @property
+    def session_state(self) -> str:
+        return self._client.session_state
+
     def press_at(self, button: str, x_px: float, y_px: float) -> Tuple[int, int]:
-        """Move to (x_px, y_px) and press button down."""
+        """Move to (x_px, y_px) and press button down; records truthful outcome in last_button_ok (D5)."""
         pos = self.move_to(x_px, y_px)
-        self._client.set_button(self._map_button(button), True, wait=True)
+        ok = self._client.set_button(self._map_button(button), True, wait=True)
+        self.last_button_ok = bool(ok)
         return pos
 
-    def mouse_down(self, button: str) -> None:
-        self._client.set_button(self._map_button(button), True, wait=True)
+    def mouse_down(self, button: str) -> bool:
+        ok = self._client.set_button(self._map_button(button), True, wait=True)
+        self.last_button_ok = bool(ok)
+        return bool(ok)
 
-    def mouse_up(self, button: str) -> None:
-        self._client.set_button(self._map_button(button), False, wait=True)
+    def mouse_up(self, button: str) -> bool:
+        ok = self._client.set_button(self._map_button(button), False, wait=True)
+        self.last_button_ok = bool(ok)
+        return bool(ok)
 
     def scroll_units(self, ticks: int) -> None:
         if ticks == 0:
@@ -284,9 +345,26 @@ class IpcMouseAdapter:
         elif act in ("RIGHT", "SWIPE_RIGHT", "BROWSER_FORWARD"):
             self._client.key_chord("Right", ["Alt"], wait=False)
 
+    def has_physical_input(self) -> Tuple[bool, str]:
+        """
+        Return (True, reason) if the latest native cursor telemetry reports external
+        physical mouse click, physical scroll, or physical key press (D3).
+        """
+        info = self._client.last_cursor
+        if info is not None and info.ok:
+            if info.physical_button_down:
+                return (True, "physical_button")
+            if info.physical_scroll:
+                return (True, "physical_scroll")
+            if info.physical_key_down:
+                return (True, "physical_key")
+        return (False, "")
+
     def get_cursor_pos(self) -> Tuple[int, int]:
         """
         Return current OS cursor position in pixels using bounded-rate IPC telemetry.
+        In production camera-thread mode (wait_for_move_ack=False and cursor_poll_interval_s > 0),
+        uses non-blocking O(1) cached telemetry with coalesced background cursor.query refresh (D6).
         """
         if not self._client.connected or not self.has_valid_geometry:
             return (self._cur_x_px, self._cur_y_px)
@@ -296,12 +374,18 @@ class IpcMouseAdapter:
             return (self._cur_x_px, self._cur_y_px)
 
         now = time.monotonic()
-        # Avoid querying immediately during the brief automated-move settle window
+        sync_wait = self._wait_for_move_ack or (self._cursor_poll_interval_s <= 0.0)
+        info = self._client.query_cursor(
+            max_age_s=self._cursor_poll_interval_s,
+            wait=sync_wait,
+            timeout=0.1,
+        )
+        self._last_cursor_poll_t = now
+
+        # Avoid treating minor OS cursor rounding during the automated-move settle window as drift
         if (now - self._last_automated_move_t) < self.AUTOMATED_MOVE_GRACE_S:
             return (self._cur_x_px, self._cur_y_px)
 
-        info = self._client.query_cursor(max_age_s=self._cursor_poll_interval_s, timeout=0.1)
-        self._last_cursor_poll_t = now
         if info is not None:
             px_pos = self._cursor_info_to_pixels(info)
             if px_pos is not None:
@@ -309,9 +393,14 @@ class IpcMouseAdapter:
         return (self._cur_x_px, self._cur_y_px)
 
     def sync_from_os(self) -> Tuple[int, int]:
-        """Force a fresh OS cursor query and synchronize internal cursor coordinates."""
+        """Synchronize internal cursor coordinates from OS cursor telemetry."""
         if self._client.connected and self.has_valid_geometry:
-            info = self._client.query_cursor(max_age_s=0.0, timeout=0.2)
+            sync_wait = (
+                self._wait_for_move_ack
+                or (self._cursor_poll_interval_s <= 0.0)
+                or (self._client.last_cursor is None)
+            )
+            info = self._client.query_cursor(max_age_s=0.0, wait=sync_wait, timeout=0.2)
             if info is not None:
                 px_pos = self._cursor_info_to_pixels(info)
                 if px_pos is not None:
@@ -327,6 +416,9 @@ class IpcMouseAdapter:
 
     def release_all(self) -> None:
         self._client.release_all(wait=True)
+
+    def notify_vision_frame_processed(self) -> None:
+        self._client.notify_vision_frame_processed()
 
     @staticmethod
     def _map_button(button: str) -> "_IpcButton":
@@ -352,6 +444,9 @@ class HybridOrchestrator:
     MOUSE_OVERRIDE_PX = 6.0
     MOUSE_OVERRIDE_HOLD_S = 0.75
     WINK_CLICK_HOLD_S = 0.040
+    VISION_LIVENESS_TIMEOUT_S = 0.50
+    STALE_FRAME_MAX_AGE_S = 0.25
+    VISION_RECOVERY_FRAMES = 3
 
     def __init__(
         self,
@@ -371,6 +466,10 @@ class HybridOrchestrator:
         invert_swipe: bool = False,
         enable_scroll: bool = True,
         enable_swipe: bool = False,
+        vision_timeout_s: float = VISION_LIVENESS_TIMEOUT_S,
+        stale_frame_max_age_s: float = STALE_FRAME_MAX_AGE_S,
+        recovery_required_frames: int = VISION_RECOVERY_FRAMES,
+        supervisor_pid: Optional[int] = None,
         trace_path: Optional[str] = None,
     ) -> None:
         self.vision_only = bool(vision_only)
@@ -408,8 +507,10 @@ class HybridOrchestrator:
             enable_scroll=enable_scroll,
             enable_swipe=enable_swipe,
         )
+        # Product safety invariant (D7): wink/blink clicking is strictly prohibited.
+        _ = enable_winks
         self.gaze_extractor = GazeExtractor(
-            screen_w=sw, screen_h=sh, enable_winks=enable_winks,
+            screen_w=sw, screen_h=sh, enable_winks=False,
         )
         self.gaze_detector = GazeFixationDetector(
             screen_w=sw,
@@ -420,15 +521,45 @@ class HybridOrchestrator:
             enable_bias_learning=enable_gaze_bias,
         )
 
-        self.enable_winks = bool(enable_winks)
+        self.enable_winks = False
         self._expected_cursor: Tuple[int, int] = self.mouse.sync_from_os()
         self.gaze_detector.notify_external_cursor_move(
             self._expected_cursor[0], self._expected_cursor[1]
         )
 
+        self.vision_timeout_s: float = max(0.10, float(vision_timeout_s))
+        self.stale_frame_max_age_s: float = max(0.05, float(stale_frame_max_age_s))
+        self.recovery_required_frames: int = max(1, int(recovery_required_frames))
+
         self._mouse_override_until: float = -1e9
         self._in_override_paused: bool = False
         self._external_ui_paused: bool = False
+        self._native_paused_latch: bool = False
+        self._last_known_pause_epoch: int = getattr(self.mouse, "pause_epoch", 0)
+        self._last_known_session_id: str = getattr(self.mouse, "session_id", "")
+        self._was_active_last_frame: bool = False
+
+        client_obj = getattr(self.mouse, "client", None)
+        if client_obj is not None and hasattr(client_obj, "register_state_listener"):
+            client_obj.register_state_listener(self._on_native_state_changed)
+        self._vision_disarmed: bool = False
+        self._vision_stall_reason: str = ""
+        self._recovery_valid_frames: int = 0
+        self._consecutive_camera_failures: int = 0
+        self._last_valid_frame_t: Optional[float] = None
+
+        # Supervisor-loss fail-closed tracking (D2)
+        env_sup_pid = os.environ.get("GLIDE_SUPERVISOR_PID", "").strip()
+        if supervisor_pid is not None:
+            self.supervisor_pid: Optional[int] = int(supervisor_pid)
+        elif env_sup_pid.isdigit():
+            self.supervisor_pid = int(env_sup_pid)
+        else:
+            self.supervisor_pid = None
+        self._initial_ppid: int = os.getppid() if hasattr(os, "getppid") else -1
+        self._supervisor_lost: bool = False
+        self._supervisor_loss_reason: str = ""
+        self._normal_shutdown: bool = False
         self._pending_wink_release: Optional[Tuple[float, str]] = None
         self._last_t: Optional[float] = None
         self._last_nav_banner: Tuple[float, str] = (-1e9, "")
@@ -464,12 +595,35 @@ class HybridOrchestrator:
                 ]
             )
 
+    def _on_native_state_changed(self, session_state: str, paused: bool) -> None:
+        """Callback invoked when the authoritative native C++ SessionState changes (D5)."""
+        t_now = self._last_t if self._last_t is not None else time.perf_counter()
+        if paused or session_state != "SESSION_ACTIVE":
+            self.hand.suppress(t_now)
+            self.gaze_detector.reset()
+            self._pending_wink_release = None
+            if not self._in_override_paused and not self._vision_disarmed:
+                self._native_paused_latch = True
+        else:
+            self._native_paused_latch = False
+            self._external_ui_paused = False
+
     def set_external_pause(self, paused: bool) -> None:
-        """Record explicit user/daemon pause or resume so camera frames respect it."""
+        """Record explicit user/daemon pause or resume so camera frames respect it (D5)."""
+        t_now = self._last_t if self._last_t is not None else time.perf_counter()
         self._external_ui_paused = bool(paused)
         if paused:
+            self._native_paused_latch = True
             self._pending_wink_release = None
+            self.hand.suppress(t_now)
+            self.gaze_detector.reset()
+            self.mouse.release_all()
+            if hasattr(self.mouse, "pause"):
+                self.mouse.pause()
         else:
+            self._native_paused_latch = False
+            if not self._in_override_paused and not self._vision_disarmed and hasattr(self.mouse, "resume"):
+                self.mouse.resume()
             self._expected_cursor = self.mouse.sync_from_os()
             self.gaze_detector.notify_external_cursor_move(
                 self._expected_cursor[0], self._expected_cursor[1]
@@ -482,39 +636,320 @@ class HybridOrchestrator:
             self._trace_file.close()
             self._trace_file = None
 
-    def step_frame(self, tf: TrackerFrame) -> dict:
-        t = float(tf.capture_t)
+    @property
+    def vision_disarmed(self) -> bool:
+        return self._vision_disarmed
+
+    @property
+    def supervisor_lost(self) -> bool:
+        if self._supervisor_lost:
+            return True
+        client = getattr(self.mouse, "client", None)
+        if client is not None and getattr(client, "supervisor_lost", False):
+            self._supervisor_lost = True
+            self._supervisor_loss_reason = getattr(client, "supervisor_loss_reason", "IPC client supervisor lost")
+            return True
+        return False
+
+    @property
+    def supervisor_loss_reason(self) -> str:
+        return self._supervisor_loss_reason
+
+    @property
+    def normal_shutdown_requested(self) -> bool:
+        return self._normal_shutdown
+
+    def mark_normal_shutdown(self) -> None:
+        self._normal_shutdown = True
+        client = getattr(self.mouse, "client", None)
+        if client is not None and hasattr(client, "mark_normal_shutdown"):
+            client.mark_normal_shutdown()
+
+    def trigger_supervisor_loss(self, reason: str = "Supervisor terminated unexpectedly") -> None:
+        """
+        Fail-closed transition on supervisor loss (D2):
+          - Stops issuing new input commands.
+          - Releases all held inputs and pauses/disconnects the native IPC session.
+          - Resets gesture FSM state so no drag or click remains active.
+        """
+        if self._normal_shutdown or self._supervisor_lost:
+            return
+        self._supervisor_lost = True
+        self._supervisor_loss_reason = reason
+        self._vision_disarmed = True
+        t_now = self._last_t if self._last_t is not None else time.perf_counter()
+        self.hand.suppress(t_now)
+        self.gaze_detector.reset()
+        try:
+            self.mouse.release_all()
+        except Exception:
+            pass
+        if hasattr(self.mouse, "pause"):
+            try:
+                self.mouse.pause()
+            except Exception:
+                pass
+        client = getattr(self.mouse, "client", None)
+        if client is not None and hasattr(client, "trigger_supervisor_loss"):
+            client.trigger_supervisor_loss(reason)
+
+    def check_supervisor_alive(self) -> bool:
+        """Verify supervisor process liveness; triggers fail-closed state if supervisor died (D2)."""
+        if self._normal_shutdown:
+            return True
+        if self.supervisor_lost:
+            return False
+        if self.supervisor_pid is not None:
+            if (
+                self.supervisor_pid == self._initial_ppid
+                and hasattr(os, "getppid")
+                and os.getppid() != self._initial_ppid
+            ):
+                self.trigger_supervisor_loss(
+                    f"Parent supervisor PID changed from {self._initial_ppid} to {os.getppid()}"
+                )
+                return False
+            if not is_process_alive(self.supervisor_pid):
+                self.trigger_supervisor_loss(
+                    f"Supervisor process PID={self.supervisor_pid} is no longer alive"
+                )
+                return False
+        return True
+
+    @property
+    def consecutive_camera_failures(self) -> int:
+        return self._consecutive_camera_failures
+
+    def _disarm_vision_and_release(self, t: float, reason: str) -> None:
+        """
+        Fail-safe vision liveness action (D1):
+          1. Releases all held injected buttons and keys.
+          2. Pauses/disarms automated input on the native engine.
+          3. Resets the hand/pinch gesture FSM so no drag or click remains latched.
+          4. Requires an explicit multi-frame open-hand reactivation sequence on recovery.
+        """
+        self.mouse.release_all()
+        if hasattr(self.mouse, "pause"):
+            self.mouse.pause()
+        self.hand.suppress(t)
+        self.gaze_detector.reset()
+        self._vision_disarmed = True
+        self._vision_stall_reason = reason
+        self._recovery_valid_frames = 0
+
+    def notify_camera_failure(
+        self,
+        t: Optional[float] = None,
+        status: str = FrameStatus.NO_FRAME_AVAILABLE,
+        error: str = "",
+    ) -> dict:
+        """
+        Handle a missing, invalid, disconnected, or exception-throwing camera frame (D1).
+        Never bypasses hand-loss release or vision-liveness timeout enforcement.
+        """
+        self._consecutive_camera_failures += 1
+        if t is not None and math.isfinite(float(t)):
+            now_t = float(t)
+        elif self._last_t is not None:
+            now_t = self._last_t + (1.0 / 30.0)
+        else:
+            now_t = time.perf_counter()
+        self._last_t = now_t
+
+        elapsed = (
+            (now_t - self._last_valid_frame_t)
+            if self._last_valid_frame_t is not None
+            else float("inf")
+        )
+        Immediate_statuses = (
+            FrameStatus.CAMERA_DISCONNECTED,
+            FrameStatus.CAMERA_READ_EXCEPTION,
+            FrameStatus.CAMERA_PROCESSING_STALL,
+            FrameStatus.INVALID_FRAME,
+        )
+        should_disarm = (
+            status in Immediate_statuses
+            or elapsed >= self.vision_timeout_s
+            or (self.hand.active_button is not None and elapsed >= self.hand.HELD_LOST_S)
+            or self._consecutive_camera_failures >= 5
+        )
+        if should_disarm:
+            self._disarm_vision_and_release(now_t, reason=status or FrameStatus.NO_FRAME_AVAILABLE)
+
+        mode_str = "VISION_STALLED" if self._vision_disarmed else "CAMERA_WAIT"
+        return {
+            "t": now_t,
+            "mode": mode_str,
+            "frame_status": status,
+            "error": error,
+            "vision_disarmed": self._vision_disarmed,
+            "cursor": self._expected_cursor,
+            "dx": 0.0,
+            "dy": 0.0,
+            "speed_palm_s": 0.0,
+            "d_index": 1.0,
+            "d_middle": 1.0,
+            "pinch_state": "OPEN",
+            "scroll_ticks": 0,
+            "swipe_action": "",
+            "gaze_x": float("nan"),
+            "gaze_y": float("nan"),
+            "jump_x": float("nan"),
+            "jump_y": float("nan"),
+        }
+
+    def step_frame(self, tf: Optional[TrackerFrame]) -> dict:
+        if not self.check_supervisor_alive():
+            now_t = (
+                float(tf.capture_t)
+                if (tf is not None and math.isfinite(getattr(tf, "capture_t", float("nan"))))
+                else (self._last_t or time.perf_counter())
+            )
+            self.hand.suppress(now_t)
+            return {
+                "t": now_t,
+                "mode": "SUPERVISOR_LOST",
+                "frame_status": "SUPERVISOR_LOST",
+                "error": self._supervisor_loss_reason,
+                "vision_disarmed": True,
+                "supervisor_lost": True,
+                "cursor": self._expected_cursor,
+                "dx": 0.0,
+                "dy": 0.0,
+                "speed_palm_s": 0.0,
+                "d_index": 1.0,
+                "d_middle": 1.0,
+                "pinch_state": "OPEN",
+                "scroll_ticks": 0,
+                "swipe_action": "",
+                "gaze_x": float("nan"),
+                "gaze_y": float("nan"),
+                "jump_x": float("nan"),
+                "jump_y": float("nan"),
+            }
+
+        if tf is None:
+            return self.notify_camera_failure(
+                t=None,
+                status=FrameStatus.NO_FRAME_AVAILABLE,
+                error="Camera returned None frame",
+            )
+
+        frame_status = getattr(tf, "status", FrameStatus.OK)
+        raw_t = getattr(tf, "capture_t", float("nan"))
+        if (
+            frame_status != FrameStatus.OK
+            or getattr(tf, "frame_w", 0) <= 0
+            or getattr(tf, "frame_h", 0) <= 0
+            or not math.isfinite(float(raw_t))
+        ):
+            eff_status = frame_status if frame_status != FrameStatus.OK else FrameStatus.INVALID_FRAME
+            return self.notify_camera_failure(
+                t=float(raw_t) if math.isfinite(float(raw_t)) else None,
+                status=eff_status,
+                error=getattr(tf, "error", "Invalid or unusable frame"),
+            )
+
+        t = float(raw_t)
+        # Detect processing stall / frame gap exceeding vision_timeout_s before processing new frame (D1)
+        if self._last_valid_frame_t is not None and (t - self._last_valid_frame_t) > self.vision_timeout_s:
+            self._disarm_vision_and_release(t, reason=FrameStatus.CAMERA_PROCESSING_STALL)
+
+        # Reject stale buffered frames so delayed frames never trigger actions (D1)
+        frame_age_s = float(getattr(tf, "age_s", 0.0))
+        if frame_age_s > self.stale_frame_max_age_s:
+            self.mouse.release_all()
+            self.hand.suppress(t)
+            self._last_t = t
+            return {
+                "t": t,
+                "mode": "STALE_FRAME",
+                "frame_status": "STALE_FRAME",
+                "vision_disarmed": self._vision_disarmed,
+                "cursor": self._expected_cursor,
+                "dx": 0.0,
+                "dy": 0.0,
+                "speed_palm_s": 0.0,
+                "d_index": 1.0,
+                "d_middle": 1.0,
+                "pinch_state": "OPEN",
+                "scroll_ticks": 0,
+                "swipe_action": "",
+                "gaze_x": float("nan"),
+                "gaze_y": float("nan"),
+                "jump_x": float("nan"),
+                "jump_y": float("nan"),
+            }
+
         dt = 0.0 if self._last_t is None else max(0.0, t - self._last_t)
         self._last_t = t
+        self._last_valid_frame_t = t
+        self._consecutive_camera_failures = 0
+        if hasattr(self.mouse, "notify_vision_frame_processed"):
+            self.mouse.notify_vision_frame_processed()
 
-        # 0. Complete any non-blocking wink button release
-        if self._pending_wink_release is not None:
-            rel_t, btn = self._pending_wink_release
-            if t >= rel_t:
-                self.mouse.mouse_up(btn)
-                self._pending_wink_release = None
+        # 0. Wink clicking is prohibited by safety policy (D7); ensure no stale state exists
+        self._pending_wink_release = None
 
-        # 1. Priority 1: Check for unexpected physical mouse movement (>= 6 px drift)
+        # 1. Priority 1: Check for physical user input override (D3):
+        #    - Physical mouse movement (>= 6 px unexpected drift)
+        #    - Physical mouse button press
+        #    - Physical scroll wheel / trackpad scroll
+        #    - Physical keyboard interaction
         actual_x, actual_y = self.mouse.get_cursor_pos()
         drift = math.hypot(
             actual_x - self._expected_cursor[0],
             actual_y - self._expected_cursor[1],
         )
-        if drift >= self.MOUSE_OVERRIDE_PX:
+        phys_active, phys_reason = (
+            self.mouse.has_physical_input()
+            if hasattr(self.mouse, "has_physical_input")
+            else (False, "")
+        )
+        if drift >= self.MOUSE_OVERRIDE_PX or phys_active:
             self._mouse_override_until = t + self.MOUSE_OVERRIDE_HOLD_S
+            self._override_reason = phys_reason if phys_active else "physical_move"
+            self._in_override_paused = True
+            self.hand.suppress(t)
+            self.gaze_detector.reset()
             self.mouse.release_all()
             if hasattr(self.mouse, "pause"):
                 self.mouse.pause()
-            self._in_override_paused = True
+            self._last_known_pause_epoch = getattr(self.mouse, "pause_epoch", self._last_known_pause_epoch)
             self.mouse.sync_from_os()
             self._expected_cursor = (actual_x, actual_y)
             self._pending_wink_release = None
             self.gaze_detector.notify_external_cursor_move(actual_x, actual_y)
 
+        # Reconcile authoritative native SessionState / pause_epoch / session_id (D5)
+        cur_epoch = getattr(self.mouse, "pause_epoch", 0)
+        cur_sid = getattr(self.mouse, "session_id", "")
+        native_is_paused = bool(getattr(self.mouse, "is_paused", False))
+        if cur_epoch != self._last_known_pause_epoch or (
+            cur_sid and self._last_known_session_id and cur_sid != self._last_known_session_id
+        ):
+            self._last_known_pause_epoch = cur_epoch
+            self._last_known_session_id = cur_sid
+            self.hand.suppress(t)
+            self.gaze_detector.reset()
+            if native_is_paused and not self._in_override_paused and not self._vision_disarmed:
+                self._native_paused_latch = True
+        elif cur_sid and not self._last_known_session_id:
+            self._last_known_session_id = cur_sid
+
+        if native_is_paused and self._was_active_last_frame:
+            # Native engine transitioned to paused (e.g. native hotkey, quarantine, or disconnect)
+            self.hand.suppress(t)
+            self.gaze_detector.reset()
+            if not self._in_override_paused and not self._vision_disarmed:
+                self._native_paused_latch = True
+        elif not native_is_paused and hasattr(self.mouse, "is_paused"):
+            self._native_paused_latch = False
+
         in_mouse_override = t < self._mouse_override_until
         if not in_mouse_override and self._in_override_paused:
             self._in_override_paused = False
-            if not self._external_ui_paused and hasattr(self.mouse, "resume"):
+            if not self._external_ui_paused and not self._native_paused_latch and hasattr(self.mouse, "resume"):
                 self.mouse.resume()
             self._expected_cursor = self.mouse.sync_from_os()
 
@@ -541,7 +976,47 @@ class HybridOrchestrator:
         jump_x = float("nan")
         jump_y = float("nan")
 
-        if self._external_ui_paused or in_mouse_override:
+        # Safe reactivation sequence after vision-liveness timeout or camera disconnect (D1):
+        # Require VISION_RECOVERY_FRAMES consecutive usable frames with no active pinch
+        # before re-arming automated input.
+        was_vision_disarmed = self._vision_disarmed
+        if was_vision_disarmed:
+            hand_is_safe_open = (
+                tf.hand_landmarks is None
+                or (
+                    hand_res.pinch_state == "OPEN"
+                    and hand_res.d_index >= self.hand.approach_start
+                    and not hand_res.left_down_edge
+                    and not hand_res.right_down_edge
+                )
+            )
+            self.hand.suppress(t)
+            if hand_is_safe_open:
+                self._recovery_valid_frames += 1
+                if self._recovery_valid_frames >= self.recovery_required_frames:
+                    self._vision_disarmed = False
+                    self._vision_stall_reason = ""
+                    self._recovery_valid_frames = 0
+                    if not self._external_ui_paused and not in_mouse_override and hasattr(self.mouse, "resume"):
+                        self.mouse.resume()
+                    self._expected_cursor = self.mouse.sync_from_os()
+                    self.gaze_detector.notify_external_cursor_move(
+                        self._expected_cursor[0], self._expected_cursor[1]
+                    )
+            else:
+                self._recovery_valid_frames = 0
+
+        is_authoritatively_paused = (
+            self._external_ui_paused
+            or self._native_paused_latch
+            or (
+                bool(getattr(self.mouse, "is_paused", False))
+                and not self._in_override_paused
+                and not was_vision_disarmed
+            )
+        )
+        if is_authoritatively_paused or in_mouse_override or was_vision_disarmed:
+            self._was_active_last_frame = False
             self.hand.suppress(t)
             if gaze_sample is not None:
                 self.gaze_detector.update(
@@ -551,11 +1026,18 @@ class HybridOrchestrator:
                     is_blink=is_blink,
                     inhibit_jump=True,
                 )
-            active_mode = "PAUSED" if self._external_ui_paused else "MOUSE_OVERRIDE"
+            if is_authoritatively_paused:
+                active_mode = "PAUSED"
+            elif in_mouse_override:
+                active_mode = "MOUSE_OVERRIDE"
+            else:
+                active_mode = "VISION_RECOVERING"
+            hand_res.pinch_state = "OPEN"
             applied_dx, applied_dy = 0.0, 0.0
             scroll_ticks = 0
             swipe_action = ""
         else:
+            self._was_active_last_frame = True
             applied_dx, applied_dy = hand_res.dx, hand_res.dy
             scroll_ticks = hand_res.scroll_ticks
             swipe_action = hand_res.swipe_action
@@ -583,14 +1065,24 @@ class HybridOrchestrator:
                     )
                 )
                 self._expected_cursor = self.mouse.press_at("left", rx, ry)
-                self.gaze_detector.record_click(
-                    t, self._expected_cursor[0], self._expected_cursor[1]
-                )
-                self.gaze_detector.notify_external_cursor_move(
-                    self._expected_cursor[0], self._expected_cursor[1]
-                )
+                if not getattr(self.mouse, "last_button_ok", True):
+                    # Invariant 10 (D5): rejected button-down must NOT leave Python FSM believing drag started
+                    self.hand.suppress(t)
+                    hand_res.pinch_state = "OPEN"
+                else:
+                    self.gaze_detector.record_click(
+                        t, self._expected_cursor[0], self._expected_cursor[1]
+                    )
+                    self.gaze_detector.notify_external_cursor_move(
+                        self._expected_cursor[0], self._expected_cursor[1]
+                    )
             elif hand_res.left_up_edge:
-                self.mouse.mouse_up("left")
+                up_ok = self.mouse.mouse_up("left")
+                if up_ok is False or not getattr(self.mouse, "last_button_ok", True):
+                    # Invariant 11 (D5): rejected/failed button-up triggers safe reconciliation
+                    self.mouse.release_all()
+                    self.hand.suppress(t)
+                    hand_res.pinch_state = "OPEN"
 
             if hand_res.right_down_edge:
                 rx, ry = (
@@ -602,42 +1094,46 @@ class HybridOrchestrator:
                     )
                 )
                 self._expected_cursor = self.mouse.press_at("right", rx, ry)
-                self.gaze_detector.record_click(
-                    t, self._expected_cursor[0], self._expected_cursor[1]
-                )
-                self.gaze_detector.notify_external_cursor_move(
-                    self._expected_cursor[0], self._expected_cursor[1]
-                )
+                if not getattr(self.mouse, "last_button_ok", True):
+                    self.hand.suppress(t)
+                    hand_res.pinch_state = "OPEN"
+                else:
+                    self.gaze_detector.record_click(
+                        t, self._expected_cursor[0], self._expected_cursor[1]
+                    )
+                    self.gaze_detector.notify_external_cursor_move(
+                        self._expected_cursor[0], self._expected_cursor[1]
+                    )
             elif hand_res.right_up_edge:
-                self.mouse.mouse_up("right")
+                up_ok = self.mouse.mouse_up("right")
+                if up_ok is False or not getattr(self.mouse, "last_button_ok", True):
+                    self.mouse.release_all()
+                    self.hand.suppress(t)
+                    hand_res.pinch_state = "OPEN"
 
-            if (
-                gaze_sample is not None
-                and gaze_sample.wink_button is not None
-                and self.hand.active_button is None
-                and self._pending_wink_release is None
-            ):
-                wbtn = gaze_sample.wink_button
-                self.mouse.mouse_down(wbtn)
-                self._pending_wink_release = (t + self.WINK_CLICK_HOLD_S, wbtn)
-                self.gaze_detector.record_click(
-                    t, self._expected_cursor[0], self._expected_cursor[1]
-                )
-
+            # Product safety invariant (D7):
+            #   1. Wink and blink events NEVER trigger mouse_down / mouse_up / click actions.
+            #   2. Gaze dwell NEVER triggers discrete pointer jumps or click actions.
+            #   3. Gaze is used solely for smooth continuous pointer movement when in GAZE mode.
             if gaze_sample is not None:
-                jump_target = self.gaze_detector.update(
+                self.gaze_detector.update(
                     t=t,
                     gaze_x=gaze_x,
                     gaze_y=gaze_y,
                     is_blink=is_blink,
-                    inhibit_jump=hand_res.inhibit_gaze,
+                    inhibit_jump=True,
                 )
-                if jump_target is not None:
-                    jump_x, jump_y = jump_target
-                    self._expected_cursor = self.mouse.move_to(jump_x, jump_y)
-                    self.hand.notify_gaze_jump(
-                        t, self._expected_cursor[0], self._expected_cursor[1]
+                if hand_res.mode == "GAZE" and not hand_res.inhibit_gaze and not is_blink:
+                    smooth_pos = self.gaze_detector.smooth_step(
+                        t=t,
+                        gaze_x=gaze_x,
+                        gaze_y=gaze_y,
+                        current_cursor=self._expected_cursor,
+                        is_blink=is_blink,
+                        inhibit=hand_res.inhibit_gaze,
                     )
+                    if smooth_pos is not None:
+                        self._expected_cursor = self.mouse.move_to(smooth_pos[0], smooth_pos[1])
 
             active_mode = hand_res.mode
 
@@ -776,42 +1272,111 @@ def start_daemon_control_listener(
     *,
     stdin_stream=None,
     stdout_stream=None,
+    stop_event: Optional[threading.Event] = None,
+    supervisor_pid: Optional[int] = None,
+    supervised: bool = True,
+    poll_interval_s: float = 0.04,
 ) -> threading.Thread:
     """
-    Start a background daemon thread consuming `GLIDE_CTRL_REQ {...}` lines from
-    the Rust supervisor on stdin and writing correlated `GLIDE_CTRL_RESP {...}`
-    responses to stdout after routing the command through the worker's active
-    InputClient session (§4).
+    Start background supervisor control & liveness threads (Phase 2.2 §4 & D2):
+      1. Consumes `GLIDE_CTRL_REQ {...}` lines from the Rust supervisor on stdin
+         (using unbuffered `readline()`) and writes correlated `GLIDE_CTRL_RESP {...}`
+         responses to stdout.
+      2. Detects unexpected stdin EOF, control-channel write/read failures, or
+         supervisor process termination (`supervisor_pid`), immediately releasing
+         all held inputs, latching fail-closed `supervisor_lost` state on both
+         `HybridOrchestrator` and `InputClient`, and signaling `stop_event` so the
+         Python worker cannot continue injecting input without its supervisor.
+      3. Distinguishes normal supervisor-initiated `"shutdown"` requests from
+         unexpected supervisor termination.
     """
     in_stream = stdin_stream if stdin_stream is not None else sys.stdin
     out_stream = stdout_stream if stdout_stream is not None else sys.stdout
     out_lock = threading.Lock()
+    normal_shutdown_ev = threading.Event()
+
+    eff_sup_pid = supervisor_pid
+    if eff_sup_pid is None and orchestrator is not None:
+        eff_sup_pid = orchestrator.supervisor_pid
+    if eff_sup_pid is not None and orchestrator is not None:
+        orchestrator.supervisor_pid = eff_sup_pid
 
     def _on_pause_changed(paused: bool) -> None:
         if orchestrator is not None:
             orchestrator.set_external_pause(paused)
 
+    def _on_shutdown_requested() -> None:
+        normal_shutdown_ev.set()
+        if orchestrator is not None:
+            orchestrator.mark_normal_shutdown()
+        if client is not None:
+            client.mark_normal_shutdown()
+        if stop_event is not None:
+            stop_event.set()
+
+    def _trigger_loss(reason: str) -> None:
+        if normal_shutdown_ev.is_set():
+            return
+        if orchestrator is not None and orchestrator.normal_shutdown_requested:
+            return
+        if client is not None and client.normal_shutdown_requested:
+            return
+        if orchestrator is not None:
+            orchestrator.trigger_supervisor_loss(reason)
+        if client is not None:
+            client.trigger_supervisor_loss(reason)
+        if stop_event is not None:
+            stop_event.set()
+
     def _loop() -> None:
         if in_stream is None:
+            if supervised:
+                _trigger_loss("Supervised worker started with None stdin_stream")
             return
         try:
-            for raw_line in in_stream:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                raw_line = in_stream.readline()
                 if not raw_line:
-                    break
+                    # EOF on control stdin
+                    if supervised and not normal_shutdown_ev.is_set():
+                        _trigger_loss("Supervisor control stdin reached unexpected EOF")
+                    return
                 resp_line = handle_daemon_control_line(
                     raw_line,
                     client,
                     on_pause_state_changed=_on_pause_changed,
+                    on_shutdown_requested=_on_shutdown_requested,
                 )
                 if resp_line is not None and out_stream is not None:
                     with out_lock:
                         out_stream.write(resp_line + "\n")
                         out_stream.flush()
-        except Exception:
-            pass
+                if normal_shutdown_ev.is_set():
+                    return
+        except Exception as exc:
+            if supervised and not normal_shutdown_ev.is_set():
+                _trigger_loss(f"Supervisor control listener failed: {exc}")
 
     th = threading.Thread(target=_loop, name="glide-daemon-ctrl-listener", daemon=True)
     th.start()
+
+    if eff_sup_pid is not None and eff_sup_pid > 0:
+        def _pid_watchdog() -> None:
+            while not normal_shutdown_ev.is_set():
+                if stop_event is not None and stop_event.is_set():
+                    return
+                if orchestrator is not None and orchestrator.supervisor_lost:
+                    return
+                if not is_process_alive(eff_sup_pid):
+                    _trigger_loss(f"Supervisor PID {eff_sup_pid} terminated unexpectedly")
+                    return
+                time.sleep(max(0.01, float(poll_interval_s)))
+
+        w_th = threading.Thread(target=_pid_watchdog, name="glide-supervisor-pid-watchdog", daemon=True)
+        w_th.start()
+
     return th
 
 
@@ -992,8 +1557,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         trace_path=args.trace,
     )
 
+    stop_event = threading.Event()
+    is_supervised = os.environ.get("GLIDE_SUPERVISED", "").strip() == "1"
     if ipc_client is not None:
-        start_daemon_control_listener(ipc_client, orchestrator)
+        start_daemon_control_listener(
+            ipc_client,
+            orchestrator,
+            stop_event=stop_event,
+            supervised=is_supervised,
+        )
         # Notify the Rust supervisor that the Python worker has established its
         # native IPC session and is safely paused and operational (§13D).
         print(
@@ -1012,19 +1584,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.calibrate:
             run_calibration_routine(tracker, orchestrator)
 
-        while True:
+        if ipc_client is not None:
+            ipc_client.set_vision_liveness_timeout(orchestrator.vision_timeout_s)
+
+        while not stop_event.is_set() and not orchestrator.supervisor_lost:
             t0 = time.perf_counter()
-            tf = tracker.read(run_face=True)
+            tf = tracker.read_with_status(run_face=True)
             t1 = time.perf_counter()
             perf_timer.add("capture", t1 - t0)
-            if tf is None:
-                continue
 
             t2 = time.perf_counter()
             info = orchestrator.step_frame(tf)
             t3 = time.perf_counter()
             perf_timer.add("logic", t3 - t2)
             perf_timer.tick()
+
+            if tf.status != FrameStatus.OK:
+                # Bounded exponential backoff to avoid CPU spinning during camera failures (D1)
+                fail_n = min(6, orchestrator.consecutive_camera_failures)
+                time.sleep(min(0.10, 0.015 * (1.4 ** fail_n)))
+                continue
 
             if args.show and tf.frame_bgr is not None:
                 import cv2 as _cv2

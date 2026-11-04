@@ -114,8 +114,11 @@ std::string build_cursor_payload_json(InputRouter& router) {
         return oss.str();
     }
     const auto& c = cur_res.value();
+    const auto sstate = router.session_state();
     oss << "{\"ok\":true"
         << ",\"status\":\"SUCCESS\""
+        << ",\"session_state\":\"" << session_state_str(sstate) << "\""
+        << ",\"paused\":" << (sstate != SessionState::SESSION_ACTIVE ? "true" : "false")
         << ",\"display_id\":\"" << protocol::json_escape(c.display_id) << "\""
         << ",\"x\":" << c.normalized_x
         << ",\"y\":" << c.normalized_y
@@ -125,6 +128,9 @@ std::string build_cursor_payload_json(InputRouter& router) {
         << ",\"coordinate_space\":\"" << protocol::json_escape(c.coordinate_space) << "\""
         << ",\"fresh\":" << (c.fresh ? "true" : "false")
         << ",\"age_ms\":" << c.age_ms
+        << ",\"physical_button_down\":" << (c.physical_button_down ? "true" : "false")
+        << ",\"physical_scroll\":" << (c.physical_scroll ? "true" : "false")
+        << ",\"physical_key_down\":" << (c.physical_key_down ? "true" : "false")
         << "}";
     return oss.str();
 }
@@ -457,6 +463,15 @@ IpcServerCallbacks IpcServer::make_router_callbacks(
                 out.message = r.is_error() ? r.error().message : "";
                 break;
             }
+            case Type::ControlEmergencyStop: {
+                std::string reason = env.emergency_stop_reason.empty()
+                    ? "IPC control.emergency_stop requested"
+                    : env.emergency_stop_reason;
+                auto r = router.emergency_stop(reason);
+                out.status  = r.status();
+                out.message = r.is_error() ? r.error().message : reason;
+                break;
+            }
             case Type::Heartbeat: {
                 out.status = platform::ResultStatus::SUCCESS;
                 break;
@@ -472,6 +487,7 @@ IpcServerCallbacks IpcServer::make_router_callbacks(
                         << ",\"enabled\":" << (router.is_enabled() ? "true" : "false")
                         << ",\"held_buttons\":" << router.held_buttons_count()
                         << ",\"held_keys\":" << router.held_keys_count()
+                        << ",\"emergency_stop_reason\":\"" << protocol::json_escape(router.emergency_stop_reason()) << "\""
                         << "}";
                 out.status              = platform::ResultStatus::SUCCESS;
                 out.response_type       = "health.status";
@@ -793,6 +809,9 @@ bool IpcServer::should_suppress_ack() noexcept {
 
 void IpcServer::listen_loop() {
     while (m_running.load()) {
+        if (m_bound_router) {
+            m_bound_router->poll_emergency_hotkey();
+        }
 #if defined(_WIN32)
         HANDLE pipe = static_cast<HANDLE>(m_listen_handle);
         if (!pipe || pipe == INVALID_HANDLE_VALUE) break;
@@ -836,6 +855,16 @@ void IpcServer::listen_loop() {
                     break;
                 }
             } else {
+                if (m_bound_router) {
+                    const auto hk = m_bound_router->poll_emergency_hotkey();
+                    if (hk == platform::EmergencyHotkeyAction::EmergencyStop && handshake_done) {
+                        send_raw(pipe, protocol::build_status_response_json(
+                            session_id, last_seq >= 0 ? last_seq : 0, "control.emergency_stop",
+                            platform::ResultStatus::EMERGENCY_STOPPED,
+                            m_bound_router->emergency_stop_reason(), "\"session_state\":\"STOPPED\""
+                        ));
+                    }
+                }
                 const int64_t wd_ms = m_watchdog_timeout_ms.load();
                 if (handshake_done && wd_ms > 0 && (now_ms() - last_hb_ms) > wd_ms) {
                     watchdog_fired = true;
@@ -909,6 +938,16 @@ void IpcServer::listen_loop() {
         bool watchdog_fired = false;
 
         while (m_running.load()) {
+            if (m_bound_router) {
+                const auto hk = m_bound_router->poll_emergency_hotkey();
+                if (hk == platform::EmergencyHotkeyAction::EmergencyStop && handshake_done) {
+                    send_raw(client_handle, protocol::build_status_response_json(
+                        session_id, last_seq >= 0 ? last_seq : 0, "control.emergency_stop",
+                        platform::ResultStatus::EMERGENCY_STOPPED,
+                        m_bound_router->emergency_stop_reason(), "\"session_state\":\"STOPPED\""
+                    ));
+                }
+            }
             // Also check if a second client tried to connect while this session is active,
             // and reject it immediately so one active input session is strictly enforced.
             fd_set lrd;

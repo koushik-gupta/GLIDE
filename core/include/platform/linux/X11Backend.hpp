@@ -37,6 +37,8 @@ public:
     Result<void> release_all() noexcept                   override;
     Result<void> shutdown()    noexcept                   override;
     Result<PointerTarget> get_cursor_position()           override;
+    Result<CursorTelemetry> query_cursor_telemetry()      override;
+    EmergencyHotkeyAction poll_emergency_hotkey() noexcept override;
 
     bool is_available() const { return m_display != nullptr && m_xtest_ok; }
 
@@ -47,6 +49,10 @@ private:
     std::unordered_set<uint8_t>  m_buttons_down;
     std::unordered_set<unsigned int> m_wheel_buttons_down; // Wheel buttons 4..7 awaiting release
     std::unordered_set<uint32_t> m_keys_down;  // X11 KeyCodes
+    int64_t m_last_injected_button_ms = 0;
+    int64_t m_last_injected_scroll_ms = 0;
+    int64_t m_last_injected_key_ms = 0;
+    bool m_pause_hotkey_down = false;
 
     uint32_t semantic_to_keycode(SemanticKey key) const;
 };

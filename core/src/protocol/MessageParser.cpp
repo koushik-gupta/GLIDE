@@ -46,8 +46,9 @@ MessageType parse_message_type(const std::string& s) {
     if (s == "key.chord")         return MessageType::KeyChord;
     if (s == "key.set")           return MessageType::KeySet;
     if (s == "input.release_all") return MessageType::InputReleaseAll;
-    if (s == "control.pause")     return MessageType::ControlPause;
-    if (s == "control.resume")    return MessageType::ControlResume;
+    if (s == "control.pause")          return MessageType::ControlPause;
+    if (s == "control.resume")         return MessageType::ControlResume;
+    if (s == "control.emergency_stop") return MessageType::ControlEmergencyStop;
     if (s == "health.heartbeat")  return MessageType::Heartbeat;
     if (s == "health.status")     return MessageType::HealthStatus;
     if (s == "display.query")     return MessageType::DisplayQuery;
@@ -72,8 +73,9 @@ const char* message_type_str(MessageType t) noexcept {
         case MessageType::KeyChord:        return "key.chord";
         case MessageType::KeySet:          return "key.set";
         case MessageType::InputReleaseAll: return "input.release_all";
-        case MessageType::ControlPause:    return "control.pause";
-        case MessageType::ControlResume:   return "control.resume";
+        case MessageType::ControlPause:         return "control.pause";
+        case MessageType::ControlResume:        return "control.resume";
+        case MessageType::ControlEmergencyStop: return "control.emergency_stop";
         case MessageType::Heartbeat:       return "health.heartbeat";
         case MessageType::HealthStatus:    return "health.status";
         case MessageType::DisplayQuery:    return "display.query";
@@ -859,6 +861,14 @@ ParseResult parse_message(const std::string& json) {
                 } else {
                     env.key_chord.down   = true;
                     env.key_chord.atomic = true;
+                }
+                break;
+            }
+
+            case MessageType::ControlEmergencyStop: {
+                auto r_it = p_obj.find("reason");
+                if (r_it != p_obj.end() && r_it->second.kind == JsonKind::STRING) {
+                    env.emergency_stop_reason = r_it->second.str_val;
                 }
                 break;
             }

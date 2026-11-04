@@ -122,6 +122,8 @@ BackendCapabilities X11Backend::capabilities() const {
         BackendCapability::HorizontalScroll,
         BackendCapability::KeyboardInput,
         BackendCapability::CursorPositionReadback,
+        BackendCapability::GlobalPhysicalInputMonitor,
+        BackendCapability::EmergencyHotkey,
         BackendCapability::MultiDisplayGeometry,
     };
 }
@@ -273,6 +275,9 @@ Result<void> X11Backend::set_button(MouseButton button, bool down) {
 
     if (down) m_buttons_down.insert(btn);
     else      m_buttons_down.erase(btn);
+    m_last_injected_button_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
     return Result<void>::ok();
 }
 
@@ -308,6 +313,9 @@ Result<void> X11Backend::scroll(double horizontal, double vertical) {
     if (horizontal < 0.0) ok = send_scroll(6, -horizontal) && ok;
 
     XFlush(m_display);
+    m_last_injected_scroll_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
     return ok
         ? Result<void>::ok()
         : Result<void>::fail(
@@ -319,6 +327,9 @@ Result<void> X11Backend::scroll(double horizontal, double vertical) {
 Result<void> X11Backend::key_action(const KeyAction& action) {
     if (!is_available()) return Result<void>::fail("[X11Backend] Backend not available", ResultStatus::BACKEND_FAILURE);
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_injected_key_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
 
     KeyAction resolved = action;
     if (action.key == SemanticKey::VirtualDesktopNext) {
@@ -535,6 +546,86 @@ Result<PointerTarget> X11Backend::get_cursor_position() {
     });
 }
 
+Result<CursorTelemetry> X11Backend::query_cursor_telemetry() {
+    auto base = IInputBackend::query_cursor_telemetry();
+    if (base.is_error()) return base;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_display) return base;
+
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+
+    Window root, child;
+    int root_x, root_y, win_x, win_y;
+    unsigned int mask = 0;
+    int screen = DefaultScreen(m_display);
+    Window root_win = RootWindow(m_display, screen);
+    if (XQueryPointer(m_display, root_win, &root, &child, &root_x, &root_y, &win_x, &win_y, &mask)) {
+        const bool btn_grace = (now_ms - m_last_injected_button_ms) < 60;
+        if (!btn_grace) {
+            const bool phys_left   = ((mask & Button1Mask) != 0) && (m_buttons_down.count(0) == 0);
+            const bool phys_middle = ((mask & Button2Mask) != 0) && (m_buttons_down.count(2) == 0);
+            const bool phys_right  = ((mask & Button3Mask) != 0) && (m_buttons_down.count(1) == 0);
+            base.value().physical_button_down = (phys_left || phys_middle || phys_right);
+        }
+        const bool scroll_grace = (now_ms - m_last_injected_scroll_ms) < 80;
+        if (!scroll_grace && ((mask & (Button4Mask | Button5Mask)) != 0)) {
+            base.value().physical_scroll = true;
+        }
+    }
+
+    const bool key_grace = (now_ms - m_last_injected_key_ms) < 80;
+    if (!key_grace) {
+        char keymap[32]{};
+        XQueryKeymap(m_display, keymap);
+        for (uint32_t kc = 8; kc < 256; ++kc) {
+            if ((keymap[kc >> 3] & (1 << (kc & 7))) != 0) {
+                if (m_keys_down.count(kc) == 0) {
+                    base.value().physical_key_down = true;
+                    break;
+                }
+            }
+        }
+    }
+    return base;
+}
+
+EmergencyHotkeyAction X11Backend::poll_emergency_hotkey() noexcept {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_display || !m_xtest_ok) return EmergencyHotkeyAction::None;
+
+    char keymap[32]{};
+    XQueryKeymap(m_display, keymap);
+    auto is_kc_pressed = [&](KeySym ks) -> bool {
+        KeyCode kc = XKeysymToKeycode(m_display, ks);
+        if (kc == 0) return false;
+        if (m_keys_down.count(static_cast<uint32_t>(kc)) > 0) return false;
+        return (keymap[kc >> 3] & (1 << (kc & 7))) != 0;
+    };
+
+    const bool ctrl_down  = is_kc_pressed(XK_Control_L) || is_kc_pressed(XK_Control_R);
+    const bool shift_down = is_kc_pressed(XK_Shift_L)   || is_kc_pressed(XK_Shift_R);
+    if (!ctrl_down || !shift_down) {
+        m_pause_hotkey_down = false;
+        return EmergencyHotkeyAction::None;
+    }
+
+    if (is_kc_pressed(XK_q) || is_kc_pressed(XK_Q)) {
+        return EmergencyHotkeyAction::EmergencyStop;
+    }
+    if (is_kc_pressed(XK_g) || is_kc_pressed(XK_G)) {
+        if (!m_pause_hotkey_down) {
+            m_pause_hotkey_down = true;
+            return EmergencyHotkeyAction::TogglePause;
+        }
+    } else {
+        m_pause_hotkey_down = false;
+    }
+    return EmergencyHotkeyAction::None;
+}
+
 } // namespace linux_x11
 } // namespace platform
 } // namespace gestureflow
@@ -557,6 +648,8 @@ Result<void> X11Backend::key_action(const KeyAction&)      { return Result<void>
 Result<void> X11Backend::release_all() noexcept            { return Result<void>::ok(); }
 Result<void> X11Backend::shutdown()    noexcept            { return Result<void>::ok(); }
 Result<PointerTarget> X11Backend::get_cursor_position()    { return Result<PointerTarget>::fail("No X11 support", ResultStatus::UNSUPPORTED_CAPABILITY); }
+Result<CursorTelemetry> X11Backend::query_cursor_telemetry() { return Result<CursorTelemetry>::fail("No X11 support", ResultStatus::UNSUPPORTED_CAPABILITY); }
+EmergencyHotkeyAction X11Backend::poll_emergency_hotkey() noexcept { return EmergencyHotkeyAction::None; }
 uint32_t X11Backend::semantic_to_keycode(SemanticKey) const { return 0; }
 } } }
 

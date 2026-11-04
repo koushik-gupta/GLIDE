@@ -124,6 +124,8 @@ BackendCapabilities QuartzBackend::capabilities() const {
         BackendCapability::HorizontalScroll,
         BackendCapability::KeyboardInput,
         BackendCapability::CursorPositionReadback,
+        BackendCapability::GlobalPhysicalInputMonitor,
+        BackendCapability::EmergencyHotkey,
         BackendCapability::MultiDisplayGeometry,
     };
 }
@@ -496,6 +498,48 @@ Result<PointerTarget> QuartzBackend::get_cursor_position() {
     return Result<PointerTarget>::ok({primary.id,
         std::clamp((pt.x - primary.origin_x) / std::max(1.0, primary.width - 1.0), 0.0, 1.0),
         std::clamp((pt.y - primary.origin_y) / std::max(1.0, primary.height - 1.0), 0.0, 1.0)});
+}
+
+Result<CursorTelemetry> QuartzBackend::query_cursor_telemetry() {
+    auto base = IInputBackend::query_cursor_telemetry();
+    if (base.is_error()) return base;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const bool phys_l = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) && (m_buttons_down.count(0) == 0);
+    const bool phys_r = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonRight) && (m_buttons_down.count(1) == 0);
+    const bool phys_m = CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonCenter) && (m_buttons_down.count(2) == 0);
+    base.value().physical_button_down = (phys_l || phys_r || phys_m);
+
+    CGEventFlags hid_flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    if ((hid_flags & (kCGEventFlagMaskControl | kCGEventFlagMaskShift | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand)) != 0
+        && m_keys_down.empty()) {
+        base.value().physical_key_down = true;
+    }
+    return base;
+}
+
+EmergencyHotkeyAction QuartzBackend::poll_emergency_hotkey() noexcept {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    CGEventFlags hid_flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    const bool ctrl_down  = (hid_flags & kCGEventFlagMaskControl) != 0;
+    const bool shift_down = (hid_flags & kCGEventFlagMaskShift) != 0;
+    if (!ctrl_down || !shift_down) {
+        m_pause_hotkey_down = false;
+        return EmergencyHotkeyAction::None;
+    }
+
+    if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kVK_ANSI_Q) && m_keys_down.count(kVK_ANSI_Q) == 0) {
+        return EmergencyHotkeyAction::EmergencyStop;
+    }
+    if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kVK_ANSI_G) && m_keys_down.count(kVK_ANSI_G) == 0) {
+        if (!m_pause_hotkey_down) {
+            m_pause_hotkey_down = true;
+            return EmergencyHotkeyAction::TogglePause;
+        }
+    } else {
+        m_pause_hotkey_down = false;
+    }
+    return EmergencyHotkeyAction::None;
 }
 
 } // namespace macos

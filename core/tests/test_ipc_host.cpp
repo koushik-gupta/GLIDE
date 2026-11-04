@@ -88,6 +88,7 @@ static std::string build_host_state_json(FakeBackend& backend, InputRouter& rout
     oss << "{"
         << "\"endpoint\":\"" << protocol::json_escape(endpoint) << "\""
         << ",\"session_state\":\"" << session_state_str(router.session_state()) << "\""
+        << ",\"emergency_stop_reason\":\"" << protocol::json_escape(router.emergency_stop_reason()) << "\""
         << ",\"active_session_id\":\"" << protocol::json_escape(router.active_session_id()) << "\""
         << ",\"router_enabled\":" << (router.is_enabled() ? "true" : "false")
         << ",\"backend_ready\":" << (router.backend_ready() ? "true" : "false")
@@ -266,8 +267,26 @@ int main(int argc, char* argv[]) {
                     {"secondary", 1920.0, -200.0, 2560.0, 1440.0, 2.0, false},
                 });
                 std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "PAUSE_SESSION") {
+                router.pause_session();
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "RESUME_SESSION") {
+                router.resume_session();
+                std::cout << "OK\n"; std::cout.flush();
             } else if (line == "EMERGENCY_STOP") {
-                router.emergency_stop();
+                router.emergency_stop("Host stdin EMERGENCY_STOP");
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "HOTKEY_STOP") {
+                backend_ptr->trigger_fake_hotkey(EmergencyHotkeyAction::EmergencyStop);
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "HOTKEY_PAUSE") {
+                backend_ptr->trigger_fake_hotkey(EmergencyHotkeyAction::TogglePause);
+                std::cout << "OK\n"; std::cout.flush();
+            } else if (line.rfind("SET_PHYSICAL_INPUT ", 0) == 0) {
+                std::istringstream iss(line.substr(19));
+                int btn = 0, scr = 0, key = 0;
+                iss >> btn >> scr >> key;
+                backend_ptr->set_external_physical_input(btn != 0, scr != 0, key != 0);
                 std::cout << "OK\n"; std::cout.flush();
             } else if (line == "QUIT") {
                 g_host_running.store(false);

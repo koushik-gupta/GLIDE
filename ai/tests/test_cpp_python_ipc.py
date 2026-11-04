@@ -764,3 +764,160 @@ def test_real_cpp_safety_stress_burst_and_process_termination_during_drag():
         client.disconnect()
         host.stop()
     assert except_ok
+
+
+
+def test_real_cpp_d5_pause_state_reconciliation_drag_queued_late_ack_and_rejected_buttons():
+    """
+    D5 Regression Suite against the real C++ gestureflow_test_host:
+      1. UI pause during drag -> releases held button on C++ backend, resets Python HandController
+         (active_button is None, is_dragging is False, pinch_state == "OPEN").
+      2. Native hotkey pause (PAUSE_SESSION on C++ router) during drag -> C++ releases held button,
+         Python learns of native pause on next telemetry/command and reconciles HandController FSM
+         so drag cannot silently continue.
+      3. Physical override during drag -> releases held button, pauses C++ session, resets FSM.
+      4. Pause while commands are queued & resume with old commands -> queued commands are cancelled
+         (CANCELLED_BY_PAUSE) and never execute after pause or after subsequent resume.
+      5. Quarantine recovery during drag -> resets Python drag FSM and stays paused in new session.
+      6. Rejected button-down (FAIL_BUTTON 1) -> does NOT leave Python FSM believing drag started.
+      7. Rejected button-up -> triggers fail-closed quarantine & resets Python FSM.
+      8. Emergency stop (EMERGENCY_STOP) during drag -> releases held button, locks STOPPED,
+         reconciles Python FSM.
+    """
+    host = CppTestHostProcess(watchdog_ms=3000)
+    ep = host.start()
+    client = InputClient(endpoint=ep, command_timeout=0.20, heartbeat_interval=0.25)
+    try:
+        assert client.connect(timeout=3.0) is True
+        assert client.resume(wait=True) is True
+        adapter = IpcMouseAdapter(ipc_client=client, cursor_poll_interval_s=0.0, wait_for_move_ack=True)
+        adapter.AUTOMATED_MOVE_GRACE_S = 0.0
+        orch = HybridOrchestrator(mouse=adapter)
+        t = 0.0
+
+        def _start_pinch_drag(cur_t: float) -> float:
+            for _ in range(12):
+                cur_t += 1.0 / 30.0
+                orch.step_frame(
+                    TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.75))
+                )
+            for _ in range(5):
+                cur_t += 1.0 / 30.0
+                orch.step_frame(
+                    TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.20))
+                )
+            for i in range(1, 5):
+                cur_t += 1.0 / 30.0
+                orch.step_frame(
+                    TrackerFrame(None, 640, 480, cur_t, hand_landmarks=make_hand_landmarks((320.0 + i * 10.0, 240.0), d_index_palm=0.20))
+                )
+            assert orch.hand.active_button == "left"
+            assert host.dump_state()["buttons_down_count"] == 1
+            return cur_t
+
+        # ── 1. UI pause during drag ──
+        t = _start_pinch_drag(t)
+        orch.set_external_pause(True)
+        assert orch.hand.active_button is None
+        assert orch.hand.is_dragging is False
+        assert host.dump_state()["buttons_down_count"] == 0
+        assert host.dump_state()["session_state"] == "SESSION_READY_PAUSED"
+
+        t += 1.0 / 30.0
+        info_ui_pause = orch.step_frame(
+            TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((380.0, 240.0), d_index_palm=0.20))
+        )
+        assert info_ui_pause["mode"] == "PAUSED"
+        assert info_ui_pause["pinch_state"] == "OPEN"
+        orch.set_external_pause(False)
+        assert host.dump_state()["session_state"] == "SESSION_ACTIVE"
+
+        # ── 2. Native hotkey pause (PAUSE_SESSION) during drag ──
+        t = _start_pinch_drag(t)
+        assert host.command("PAUSE_SESSION") == "OK"
+        assert host.dump_state()["buttons_down_count"] == 0
+        assert host.dump_state()["session_state"] == "SESSION_READY_PAUSED"
+
+        # Next frame queries cursor / sends move -> learns native engine is PAUSED -> reconciles FSM!
+        t += 1.0 / 30.0
+        info_nat_pause = orch.step_frame(
+            TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((370.0, 240.0), d_index_palm=0.20))
+        )
+        assert orch.hand.active_button is None, "Native hotkey pause must reset Python active_button"
+        assert orch.hand.is_dragging is False, "Native hotkey pause must reset Python is_dragging"
+        assert info_nat_pause["mode"] == "PAUSED"
+        assert info_nat_pause["pinch_state"] == "OPEN"
+
+        # Explicit resume restores active session
+        orch.set_external_pause(False)
+        assert host.dump_state()["session_state"] == "SESSION_ACTIVE"
+
+        # ── 3. Pause while commands are queued & resume with old commands pending ──
+        assert host.command("DELAY_ACK_MS 120") == "OK"
+        q_recs = [
+            client.send_command("pointer.move", {"display_id": "primary", "x": 0.2, "y": 0.2}, critical=False, wait=False),
+            client.send_command("scroll", {"horizontal": 0.0, "vertical": 2.0}, critical=True, wait=False),
+        ]
+        assert client.pause(wait=True, timeout=1.0) is True
+        assert host.command("DELAY_ACK_MS 0") == "OK"
+        assert client.cancelled_by_pause_count >= 1
+        scroll_before_resume = host.dump_state()["scroll_count"]
+        assert client.resume(wait=True) is True
+        time.sleep(0.05)
+        assert host.dump_state()["scroll_count"] == scroll_before_resume, (
+            "Old queued commands from before pause must never execute after resume"
+        )
+
+        # ── 4. Rejected button-down (FAIL_BUTTON 1) must NOT leave Python FSM believing drag started ──
+        assert host.command("FAIL_BUTTON 1") == "OK"
+        for _ in range(12):
+            t += 1.0 / 30.0
+            orch.step_frame(
+                TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.75))
+            )
+        for _ in range(5):
+            t += 1.0 / 30.0
+            info_rej = orch.step_frame(
+                TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.20))
+            )
+        assert orch.hand.active_button is None, "Rejected button-down must NOT latch active_button"
+        assert orch.hand.is_dragging is False, "Rejected button-down must NOT latch is_dragging"
+        assert info_rej["pinch_state"] not in ("PINCH_LEFT", "DRAG_LEFT", "PINCH_RIGHT", "DRAG_RIGHT")
+        assert host.dump_state()["buttons_down_count"] == 0
+        assert host.command("FAIL_BUTTON 0") == "OK"
+
+        # ── 5. Rejected button-up triggers fail-closed quarantine & reconciles Python FSM ──
+        t = _start_pinch_drag(t)
+        q_before = client.quarantine_count
+        assert host.command("FAIL_BUTTON 1") == "OK"
+        for _ in range(6):
+            t += 1.0 / 30.0
+            orch.step_frame(
+                TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((320.0, 240.0), d_index_palm=0.75))
+            )
+        assert host.command("FAIL_BUTTON 0") == "OK"
+        assert orch.hand.active_button is None
+        assert orch.hand.is_dragging is False
+        assert client.quarantine_count > q_before, "Failed button-up must trigger fail-closed quarantine"
+        assert client.paused is True
+
+        # Re-enable after quarantine recovery
+        orch.set_external_pause(False)
+        assert client.paused is False
+
+        # ── 6. Emergency stop during drag ──
+        t = _start_pinch_drag(t)
+        assert host.command("EMERGENCY_STOP") == "OK"
+        assert host.dump_state()["buttons_down_count"] == 0
+        assert host.dump_state()["session_state"] == "STOPPED"
+
+        t += 1.0 / 30.0
+        info_em = orch.step_frame(
+            TrackerFrame(None, 640, 480, t, hand_landmarks=make_hand_landmarks((360.0, 240.0), d_index_palm=0.20))
+        )
+        assert orch.hand.active_button is None
+        assert orch.hand.is_dragging is False
+        assert info_em["mode"] == "PAUSED"
+    finally:
+        client.disconnect()
+        host.stop()

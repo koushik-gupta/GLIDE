@@ -40,9 +40,10 @@ enum class MessageType : uint8_t {
     DisplayInfo     = 15,  // "display.info"
     CursorQuery     = 16,  // "cursor.query"
     CursorInfo      = 17,  // "cursor.info"
-    SessionShutdown = 18,  // "session.shutdown"
-    Ack             = 19,  // "ack"
-    Error           = 20,  // "error"
+    SessionShutdown      = 18,  // "session.shutdown"
+    Ack                  = 19,  // "ack"
+    Error                = 20,  // "error"
+    ControlEmergencyStop = 21,  // "control.emergency_stop"
     // Legacy gesture event (backwards compat with old Python IPC client)
     GestureEvent    = 100, // "gesture_event" (v0 flat JSON)
 };
@@ -103,6 +104,8 @@ struct MessageEnvelope {
     ButtonSetPayload    button_set;
     ScrollPayload       scroll;
     KeyChordPayload     key_chord;
+
+    std::string emergency_stop_reason;
 
     // Raw JSON (for legacy gesture_event type or inspection)
     std::string raw_json;

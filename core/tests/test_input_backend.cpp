@@ -1258,6 +1258,94 @@ void test_release_tracking_helpers_retain_failed_transient_release() {
                 "ReleaseTracking: successful retry clears held wheel button");
 }
 
+void test_d3_physical_input_telemetry_and_self_injection_suppression() {
+    auto backend_uptr = std::make_unique<FakeBackend>();
+    FakeBackend* backend = backend_uptr.get();
+    InputRouter router(std::move(backend_uptr), "FakeBackend", "Ready");
+    ASSERT_TRUE(router.begin_session("sess-d3").is_ok(), "D3: begin session");
+    ASSERT_TRUE(router.resume_session("sess-d3").is_ok(), "D3: resume session");
+
+    ASSERT_TRUE(router.route_button(MouseButton::Left, true, "sess-d3").is_ok(),
+                "D3: self-injected button press succeeds");
+    ASSERT_TRUE(router.route_scroll(0.0, 2.0, "sess-d3").is_ok(),
+                "D3: self-injected scroll succeeds");
+    ASSERT_TRUE(router.route_key({SemanticKey::LeftControl, {}, true, false}, "sess-d3").is_ok(),
+                "D3: self-injected key press succeeds");
+
+    auto self_telemetry = router.query_cursor();
+    ASSERT_TRUE(self_telemetry.is_ok(), "D3: query telemetry after self-injection");
+    if (self_telemetry.is_ok()) {
+        ASSERT_FALSE(self_telemetry.value().physical_button_down,
+                     "D3: self-injected button is not physical input");
+        ASSERT_FALSE(self_telemetry.value().physical_scroll,
+                     "D3: self-injected scroll is not physical input");
+        ASSERT_FALSE(self_telemetry.value().physical_key_down,
+                     "D3: self-injected key is not physical input");
+    }
+
+    backend->set_external_physical_input(true, false, false);
+    auto button_telemetry = router.query_cursor();
+    ASSERT_TRUE(button_telemetry.is_ok() && button_telemetry.value().physical_button_down,
+                "D3: external physical button is reported");
+    backend->set_external_physical_input(false, true, false);
+    auto scroll_telemetry = router.query_cursor();
+    ASSERT_TRUE(scroll_telemetry.is_ok() && scroll_telemetry.value().physical_scroll,
+                "D3: external physical scroll is reported");
+    backend->set_external_physical_input(false, false, true);
+    auto key_telemetry = router.query_cursor();
+    ASSERT_TRUE(key_telemetry.is_ok() && key_telemetry.value().physical_key_down,
+                "D3: external physical key is reported");
+    backend->set_external_physical_input(false, false, false);
+}
+
+void test_d4_native_emergency_hotkey_and_stop_lifecycle() {
+    auto backend_uptr = std::make_unique<FakeBackend>();
+    FakeBackend* backend = backend_uptr.get();
+    InputRouter router(std::move(backend_uptr), "FakeBackend", "Ready");
+    ASSERT_TRUE(router.begin_session("sess-d4").is_ok(), "D4: begin session");
+    ASSERT_TRUE(router.resume_session("sess-d4").is_ok(), "D4: resume session");
+
+    ASSERT_TRUE(router.route_button(MouseButton::Left, true, "sess-d4").is_ok(),
+                "D4: hold mouse button before pause hotkey");
+    ASSERT_TRUE(router.route_key({SemanticKey::LeftShift, {}, true, false}, "sess-d4").is_ok(),
+                "D4: hold key before pause hotkey");
+    ASSERT_EQ(backend->buttons_down_count(), 1u, "D4: button held before pause hotkey");
+    ASSERT_EQ(backend->keys_down_count(), 1u, "D4: key held before pause hotkey");
+
+    backend->trigger_fake_hotkey(EmergencyHotkeyAction::TogglePause);
+    ASSERT_EQ(router.poll_emergency_hotkey(), EmergencyHotkeyAction::TogglePause,
+              "D4: pause hotkey is polled");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "D4: pause hotkey pauses active session");
+    ASSERT_EQ(backend->buttons_down_count(), 0u, "D4: pause hotkey releases held buttons");
+    ASSERT_EQ(backend->keys_down_count(), 0u, "D4: pause hotkey releases held keys");
+
+    backend->trigger_fake_hotkey(EmergencyHotkeyAction::TogglePause);
+    ASSERT_EQ(router.poll_emergency_hotkey(), EmergencyHotkeyAction::TogglePause,
+              "D4: resume hotkey is polled");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_ACTIVE,
+              "D4: second toggle hotkey resumes session");
+
+    ASSERT_TRUE(router.route_button(MouseButton::Left, true, "sess-d4").is_ok(),
+                "D4: hold button before emergency stop");
+    backend->trigger_fake_hotkey(EmergencyHotkeyAction::EmergencyStop);
+    ASSERT_EQ(router.poll_emergency_hotkey(), EmergencyHotkeyAction::EmergencyStop,
+              "D4: emergency-stop hotkey is polled");
+    ASSERT_EQ(router.session_state(), SessionState::STOPPED,
+              "D4: emergency stop transitions to STOPPED");
+    ASSERT_EQ(backend->buttons_down_count(), 0u,
+              "D4: emergency stop releases held buttons");
+    ASSERT_FALSE(router.emergency_stop_reason().empty(),
+                 "D4: emergency stop records a reason");
+
+    auto move_after_stop = router.route_move({"primary", 0.3, 0.3}, "sess-d4");
+    ASSERT_EQ(move_after_stop.status(), ResultStatus::EMERGENCY_STOPPED,
+              "D4: movement rejected after emergency stop");
+    auto resume_after_stop = router.resume_session("sess-d4");
+    ASSERT_EQ(resume_after_stop.status(), ResultStatus::EMERGENCY_STOPPED,
+              "D4: resume rejected after emergency stop");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1330,6 +1418,8 @@ int main() {
     test_unsupported_backend_move_fails();
     test_release_all_after_exception_path();
     test_shutdown_calls_release_all();
+    test_d3_physical_input_telemetry_and_self_injection_suppression();
+    test_d4_native_emergency_hotkey_and_stop_lifecycle();
 
     std::cout << "\n=== Results: " << g_pass << " passed, " << g_fail << " failed ===\n";
     return (g_fail == 0) ? 0 : 1;

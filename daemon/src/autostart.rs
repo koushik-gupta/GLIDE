@@ -60,15 +60,7 @@ pub fn enable() -> Result<String> {
         use std::process::Command;
         let output = Command::new("reg")
             .args([
-                "add",
-                RUN_KEY,
-                "/v",
-                VALUE_NAME,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &command,
-                "/f",
+                "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &command, "/f",
             ])
             .output()
             .context("failed to run reg.exe")?;
