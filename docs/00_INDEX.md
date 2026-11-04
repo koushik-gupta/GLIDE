@@ -26,7 +26,7 @@
 | 10 | [RISK_AND_DECISIONS.md](./10_RISK_AND_DECISIONS.md) | Risk register, technical debt rules, feature prioritisation, license inventory | All |
 | 11 | [MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) | Accepted hand-first interaction direction: hand gestures, gaze-only pointer tracking, voice commands, arbitration, safety and privacy | All |
 | 12 | [CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) | Target architecture for Windows, macOS, Linux X11 and supported Wayland sessions; platform adapters, IPC, permissions, safety, CI and migration roadmap | Developers / QA |
-| 13 | [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) | As-integrated IPC Phase 2 and D1–D7 runtime safety status, with validation evidence and merge gates | Developers / QA |
+| 13 | [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) | Merged IPC Phase 2 and D1–D7 implementation, local test evidence, manual acceptance gaps and known defects | Developers / QA |
 | Audit | [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) | Evidence-based implementation, test/build results, deficits, and priorities | All |
 | Phase 0 | [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) | Closure decision, review evidence, scope and maintenance rules | All |
 
@@ -64,4 +64,4 @@ The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine
 
 ---
 
-*Index version: 1.2 — Last updated: 2026-11-01*
+*Index version: 1.3 — Last updated: 2026-11-04*
