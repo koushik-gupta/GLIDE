@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
@@ -1411,6 +1411,7 @@ pub struct EngineSupervisor {
     worker_child: Mutex<Option<ManagedChild>>,
     voice_child: Mutex<Option<ManagedChild>>,
     voice_stdin: Mutex<Option<ChildStdin>>,
+    voice_restart_times: Mutex<VecDeque<Instant>>,
     worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending_ctrl_requests: Arc<Mutex<HashMap<String, Sender<WorkerControlOutcome>>>>,
     health: Arc<Mutex<RuntimeHealthSnapshot>>,
@@ -1433,6 +1434,7 @@ impl EngineSupervisor {
             worker_child: Mutex::new(None),
             voice_child: Mutex::new(None),
             voice_stdin: Mutex::new(None),
+            voice_restart_times: Mutex::new(VecDeque::new()),
             worker_stdin: Arc::new(Mutex::new(None)),
             pending_ctrl_requests: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(initial_health)),
@@ -2026,12 +2028,52 @@ impl EngineSupervisor {
             .unwrap_or(false);
 
         let mut h = self.health.lock().unwrap();
-        if matches!(
-            h.state,
-            SupervisorState::Stopped | SupervisorState::ShuttingDown
-        ) {
+        if matches!(h.state, SupervisorState::Stopped | SupervisorState::ShuttingDown) {
             return;
         }
+        let voice_child_present = self.voice_child.lock().unwrap().is_some();
+        drop(h);
+        if voice_child_present {
+            let voice_alive = self.voice_child.lock().unwrap().as_mut().map(|c| c.is_alive()).unwrap_or(false);
+            if !voice_alive {
+                self.voice_child.lock().unwrap().take();
+                self.voice_stdin.lock().unwrap().take();
+                let mut restart_times = self.voice_restart_times.lock().unwrap();
+                let now = Instant::now();
+                while restart_times.front().map(|t| now.duration_since(*t) > Duration::from_secs(60)).unwrap_or(false) {
+                    restart_times.pop_front();
+                }
+                if restart_times.len() >= 3 {
+                    let mut health = self.health.lock().unwrap();
+                    health.voice_worker_alive = false;
+                    health.voice_worker_ready = false;
+                    health.voice_fault_latched = true;
+                    health.voice_listening_state = "STOPPED".to_string();
+                    health.voice_last_error = "VOICE_DISABLED_FAULT: voice worker exceeded 3 restarts in 60 seconds".to_string();
+                } else {
+                    let delay = [250u64, 750, 1500][restart_times.len()];
+                    restart_times.push_back(now);
+                    {
+                        let mut health = self.health.lock().unwrap();
+                        health.voice_worker_alive = false;
+                        health.voice_worker_ready = false;
+                        health.voice_restart_count = health.voice_restart_count.saturating_add(1);
+                        health.voice_listening_state = "INITIALIZING".to_string();
+                        health.voice_last_error = "Voice worker exited; restarting".to_string();
+                    }
+                    drop(restart_times);
+                    thread::sleep(Duration::from_millis(delay));
+                    if !self.shutdown.is_triggered() {
+                        if let Err(err) = self.start_voice_worker() {
+                            let mut health = self.health.lock().unwrap();
+                            health.voice_last_error = format!("Voice restart failed: {}", err);
+                        }
+                    }
+                }
+            }
+        }
+        let mut h = self.health.lock().unwrap();
+        if matches!(h.state, SupervisorState::Stopped | SupervisorState::ShuttingDown) { return; }
 
         if h.engine_ready && !engine_alive {
             h.engine_alive = false;
