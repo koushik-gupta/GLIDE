@@ -68,6 +68,7 @@ fn main() -> Result<()> {
         std::env::set_var("GLIDE_VOICE_MODEL", &cfg.voice.model_name);
         std::env::set_var("GLIDE_VOICE_COMPUTE_TYPE", &cfg.voice.compute_type);
         std::env::set_var("GLIDE_VOICE_CPU_THREADS", cfg.voice.cpu_threads.to_string());
+        std::env::set_var("GLIDE_VOICE_MAX_RESTARTS", cfg.voice.max_restarts_per_minute.to_string());
     }
     let shutdown = ShutdownCoordinator::new();
 
