@@ -157,12 +157,12 @@ def main(argv=None):
         stt=FasterWhisperSttProvider(SttConfig(model_name=args.model,compute_type=args.compute_type,cpu_threads=args.cpu_threads))
     except Exception as exc:
         class UnavailableStt:
-            startup_error = str(exc)
+            def __init__(self, error): self.startup_error = str(error)
             def transcribe(self, *_args, **_kwargs):
                 raise RuntimeError(self.startup_error)
             def close(self):
                 return None
-        stt=UnavailableStt()
+        stt=UnavailableStt(exc)
     return VoiceWorkerRuntime(capture=capture,vad=vad,stt=stt,supervisor_pid=args.supervisor_pid).run()
 if __name__=="__main__":
     logging.basicConfig(level=logging.INFO,stream=sys.stderr)
