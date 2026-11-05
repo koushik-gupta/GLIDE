@@ -3,9 +3,9 @@
 Run from the repository root:
     python -m ai.src.voice.benchmark_g1 --frames 600
 
-The benchmark reports measurements; it does not open a microphone unless
---include-audio is supplied. Audio/STT measurements use the configured local
-Silero ONNX and faster-whisper models and never persist captured audio.
+The benchmark never opens a microphone. It measures the local Silero ONNX
+path, anchor snapshot, vision-loop overhead with/without the coordinator,
+process RSS, and optionally local faster-whisper inference.
 """
 from __future__ import annotations
 import argparse
@@ -77,6 +77,8 @@ def run(frames: int = 600, include_stt: bool = True) -> dict:
 
     result = {
         "frames": max(1, frames),
+        "vad_backend": "silero_onnx" if vad.using_onnx else ("energy_fallback" if vad._cfg.allow_energy_fallback else "fail_closed_unavailable"),
+        "vad_backend_error": vad.backend_error,
         "vad_latency_ms": {"p50": percentile(vad_ms, .50), "p95": percentile(vad_ms, .95),
                            "p99": percentile(vad_ms, .99)},
         "anchor_capture_latency_ms": {"p50": percentile(anchor_ms, .50),
@@ -97,14 +99,18 @@ def run(frames: int = 600, include_stt: bool = True) -> dict:
         "python_tracemalloc_peak_bytes_voice_sidecar": voice_peak,
     }
     if include_stt:
-        provider = FasterWhisperSttProvider(SttConfig())
+        provider = None
         try:
+            provider = FasterWhisperSttProvider(SttConfig())
             t0 = time.perf_counter()
             provider.transcribe(np.zeros(16000, dtype=np.float32), 1000)
             result["stt_inference_latency_ms"] = (time.perf_counter() - t0) * 1000.0
             result["stt_model_load_latency_ms"] = provider.load_latency_ms
+        except Exception as exc:
+            result["stt_error"] = str(exc)[:512]
         finally:
-            provider.close()
+            if provider is not None:
+                provider.close()
     try:
         import psutil
         result["process_rss_bytes"] = psutil.Process().memory_info().rss
