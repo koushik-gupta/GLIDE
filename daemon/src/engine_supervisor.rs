@@ -2229,7 +2229,15 @@ impl EngineSupervisor {
         }
         if let Some(mut voice) = self.voice_child.lock().unwrap().take() {
             info!("Stopping isolated voice worker...");
-            voice.terminate_and_reap(self.graceful_timeout.min(Duration::from_millis(750)));
+            // Give the worker time to consume voice.shutdown, stop PortAudio,
+            // purge volatile audio, emit worker_shutdown, and exit normally.
+            let deadline = Instant::now() + self.graceful_timeout.min(Duration::from_millis(750));
+            while Instant::now() < deadline && voice.is_alive() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if voice.is_alive() {
+                voice.terminate_and_reap(Duration::from_millis(100));
+            }
         }
         // 1. Notify the vision worker of orderly shutdown before closing its control pipe.
         if let Some(mut stdin) = self.worker_stdin.lock().unwrap().take() {
