@@ -7,9 +7,11 @@ import numpy as np
 
 from ai.src.voice.audio.capture import AudioFrame
 from ai.src.voice.schemas import (
-    ListeningState, SttMetrics, SttResult, VoiceControlEnvelope,
+    ListeningState, SttMetrics, VoiceControlEnvelope,
     VoiceControlType, VoiceEventType, decode_voice_event_line,
 )
+from ai.src.voice.recognition.base import SttResult
+
 from ai.src.voice.transport import VoiceEventStreamWriter
 from ai.src.voice.worker_main import VoiceWorkerRuntime
 
