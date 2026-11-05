@@ -38,7 +38,9 @@ def test_vad_fails_closed_without_model_unless_test_fallback_explicit():
 
 
 def test_utterance_preserves_first_onset_timestamp_and_endpoints():
-    vad = SileroVadDetector(VadConfig(allow_energy_fallback=True))
+    vad = SileroVadDetector(VadConfig(
+        onnx_model_path="/definitely/missing/model.onnx", allow_energy_fallback=True
+    ))
     manager = UtteranceManager(UtteranceConfig(onset_confirm_frames=2,
                                                 min_speech_duration_ms=32,
                                                 min_silence_duration_ms=64,
@@ -152,3 +154,83 @@ def test_callback_health_detects_stream_with_no_first_frame(monkeypatch):
     assert healthy is False
     assert message == "Audio callback stalled for 601 ms"
     capture.stop()
+
+
+def test_silero_v6_onnx_uses_128_state_and_64_sample_context(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from ai.src.voice.audio import vad as vad_module
+
+    model_path = tmp_path / "silero_vad_v6.onnx"
+    model_path.write_bytes(b"fake model")
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = []
+
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="input", shape=[1, 576]),
+                SimpleNamespace(name="h", shape=[1, 1, 128]),
+                SimpleNamespace(name="c", shape=[1, 1, 128]),
+            ]
+
+        def get_outputs(self):
+            return [
+                SimpleNamespace(name="output"),
+                SimpleNamespace(name="hn"),
+                SimpleNamespace(name="cn"),
+            ]
+
+        def run(self, _outputs, feeds):
+            self.calls.append({key: value.copy() for key, value in feeds.items()})
+            assert feeds["input"].shape == (1, 576)
+            assert feeds["h"].shape == (1, 1, 128)
+            assert feeds["c"].shape == (1, 1, 128)
+            return (
+                np.array([[0.9]], dtype=np.float32),
+                np.ones((1, 1, 128), dtype=np.float32),
+                np.ones((1, 1, 128), dtype=np.float32),
+            )
+
+    fake_session = FakeSession()
+
+    class FakeOrt:
+        class SessionOptions:
+            def __init__(self):
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+
+        @staticmethod
+        def InferenceSession(*_args, **_kwargs):
+            return fake_session
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", FakeOrt)
+    monkeypatch.setattr(vad_module, "now_monotonic_ms", lambda: 10_000)
+    detector = SileroVadDetector(VadConfig(onnx_model_path=str(model_path)))
+
+    detector._infer_locked(np.full(512, 0.25, dtype=np.float32))
+    detector._infer_locked(np.full(512, 0.50, dtype=np.float32))
+
+    assert fake_session.calls[0]["input"].shape == (1, 576)
+    assert np.all(fake_session.calls[0]["input"][:, :64] == 0.0)
+    assert np.all(fake_session.calls[1]["input"][:, :64] == 0.25)
+    assert np.all(fake_session.calls[1]["input"][:, 64:] == 0.50)
+
+
+def test_explicit_missing_vad_model_does_not_auto_discover_other_models(tmp_path, monkeypatch):
+    import sys
+    from ai.src.voice.audio.vad import SileroVadDetector, VadConfig
+
+    package_dir = tmp_path / "faster_whisper"
+    assets_dir = package_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "silero_vad_v6.onnx").write_bytes(b"other model")
+    package = type(sys)("faster_whisper")
+    package.__file__ = str(package_dir / "__init__.py")
+    monkeypatch.setitem(sys.modules, "faster_whisper", package)
+
+    with pytest.raises(RuntimeError, match="ONNX model unavailable"):
+        SileroVadDetector(VadConfig(
+            onnx_model_path=str(tmp_path / "explicitly-missing.onnx")
+        ))
