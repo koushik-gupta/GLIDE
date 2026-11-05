@@ -80,12 +80,22 @@ class FakeStt:
 def _runtime(capture=None, vad=None, manager=None, stt=None, sink=None):
     sink = sink or io.StringIO()
     writer = VoiceEventStreamWriter(sink)
+    holder = {}
+    class StopAfterReadyWriter:
+        def emit(self, event):
+            result = writer.emit(event)
+            if event.event_type == VoiceEventType.WORKER_READY:
+                holder["runtime"]._stop_event.set()
+            return result
+        def close(self):
+            writer.close()
     runtime = VoiceWorkerRuntime(
         capture=capture or FakeCapture(), vad=vad or FakeVad(),
         utterance_mgr=manager or FakeUtteranceManager(),
-        stt=stt or FakeStt(), event_writer=writer,
+        stt=stt or FakeStt(), event_writer=StopAfterReadyWriter(),
         ctrl_in_stream=io.StringIO(""), health_interval_s=3600,
     )
+    holder["runtime"] = runtime
     return runtime, sink
 
 
