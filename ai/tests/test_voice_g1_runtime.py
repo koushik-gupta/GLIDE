@@ -27,12 +27,17 @@ def test_software_mute_purges_buffer_and_prevents_frame_delivery():
 
 
 def test_vad_fails_closed_without_model_unless_test_fallback_explicit():
-    with pytest.raises(RuntimeError):
-        SileroVadDetector(VadConfig(onnx_model_path="/definitely/missing/model.onnx"))
-    vad = SileroVadDetector(VadConfig(onnx_model_path="/definitely/missing/model.onnx",
-                                      allow_energy_fallback=True))
-    vad.set_tts_lockout(True)
+    vad = SileroVadDetector(VadConfig(onnx_model_path="/definitely/missing/model.onnx"))
+    assert vad.using_onnx is False
+    assert "ONNX model unavailable" in vad.backend_error
     assessment = vad.evaluate_frame(frame(1, 1000))
+    assert assessment.speech_probability == 0.0
+    assert assessment.is_speech_onset_candidate is False
+
+    fallback_vad = SileroVadDetector(VadConfig(
+        onnx_model_path="/definitely/missing/model.onnx", allow_energy_fallback=True))
+    fallback_vad.set_tts_lockout(True)
+    assessment = fallback_vad.evaluate_frame(frame(1, 1000))
     assert assessment.suppressed_by_tts
     assert assessment.speech_probability == 0.0
 
@@ -230,7 +235,10 @@ def test_explicit_missing_vad_model_does_not_auto_discover_other_models(tmp_path
     package.__file__ = str(package_dir / "__init__.py")
     monkeypatch.setitem(sys.modules, "faster_whisper", package)
 
-    with pytest.raises(RuntimeError, match="ONNX model unavailable"):
-        SileroVadDetector(VadConfig(
-            onnx_model_path=str(tmp_path / "explicitly-missing.onnx")
-        ))
+    detector = SileroVadDetector(VadConfig(
+        onnx_model_path=str(tmp_path / "explicitly-missing.onnx")
+    ))
+    assert detector.using_onnx is False
+    assert "ONNX model unavailable" in detector.backend_error
+    assessment = detector.evaluate_frame(frame(1, 1000))
+    assert assessment.speech_probability == 0.0
