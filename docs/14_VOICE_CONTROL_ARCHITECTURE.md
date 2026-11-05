@@ -15,7 +15,7 @@ GLIDE will add local, context-aware voice commands as a cooperative input modali
 
 **Architecture decision:** Document 16 v0.2 is accepted as the voice architecture baseline, with the implementation boundaries and delivery gates consolidated here.
 
-**Authorized starting point: V1-G1 only.** Begin with the supervised audio worker, push-to-talk, mute, VAD, local STT and benchmark harness. G1 must execute no operating-system or application actions. Do not implement pointer, click, scroll, media, browser or window actions until their later group is authorized by the preceding exit gates.
+**Authorized starting point: integrated V1-G1 bring-up.** Start the existing hand/gaze vision-interaction runtime and the supervised voice runtime together as one GLIDE session. Voice uses continuously active microphone capture with VAD-based speech detection from application startup; push-to-talk is not the default interaction model. A visible mute control must let the user immediately disable microphone capture. G1 connects the voice event stream to the existing interaction process for observation and integration testing, but performs **zero operating-system or application actions**. We will improve cross-modality coordination, arbitration and conflict resolution in later groups; this does not authorize independent action dispatch by either modality.
 
 This is an architecture and implementation plan, not evidence that voice functionality has already been implemented or hardware-validated.
 
@@ -33,8 +33,8 @@ Before creating the voice implementation branch, sync the validated integration 
 
 ### 2.1 Goals
 
-- Provide local push-to-talk voice commands with visible listening and mute state.
-- Keep microphone capture, VAD and STT isolated from the 60 Hz vision/interaction process.
+- Provide always-available local voice input after GLIDE starts, with VAD-based speech detection and a clearly visible, immediately accessible mute state.
+- Run microphone capture, VAD and STT in a separately supervised worker while starting it alongside the vision/interaction runtime.
 - Reuse GLIDE's existing modality arbitration, safety state, InputClient and C++ InputRouter.
 - Resolve contextual commands against cached application/runtime state and a speech-start snapshot.
 - Fail closed on uncertain recognition, stale context, IPC loss, supervisor failure or physical override.
@@ -43,7 +43,7 @@ Before creating the voice implementation branch, sync the validated integration 
 
 ### 2.2 V1 scope
 
-V1 is delivered in seven gated groups. The initial command grammar is English, with Indian-English accent tolerance explicitly measured during G1.
+V1 is delivered in seven gated groups. The initial command grammar is English, with Indian-English accent tolerance explicitly measured during G1. Microphone capture starts with the GLIDE session unless the user has muted it.
 
 | Domain | V1 capability (enabled only in its group) |
 |---|---|
@@ -63,7 +63,8 @@ V1 is delivered in seven gated groups. The initial command grammar is English, w
 - Arbitrary shell, PowerShell, CMD or executable invocation.
 - File deletion, OS shutdown, purchase/form submission.
 - Generic UI Automation control targeting such as “click the Save button”.
-- Always-on recording and default wake-word activation.
+- Persisting raw microphone audio by default. (Live microphone monitoring for VAD is distinct from recording/persisting audio.)
+- Wake-word activation; V1 uses application-session listening with explicit mute control, not a wake word.
 - Speaker biometric identification.
 - V1 Firefox/Safari adapters and non-Windows native voice adapters.
 - Voice-driven gesture sensitivity or gaze calibration.
@@ -125,9 +126,10 @@ A worker-supplied candidate is never an authorization token.
 ### 4.1 Startup, listening and failure behavior
 
 - Supervisor starts `worker_main.py` in supervised mode and establishes a dedicated bounded IPC channel (or supervised stdio bridge).
-- Worker initializes VAD and preloads the selected STT model while the microphone remains closed/stopped until the user explicitly arms listening.
-- PTT release ends the capture window and allows endpointing/transcription to complete.
-- Hardware/software mute must prevent capture/processing and expose a visible state.
+- When GLIDE starts, the worker initializes VAD/STT and opens the selected microphone automatically; capture remains in volatile memory for live VAD/STT processing only.
+- VAD detects speech onset and endpoint continuously; the worker emits an utterance for transcription after endpointing.
+- A visible software mute control must stop microphone capture/processing immediately. Hardware mute state should be detected where the device/OS exposes it; never claim hardware mute if it cannot be observed.
+- There is no push-to-talk hold/release requirement in the default V1 interaction flow.
 - Mic permission failure, unplug or callback stall cancels the partial utterance and enters a degraded/no-microphone state. Hand and gaze remain operational.
 - Worker detects supervisor/interaction-worker loss, closes the audio stream and exits.
 - Restart policy: bounded exponential backoff; maximum three restarts in 60 seconds, then latch voice-disabled fault without disabling hand/gaze.
@@ -363,7 +365,7 @@ Progression is sequential. Each group must pass its exit gate before the next gr
 
 | Group | Scope | Exit gate |
 |---|---|---|
-| **V1-G1 — Audio/STT foundation** | Supervised worker, WASAPI capture, PTT/mute, Silero VAD, faster-whisper provider, TTS lockout, benchmark harness. **Zero OS/application actions.** | Worker crash/supervisor-loss/mic-unplug tests pass; mute/PTT prevents capture when inactive; benchmark recorded; vision-loop p95 unchanged within an agreed tolerance; no raw audio persistence. |
+| **V1-G1 — Integrated runtime bring-up** | Start vision/interaction and supervised voice worker together; automatic microphone startup, software mute, Silero VAD, faster-whisper, bounded event transport into the interaction process, TTS lockout and benchmark harness. Transcripts/events are observation-only. **Zero OS/application actions.** | Both runtimes start and remain healthy together; worker crash/supervisor-loss/mic-unplug and mute tests pass; speech events/transcripts reach the interaction process; vision-loop p95 stays within agreed tolerance; no raw audio persistence. |
 | **V1-G2 — Reflex safety** | VoiceCoordinator skeleton, deterministic grammar for stop/cancel/pause/resume/emergency stop, HybridOrchestrator/InputClient integration. | Stop preempts active operation; held inputs are safely released; IPC loss fails closed; voice cannot clear D4 STOPPED. |
 | **V1-G3 — Pointer and bounded scroll** | SpeechStartAnchor, click/double-click, guarded right-click, directional cursor steps, scroll lease. | Speech-start target revalidation; D3 physical override cancellation; duplicate suppression; scroll self-expiry and all cancellation triggers pass. |
 | **V1-G4 — Media and volume** | GSMTC, Core Audio, browser/native media reconciliation. | Directional state changes verified; ambiguous multiple sessions clarify; unknown state fails closed. |
@@ -376,12 +378,14 @@ Progression is sequential. Each group must pass its exit gate before the next gr
 - [ ] Inspect current supervisor/worker lifecycle and reuse established D1/D2 supervision patterns.
 - [ ] Define frozen event schemas and bounded worker/coordinator transport.
 - [ ] Add `ai/src/voice/worker_main.py` skeleton.
-- [ ] Implement audio capture abstraction with PTT and mute gates.
-- [ ] Implement Silero VAD wrapper and speech onset/endpoint eventing.
+- [ ] Start the voice worker automatically alongside the vision/interaction runtime under the existing supervisor.
+- [ ] Implement microphone capture with automatic startup, immediate software mute, and safe device-loss handling; no PTT gate.
+- [ ] Implement Silero VAD wrapper and continuous speech onset/endpoint eventing.
 - [ ] Implement STT provider interface and faster-whisper benchmark runner.
+- [ ] Connect transcript/event delivery to the interaction process in observation-only mode; do not dispatch actions.
 - [ ] Add TTS/VAD lockout event handling.
 - [ ] Add mic unplug, callback stall, worker crash and supervisor-loss tests.
-- [ ] Verify no OS/application action can be emitted in G1.
+- [ ] Verify no OS/application action can be emitted in G1; transcript delivery is observation-only.
 - [ ] Benchmark CPU/RAM, STT latency/accuracy and vision-loop impact on target hardware.
 - [ ] Record results and explicitly sign off the G1 exit gate before G2.
 
@@ -456,7 +460,7 @@ ai/src/voice/
 |---|---|
 | ADR-V01 | One HybridOrchestrator/VoiceCoordinator and one InputClient session; separate supervised audio worker |
 | ADR-V02 | faster-whisper int8 CPU behind an STT provider interface; base.en vs small.en selected by G1 benchmark |
-| ADR-V03 | PTT and explicit armed listening only in V1; visible mute; no raw audio persistence |
+| ADR-V03 | Automatic microphone startup with GLIDE and continuous VAD-based listening; visible immediate software mute; no raw audio persistence; no PTT requirement in the default V1 flow |
 | ADR-V04 | Anchor pointer owner/coordinates and foreground HWND at speech onset; revalidate before commit |
 | ADR-V05 | Reflex stop/cancel/pause/emergency-stop path bypasses external context providers |
 | ADR-V06 | One bounded, self-expiring scroll lease with explicit cancellation triggers |
