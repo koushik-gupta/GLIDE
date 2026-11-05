@@ -235,6 +235,7 @@ pub struct RuntimePaths {
     pub engine_bin: PathBuf,
     pub python_bin: PathBuf,
     pub worker_script: PathBuf,
+    pub voice_worker_script: PathBuf,
     pub ipc_endpoint: String,
 }
 
@@ -315,6 +316,20 @@ impl RuntimePaths {
             )?
         };
 
+        // 4. Resolve the isolated voice worker independently so packaged
+        // layouts and explicit deployments can override its entry point.
+        let voice_worker_script = if let Ok(explicit) = env::var("GLIDE_VOICE_WORKER_SCRIPT") {
+            let p = PathBuf::from(explicit.trim());
+            if !p.is_file() {
+                anyhow::bail!("GLIDE_VOICE_WORKER_SCRIPT does not point to an existing file: {:?}", p);
+            }
+            p
+        } else {
+            Self::find_voice_worker_script(roots).unwrap_or_else(|| {
+                workspace_root.join("ai").join("src").join("voice").join("worker_main.py")
+            })
+        };
+
         // 4. Resolve Python interpreter (prefer project virtualenv or VIRTUAL_ENV)
         let python_bin = if let Ok(explicit) = env::var("GLIDE_PYTHON_BIN") {
             let p = PathBuf::from(explicit.trim());
@@ -334,6 +349,7 @@ impl RuntimePaths {
             engine_bin,
             python_bin,
             worker_script,
+            voice_worker_script,
             ipc_endpoint,
         })
     }
@@ -381,6 +397,21 @@ impl RuntimePaths {
                 if cand.is_file() {
                     return Some(cand);
                 }
+            }
+        }
+        None
+    }
+
+    pub fn find_voice_worker_script(roots: &[PathBuf]) -> Option<PathBuf> {
+        let rel_paths = [
+            "ai/src/voice/worker_main.py",
+            "resources/ai/src/voice/worker_main.py",
+            "src/voice/worker_main.py",
+        ];
+        for root in roots {
+            for rel in &rel_paths {
+                let candidate = root.join(rel);
+                if candidate.is_file() { return Some(candidate); }
             }
         }
         None
@@ -1758,7 +1789,7 @@ impl EngineSupervisor {
         }
         let _lifecycle = self.lifecycle_lock.lock().unwrap();
         if self.shutdown.is_triggered() { anyhow::bail!("Cannot start voice worker during shutdown"); }
-        let script = self.paths.workspace_root.join("ai").join("src").join("voice").join("worker_main.py");
+        let script = self.paths.voice_worker_script.clone();
         if !script.is_file() {
             let msg = format!("Voice worker script not found: {:?}", script);
             self.health.lock().unwrap().voice_last_error = msg.clone();
@@ -1779,7 +1810,9 @@ impl EngineSupervisor {
         let compute = env::var("GLIDE_VOICE_COMPUTE_TYPE").unwrap_or_else(|_| "int8".to_string());
         let threads = env::var("GLIDE_VOICE_CPU_THREADS").unwrap_or_else(|_| "4".to_string());
         let mut cmd = Command::new(&self.paths.python_bin);
-        let ai_src = self.paths.workspace_root.join("ai").join("src");
+        let ai_src = script.parent().and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.paths.workspace_root.join("ai").join("src"));
         cmd.arg("-u").arg("-m").arg("voice.worker_main").arg("--supervisor-pid").arg(std::process::id().to_string())
             .arg("--model").arg(model).arg("--compute-type").arg(compute).arg("--cpu-threads").arg(threads)
             .current_dir(&ai_src)
