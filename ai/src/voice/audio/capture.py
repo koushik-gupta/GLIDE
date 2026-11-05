@@ -138,11 +138,22 @@ class AudioCapture:
                 stream, self._stream = self._stream, None
                 self._stream_active = False
             self._cond.notify_all()
+        stop_error = None
         if stream is not None:
             try:
                 stream.stop()
-            finally:
+            except Exception as exc:
+                stop_error = exc
+            try:
                 stream.close()
+            except Exception as exc:
+                stop_error = stop_error or exc
+        if stop_error is not None:
+            self._set_error("AUDIO_STREAM_STOP_FAILED", stop_error)
+            # The software-muted flag and volatile-buffer purge have already
+            # happened, so a failed device close must never resume capture.
+            if target:
+                return False
         if not target:
             return self.start() if self._start_stream_enabled else True
         return True
