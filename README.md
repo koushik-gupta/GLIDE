@@ -1,4 +1,4 @@
-<!-- GLIDE project README: local SMIL animation + readme-typing-svg + Shields.io. -->
+<!-- GLIDE project README: readme-typing-svg + Shields.io. -->
 
 <p align="center">
   <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=34&duration=2600&pause=900&color=7CFFB2&center=true&vCenter=true&repeat=true&width=760&height=66&lines=GLIDE;Move+naturally.+Control+directly.;A+more+natural+desktop+experience." alt="GLIDE — move naturally, control directly" />
@@ -42,18 +42,18 @@ The product is being built around three complementary modalities:
 |---|---|
 | **Hand** | Primary control for pointer movement, pinch interactions and scrolling |
 | **Gaze** | Pointer positioning, with calibration and smoothing |
-| **Voice** | A future explicit, allow-listed action layer — never arbitrary command execution |
+| **Voice** | Planned always-available voice input with VAD; future actions will be allow-listed and policy-checked |
 
-Voice interaction is a roadmap item, not an implemented feature. The current Python prototype also retains some legacy gaze behaviour: fixation-based cursor jumps are implemented, while wink clicking is disabled by default.
+Voice implementation has not started yet. The approved first step is an integrated runtime bring-up: voice capture starts with GLIDE, VAD detects speech, and transcripts reach the interaction runtime in observation-only mode. A visible software mute is required; push-to-talk is not the default. G1 will not dispatch OS or application actions. The current Python prototype also retains some legacy gaze behaviour: fixation-based cursor jumps are implemented, while wink clicking is disabled by default.
 
 ## Interaction in motion
 
 <p align="center">
-  <img src="docs/assets/glide-interaction-loop.gif" alt="Animated interaction flow for the current Windows prototype: webcam capture moves through the Python controller to Windows pointer input. C++ and the desktop interface are shown separately." width="100%" />
+  <img src="docs/assets/glide-interaction-loop.svg" alt="Current Windows prototype flow: webcam capture moves through the Python controller to Windows pointer input. C++ and the desktop interface are shown separately." width="100%" />
 </p>
 
 <p align="center">
-  <sub>The animated pulse illustrates the current Windows-specific Python prototype path; it is not a live telemetry feed. <a href="docs/assets/glide-interaction-loop.svg">View the static SVG version</a>.</sub>
+  <sub>Static architecture illustration of the current Windows-specific Python prototype path. It is not a live telemetry feed.</sub>
 </p>
 
 ## Capabilities
@@ -109,7 +109,7 @@ GLIDE is a work in progress. The repository contains multiple components, but th
 | C++ native input engine | <img src="https://img.shields.io/badge/BUILDS%20%26%20TESTS-91F5B4?style=flat-square&labelColor=17231D" alt="Builds and tests" /> Separate from the active Python path |
 | React + Vite interface | <img src="https://img.shields.io/badge/IN%20DEVELOPMENT-D7B56D?style=flat-square&labelColor=17231D" alt="In development" /> |
 | Rust desktop service | <img src="https://img.shields.io/badge/INTEGRATION%20WORK-D7B56D?style=flat-square&labelColor=17231D" alt="Integration work" /> |
-| Voice commands | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
+| Voice runtime | <img src="https://img.shields.io/badge/G1%20NOT%20STARTED-88958E?style=flat-square&labelColor=17231D" alt="G1 not started" /> Integrated startup, automatic microphone capture, VAD, software mute and observation-only transcript delivery are specified in [Voice Control Architecture](docs/14_VOICE_CONTROL_ARCHITECTURE.md) |
 | Persistent gaze calibration | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
 
 **Important:** the currently runnable controller is <code>ai/src/main_hybrid.py</code>. It sends input directly through Python's Windows input layer; this is a prototype implementation detail, not the target architecture. The C++ engine has its own IPC server and input routing, but the active Python controller does not yet send events through it. The approved migration is to make the shared Python worker send versioned intents through user-scoped local IPC to the C++ native input engine, with Win32, Quartz/CoreGraphics, XTest and Portal + EIS/libei backends. Launching both processes does not connect them.
@@ -342,5 +342,5 @@ The Python runtime attempts to release held mouse buttons during shutdown. The s
 </p>
 
 <p align="center">
-  <sub>Animated interaction map: local GIF · Static fallback: SVG · Animated text: <a href="https://github.com/DenverCoder1/readme-typing-svg">readme-typing-svg</a> · Badges: <a href="https://shields.io/">Shields.io</a></sub>
+  <sub>Animated text: <a href="https://github.com/DenverCoder1/readme-typing-svg">readme-typing-svg</a> · Badges: <a href="https://shields.io/">Shields.io</a></sub>
 </p>
