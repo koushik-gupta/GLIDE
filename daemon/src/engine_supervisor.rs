@@ -1661,7 +1661,7 @@ impl EngineSupervisor {
                             let allowed = matches!(command_type,
                                 "voice.set_mute" | "voice.tts_lockout" | "voice.ping");
                             if value.get("schema_version").and_then(Value::as_u64) == Some(1) && allowed {
-                                let line = format!("GLIDE_VOICE_CTRL {}\\n", value);
+                                let line = format!("GLIDE_VOICE_CTRL {}\n", value);
                                 if let Ok(mut guard) = voice_forward_stdin.lock() {
                                     if let Some(stdin) = guard.as_mut() {
                                         let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
@@ -1975,17 +1975,7 @@ impl EngineSupervisor {
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            /* unreachable */
-            let h = self.health.lock().unwrap().clone();
-            return Ok(WorkerControlOutcome {
-                request_id: generate_unique_session_id("voice-ctrl"),
-                action: action.to_string(), ok: true, status: "SUCCESS".to_string(),
-                session_state: if h.voice_worker_ready { "VOICE_READY".to_string() } else { "VOICE_STARTING".to_string() },
-                paused: false, session_id: String::new(), error: String::new(),
-                voice: json!({"worker_alive":h.voice_worker_alive,"worker_ready":h.voice_worker_ready,
-                    "listening_state":h.voice_listening_state,"software_muted":h.voice_software_muted,
-                    "hardware_mute":h.voice_hardware_mute,"observation_only_g1":true}),
-            });
+
         }
         self.refresh_liveness();
         {
