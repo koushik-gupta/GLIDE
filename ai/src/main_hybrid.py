@@ -581,35 +581,6 @@ class HybridOrchestrator:
             )
             self.voice_coordinator.start()
 
-    def _request_supervisor_voice_control(self, envelope) -> bool:
-        """Ask the Rust parent to control its separately-owned voice child."""
-        payload = {"schema_version": 1, **envelope.to_dict()}
-        line = "GLIDE_VOICE_CTRL_REQUEST " + json.dumps(payload, separators=(",", ":")) + "\n"
-        try:
-            with self._voice_control_lock:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-            return True
-        except (OSError, ValueError):
-            return False
-
-    def set_voice_mute(self, muted: bool) -> bool:
-        if self.voice_coordinator is None:
-            return False
-        return self.voice_coordinator.set_software_mute(bool(muted))
-
-    def notify_tts_playback(self, speaking: bool, tail_guard_ms: int = 250) -> bool:
-        if self.voice_coordinator is None:
-            return False
-        return self.voice_coordinator.notify_tts_playback(bool(speaking), tail_guard_ms)
-
-    def voice_status(self) -> dict:
-        if self.voice_coordinator is None:
-            return {"enabled": False, "worker_alive": False, "worker_ready": False,
-                    "listening_state": "STOPPED", "software_muted": True,
-                    "hardware_mute": "UNKNOWN", "observation_only_g1": True}
-        return self.voice_coordinator.status().to_dict()
-
         self._trace_file = None
         self._trace_writer = None
         if trace_path:
@@ -640,6 +611,37 @@ class HybridOrchestrator:
                     "mouse_override",
                 ]
             )
+
+
+    def _request_supervisor_voice_control(self, envelope) -> bool:
+        """Ask the Rust parent to control its separately-owned voice child."""
+        payload = {"schema_version": 1, **envelope.to_dict()}
+        line = "GLIDE_VOICE_CTRL_REQUEST " + json.dumps(payload, separators=(",", ":")) + "\n"
+        try:
+            with self._voice_control_lock:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def set_voice_mute(self, muted: bool) -> bool:
+        if self.voice_coordinator is None:
+            return False
+        return self.voice_coordinator.set_software_mute(bool(muted))
+
+    def notify_tts_playback(self, speaking: bool, tail_guard_ms: int = 250) -> bool:
+        if self.voice_coordinator is None:
+            return False
+        return self.voice_coordinator.notify_tts_playback(bool(speaking), tail_guard_ms)
+
+    def voice_status(self) -> dict:
+        if self.voice_coordinator is None:
+            return {"enabled": False, "worker_alive": False, "worker_ready": False,
+                    "listening_state": "STOPPED", "software_muted": True,
+                    "hardware_mute": "UNKNOWN", "observation_only_g1": True}
+        return self.voice_coordinator.status().to_dict()
+
 
     def _on_native_state_changed(self, session_state: str, paused: bool) -> None:
         """Callback invoked when the authoritative native C++ SessionState changes (D5)."""
