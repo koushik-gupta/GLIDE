@@ -12,10 +12,10 @@ Run the full Python suite:
 python -m pytest ai/tests -q
 ```
 
-Run only the voice suite with verbose test names:
+Run the focused voice suite with verbose test names:
 
 ```bash
-python -m pytest ai/tests -m voice -vv
+python -m pytest ai/tests/test_voice_g1_*.py -vv
 ```
 
 The voice tests are designed to be deterministic and hardware-independent:
