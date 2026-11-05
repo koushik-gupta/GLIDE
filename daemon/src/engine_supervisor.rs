@@ -1906,7 +1906,10 @@ impl EngineSupervisor {
             return Err(e);
         }
         if let Err(e) = self.start_voice_worker() {
-            warn!("Voice subsystem unavailable; hand/gaze runtime continues: {}", e);
+            warn!("Voice worker initial spawn failed; applying restart policy: {}", e);
+            if let Err(restart_err) = self.restart_voice_worker() {
+                warn!("Voice subsystem unavailable; hand/gaze runtime continues: {}", restart_err);
+            }
         }
         Ok(())
     }
