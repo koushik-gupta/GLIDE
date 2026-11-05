@@ -120,3 +120,35 @@ def test_transcript_normalization_collapses_whitespace_and_punctuation():
     from ai.src.voice.recognition.base import normalize_transcript
 
     assert normalize_transcript("  CLICK,   The BUTTON! ") == "click the button"
+
+
+def test_callback_health_detects_stream_with_no_first_frame(monkeypatch):
+    import sys
+    from ai.src.voice.audio import capture as capture_module
+
+    class FakeStream:
+        device = "test-microphone"
+        def start(self):
+            pass
+        def stop(self):
+            pass
+        def close(self):
+            pass
+
+    class FakeSoundDevice:
+        @staticmethod
+        def InputStream(**_kwargs):
+            return FakeStream()
+
+    monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice)
+    clock = {"now": 1000}
+    monkeypatch.setattr(capture_module, "now_monotonic_ms", lambda: clock["now"])
+    capture = AudioCapture(AudioCaptureConfig(callback_stall_ms=500), start_stream=False)
+    assert capture.start()
+    clock["now"] = 1601
+
+    healthy, message = capture.check_callback_health()
+
+    assert healthy is False
+    assert message == "Audio callback stalled for 601 ms"
+    capture.stop()

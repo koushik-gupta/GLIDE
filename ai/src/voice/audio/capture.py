@@ -46,6 +46,7 @@ class AudioCapture:
         self._device_name = ""
         self._frame_counter = 0
         self._last_frame_monotonic_ms = 0
+        self._stream_started_monotonic_ms = 0
         self._last_error_code = ""
         self._last_error_message = ""
         self._stopped = False
@@ -86,6 +87,7 @@ class AudioCapture:
                     stream.stop(); stream.close(); return False
                 self._stream = stream
                 self._stream_active = True
+                self._stream_started_monotonic_ms = now_monotonic_ms()
                 self._device_name = str(getattr(stream, "device", "") or "")
             return True
         except Exception as exc:
@@ -148,7 +150,7 @@ class AudioCapture:
     def check_callback_health(self, now_ms=None):
         with self._lock:
             if self._software_muted or not self._stream_active: return True, ""
-            last = self._last_frame_monotonic_ms
+            last = self._last_frame_monotonic_ms or self._stream_started_monotonic_ms
         cur = now_monotonic_ms() if now_ms is None else int(now_ms)
         if last and cur - last > self._cfg.callback_stall_ms:
             return False, f"Audio callback stalled for {cur-last} ms"
