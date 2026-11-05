@@ -7,7 +7,7 @@ import numpy as np
 
 from ai.src.voice.audio.capture import AudioFrame
 from ai.src.voice.schemas import (
-    ListeningState, SttMetrics, VoiceControlEnvelope,
+    HardwareMuteStatus, ListeningState, SttMetrics, VoiceControlEnvelope,
     VoiceControlType, VoiceEventType, decode_voice_event_line,
 )
 from ai.src.voice.recognition.base import SttResult
@@ -96,7 +96,7 @@ def _runtime(capture=None, vad=None, manager=None, stt=None, sink=None):
         utterance_mgr=manager or FakeUtteranceManager(),
         stt=stt or FakeStt(), event_writer=StopAfterReadyWriter(),
         ctrl_in_stream=io.StringIO(""), health_interval_s=3600,
-        hardware_mute_probe=lambda: __import__("ai.src.voice.schemas", fromlist=["HardwareMuteStatus"]).HardwareMuteStatus.UNKNOWN,
+        hardware_mute_probe=lambda: HardwareMuteStatus.UNKNOWN,
     )
     holder["runtime"] = runtime
     return runtime, sink
