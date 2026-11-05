@@ -1677,7 +1677,6 @@ impl EngineSupervisor {
         let voice_forward_stdin = Arc::clone(&self.voice_stdin);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
-            let mut last_sequence = 0u64;
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.contains("GLIDE_WORKER_READY") {
