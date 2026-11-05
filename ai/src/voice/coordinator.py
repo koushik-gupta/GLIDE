@@ -30,6 +30,14 @@ class VoiceRuntimeStatus:
     last_error_code:str
     last_error_message:str
     observation_only_g1:bool=True
+    def to_dict(self):
+        return {"enabled":self.enabled,"worker_alive":self.worker_alive,"worker_ready":self.worker_ready,
+            "listening_mode":self.listening_mode,"listening_state":self.listening_state,
+            "software_muted":self.software_muted,"hardware_mute":self.hardware_mute,
+            "device_name":self.device_name,"restart_count":self.restart_count,
+            "fault_latched":self.fault_latched,"last_transcript":self.last_transcript,
+            "last_utterance_id":self.last_utterance_id,"last_error_code":self.last_error_code,
+            "last_error_message":self.last_error_message,"observation_only_g1":True}
 
 class VoiceCoordinator:
     OBSERVATION_ONLY_G1=True
