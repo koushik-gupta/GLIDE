@@ -1444,8 +1444,10 @@ def start_daemon_control_listener(
                             else:
                                 if _action == "voice_mute":
                                     _ok = orchestrator.set_voice_mute(True)
+                                    expected_muted = True
                                 elif _action == "voice_unmute":
                                     _ok = orchestrator.set_voice_mute(False)
+                                    expected_muted = False
                                 elif _action == "voice_tts_lockout":
                                     _ok = orchestrator.notify_tts_playback(
                                         bool(_req.get("speaking", False)),
@@ -1453,7 +1455,21 @@ def start_daemon_control_listener(
                                     )
                                 else:
                                     _ok = True
-                                _error = "" if _ok else "Voice control pipe is unavailable"
+                                if _ok and _action in ("voice_mute", "voice_unmute"):
+                                    deadline = time.monotonic() + 1.5
+                                    while time.monotonic() < deadline:
+                                        _status = orchestrator.voice_status()
+                                        _expected_state = "MUTED" if expected_muted else "LISTENING"
+                                        if (_status.get("software_muted") is expected_muted
+                                                and _status.get("listening_state") == _expected_state):
+                                            break
+                                        if _status.get("listening_state") == "DEGRADED_NO_MIC":
+                                            _ok = False
+                                            break
+                                        time.sleep(0.01)
+                                    else:
+                                        _ok = False
+                                _error = "" if _ok else "Voice worker did not acknowledge the requested state"
                                 _voice = orchestrator.voice_status()
                             _vresp = {
                                 "request_id": str(_req.get("request_id", "")),
