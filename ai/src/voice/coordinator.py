@@ -38,7 +38,7 @@ class VoiceCoordinator:
     def __init__(self,anchor_provider:Optional[AnchorProviderProtocol]=None,*,enabled=True,
         manage_worker_process=True,worker_script:Optional[str]=None,python_exe:Optional[str]=None,
         start_muted=False,extra_worker_args=None,on_observation:Optional[Callable]=None,
-        backoff_delays=(0.25,0.5,1.0),restart_window_s=60.0,max_restarts=3):
+        backoff_delays=(0.25,0.75,1.5),restart_window_s=60.0,max_restarts=3):
         self._anchor_provider=anchor_provider; self._enabled=bool(enabled)
         self._manage_worker=bool(manage_worker_process); self._worker_script=Path(worker_script or Path(__file__).with_name("worker_main.py"))
         self._python_exe=python_exe or sys.executable; self._start_muted=bool(start_muted)
