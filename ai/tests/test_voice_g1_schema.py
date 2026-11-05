@@ -54,7 +54,7 @@ class VoiceSchemaTests(unittest.TestCase):
 
     def test_oversized_event_is_rejected(self):
         event = VoiceEventEnvelope(event_type=VoiceEventType.HEALTH, sequence=1,
-                                   device_name="x" * MAX_EVENT_BYTES)
+                                   utterance_id="x" * MAX_EVENT_BYTES)
         with self.assertRaises(SchemaValidationError):
             encode_voice_event_line(event)
 
