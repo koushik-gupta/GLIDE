@@ -1845,6 +1845,33 @@ impl EngineSupervisor {
         action: &str,
         timeout: Duration,
     ) -> std::result::Result<WorkerControlOutcome, ControlDispatchError> {
+        if matches!(action, "voice_mute" | "voice_unmute" | "voice_status" | "voice_tts_lockout") {
+            let mut stdin_guard = self.voice_stdin.lock().unwrap();
+            let Some(stdin) = stdin_guard.as_mut() else {
+                return Err(ControlDispatchError::WorkerNotConnected("Voice worker is not running".to_string()));
+            };
+            if action != "voice_status" {
+                let command = match action {
+                    "voice_mute" => json!({"schema_version":1,"command_type":"voice.set_mute","muted":true}),
+                    "voice_unmute" => json!({"schema_version":1,"command_type":"voice.set_mute","muted":false}),
+                    "voice_tts_lockout" => json!({"schema_version":1,"command_type":"voice.tts_lockout","tts_speaking":false,"tail_guard_ms":250}),
+                    _ => json!({}),
+                };
+                let line = format!("GLIDE_VOICE_CTRL {}\n", command);
+                stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush())
+                    .map_err(|e| ControlDispatchError::TransportError(e.to_string()))?;
+            }
+            let h = self.health.lock().unwrap().clone();
+            return Ok(WorkerControlOutcome {
+                request_id: generate_unique_session_id("voice-ctrl"),
+                action: action.to_string(), ok: true, status: "SUCCESS".to_string(),
+                session_state: if h.voice_worker_ready { "VOICE_READY".to_string() } else { "VOICE_STARTING".to_string() },
+                paused: false, session_id: String::new(), error: String::new(),
+                voice: json!({"worker_alive":h.voice_worker_alive,"worker_ready":h.voice_worker_ready,
+                    "listening_state":h.voice_listening_state,"software_muted":h.voice_software_muted,
+                    "hardware_mute":h.voice_hardware_mute,"observation_only_g1":true}),
+            });
+        }
         self.refresh_liveness();
         {
             let h = self.health.lock().unwrap();
