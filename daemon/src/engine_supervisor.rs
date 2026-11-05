@@ -1891,7 +1891,7 @@ impl EngineSupervisor {
     fn restart_voice_worker(&self) -> Result<()> {
         let delays = [250u64, 750, 1500];
         let limit = env::var("GLIDE_VOICE_MAX_RESTARTS").ok()
-            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(1, 10);
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(1, 3);
         for delay in delays {
             let now = Instant::now();
             let mut times = self.voice_restart_times.lock().unwrap();
