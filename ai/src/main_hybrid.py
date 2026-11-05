@@ -1455,27 +1455,16 @@ def start_daemon_control_listener(
                                     )
                                 else:
                                     _ok = True
-                                if _ok and _action in ("voice_mute", "voice_unmute"):
-                                    deadline = time.monotonic() + 1.5
-                                    while time.monotonic() < deadline:
-                                        _status = orchestrator.voice_status()
-                                        _expected_state = "MUTED" if expected_muted else "LISTENING"
-                                        if (_status.get("software_muted") is expected_muted
-                                                and _status.get("listening_state") == _expected_state):
-                                            break
-                                        if _status.get("listening_state") == "DEGRADED_NO_MIC":
-                                            _ok = False
-                                            break
-                                        time.sleep(0.01)
-                                    else:
-                                        _ok = False
-                                _error = "" if _ok else "Voice worker did not acknowledge the requested state"
+                                # Rust's API path performs acknowledged mute transitions.
+                                # This legacy in-band request path only confirms enqueueing;
+                                # never block the sole stdin reader needed for voice events.
+                                _error = "" if _ok else "Voice control request could not be queued"
                                 _voice = orchestrator.voice_status()
                             _vresp = {
                                 "request_id": str(_req.get("request_id", "")),
                                 "action": _action,
                                 "ok": bool(_ok),
-                                "status": "SUCCESS" if _ok else "VOICE_UNAVAILABLE",
+                                "status": ("REQUESTED" if _ok else "VOICE_UNAVAILABLE"),
                                 "session_state": client.session_state if client is not None else "VISION_ONLY",
                                 "paused": client.paused if client is not None else False,
                                 "session_id": client.session_id if client is not None else "",
