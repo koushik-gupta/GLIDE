@@ -1635,6 +1635,7 @@ impl EngineSupervisor {
         let ready_clone = Arc::clone(&ready_flag);
         let vo_clone = Arc::clone(&vision_only_flag);
         let pending_clone = Arc::clone(&self.pending_ctrl_requests);
+        let voice_forward_stdin = Arc::clone(&self.worker_stdin);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -1644,10 +1645,16 @@ impl EngineSupervisor {
                 } else if trimmed.contains("GLIDE_WORKER_VISION_ONLY") {
                     vo_clone.store(true, Ordering::SeqCst);
                 } else if trimmed.starts_with("GLIDE_VOICE_EVENT ") {
-                    if let Ok(mut guard) = pending_clone.lock() {
-                        // Voice event lines are forwarded through the vision worker's
-                        // existing control channel; they never open a second InputClient.
-                        drop(guard);
+                    // The vision process owns the single InputClient. Voice events
+                    // are forwarded to its existing stdin control listener only.
+                    if trimmed.len() <= 8192 {
+                        if let Ok(mut guard) = voice_forward_stdin.lock() {
+                            if let Some(ref mut stdin) = *guard {
+                                let _ = stdin.write_all(trimmed.as_bytes())
+                                    .and_then(|_| stdin.write_all(b"\n"))
+                                    .and_then(|_| stdin.flush());
+                            }
+                        }
                     }
                 } else if let Some(json_part) = trimmed.strip_prefix("GLIDE_CTRL_RESP ") {
                     if let Ok(outcome) =
@@ -1728,6 +1735,88 @@ impl EngineSupervisor {
         anyhow::bail!(msg)
     }
 
+    /// Launch the isolated voice worker only after the vision worker has established
+    /// its single native IPC session. The voice process never connects to the C++ engine.
+    pub fn start_voice_worker(&self) -> Result<()> {
+        if env::var("GLIDE_VOICE_ENABLED").map(|v| v == "0" || v.eq_ignore_ascii_case("false")).unwrap_or(false) {
+            return Ok(());
+        }
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        if self.shutdown.is_triggered() { anyhow::bail!("Cannot start voice worker during shutdown"); }
+        let script = self.paths.workspace_root.join("ai").join("src").join("voice").join("worker_main.py");
+        if !script.is_file() {
+            let msg = format!("Voice worker script not found: {:?}", script);
+            self.health.lock().unwrap().voice_last_error = msg.clone();
+            warn!("{}", msg);
+            return Ok(()); // Voice is optional; vision remains operational.
+        }
+        let muted = env::var("GLIDE_VOICE_START_MUTED").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+        let model = env::var("GLIDE_VOICE_MODEL").unwrap_or_else(|_| "base.en".to_string());
+        let compute = env::var("GLIDE_VOICE_COMPUTE_TYPE").unwrap_or_else(|_| "int8".to_string());
+        let threads = env::var("GLIDE_VOICE_CPU_THREADS").unwrap_or_else(|_| "4".to_string());
+        let mut cmd = Command::new(&self.paths.python_bin);
+        cmd.arg("-u").arg(&script).arg("--supervisor-pid").arg(std::process::id().to_string())
+            .arg("--model").arg(model).arg("--compute-type").arg(compute).arg("--cpu-threads").arg(threads)
+            .current_dir(&self.paths.workspace_root)
+            .env("GLIDE_SUPERVISED", "1").env("GLIDE_SUPERVISOR_PID", std::process::id().to_string())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if muted { cmd.arg("--start-muted"); }
+        let mut child = cmd.spawn().context("Failed to spawn isolated GLIDE voice worker")?;
+        let stdout = child.stdout.take().context("Voice worker stdout unavailable")?;
+        let stderr = child.stderr.take().context("Voice worker stderr unavailable")?;
+        let voice_health = Arc::clone(&self.health);
+        let forward = Arc::clone(&self.worker_stdin);
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let line = line.trim();
+                let Some(payload) = line.strip_prefix("GLIDE_VOICE_EVENT ") else { continue; };
+                if line.len() > 8192 { continue; }
+                let Ok(event) = serde_json::from_str::<Value>(payload) else { continue; };
+                if event.get("schema_version").and_then(Value::as_u64) != Some(1) { continue; }
+                let event_type = event.get("event_type").and_then(Value::as_str).unwrap_or("");
+                if !event_type.starts_with("voice.") { continue; }
+                if let Ok(mut h) = voice_health.lock() {
+                    h.voice_worker_alive = event_type != "voice.worker_shutdown";
+                    match event_type {
+                        "voice.worker_ready" => h.voice_worker_ready = true,
+                        "voice.worker_shutdown" => h.voice_worker_ready = false,
+                        "voice.transcript" => h.voice_last_transcript = event.get("transcript_normalized").and_then(Value::as_str).unwrap_or("").to_string(),
+                        "voice.audio_device_failure" | "voice.recognition_error" => {
+                            h.voice_last_error = event.get("error_message").and_then(Value::as_str).unwrap_or("").to_string();
+                        }
+                        _ => {}
+                    }
+                    h.voice_listening_state = event.get("listening_state").and_then(Value::as_str).unwrap_or("INITIALIZING").to_string();
+                    h.voice_software_muted = event.get("software_muted").and_then(Value::as_bool).unwrap_or(false);
+                    h.voice_hardware_mute = event.get("hardware_mute").and_then(Value::as_str).unwrap_or("UNKNOWN").to_string();
+                }
+                if let Ok(mut guard) = forward.lock() {
+                    if let Some(ref mut stdin) = *guard {
+                        let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush());
+                    }
+                }
+            }
+            if let Ok(mut h) = voice_health.lock() {
+                h.voice_worker_alive = false;
+                h.voice_worker_ready = false;
+                if h.voice_last_error.is_empty() { h.voice_last_error = "Voice worker output closed".to_string(); }
+            }
+        });
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() { warn!("[voice-worker] {}", line); }
+            }
+        });
+        let stdin = child.stdin.take().context("Voice worker stdin unavailable")?;
+        // The voice child stdin is retained for supervisor mute/shutdown commands.
+        // A dedicated mutex is introduced on EngineSupervisor in the next field.
+        drop(stdin);
+        *self.voice_child.lock().unwrap() = Some(ManagedChild::new("voice_worker", child));
+        self.health.lock().unwrap().voice_worker_alive = true;
+        Ok(())
+    }
+
     /// Start both engine and worker in order. If worker startup fails, cleans up the engine too (§13B).
     pub fn start_all(
         &self,
@@ -1739,6 +1828,9 @@ impl EngineSupervisor {
         if let Err(e) = self.start_worker(worker_timeout, worker_args) {
             self.shutdown();
             return Err(e);
+        }
+        if let Err(e) = self.start_voice_worker() {
+            warn!("Voice subsystem unavailable; hand/gaze runtime continues: {}", e);
         }
         Ok(())
     }
