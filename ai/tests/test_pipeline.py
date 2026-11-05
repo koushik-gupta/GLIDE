@@ -150,7 +150,7 @@ def test_d7_prohibited_wink_blink_dwell_and_preserved_smooth_gaze_and_pinch():
       - Ordinary gaze movement -> smooth continuous pointer movement in GAZE mode
       - Valid hand pinch -> normal left click works
     """
-    from test_gaze import _make_face_landmarks
+    from ai.tests.test_gaze import _make_face_landmarks
 
     u32 = FakeUser32()
     mouse = Win32Mouse(user32=u32)
