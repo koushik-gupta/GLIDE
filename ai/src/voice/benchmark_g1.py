@@ -10,7 +10,6 @@ Silero ONNX and faster-whisper models and never persist captured audio.
 from __future__ import annotations
 import argparse
 import json
-import statistics
 import time
 import tracemalloc
 
@@ -43,25 +42,38 @@ def run(frames: int = 600, include_stt: bool = True) -> dict:
         vad.evaluate_frame(audio_frame)
         vad_ms.append((time.perf_counter_ns() - t0) / 1e6)
 
-    orchestrator = HybridOrchestrator(vision_only=True, enable_voice=False)
+    # Compare the real per-frame path with the coordinator present but
+    # externally supervised. This never spawns a microphone process.
+    baseline = HybridOrchestrator(vision_only=True, enable_voice=False)
+    voice_sidecar = HybridOrchestrator(
+        vision_only=True, enable_voice=True, voice_supervised_external=True
+    )
     anchor_ms = []
-    for index in range(max(1, frames)):
+    for _ in range(max(1, frames)):
         t0 = time.perf_counter_ns()
-        orchestrator.snapshot_speech_start_anchor("bench", now_monotonic_ms())
+        baseline.snapshot_speech_start_anchor("bench", now_monotonic_ms())
         anchor_ms.append((time.perf_counter_ns() - t0) / 1e6)
 
-    tracemalloc.start()
-    loop_ms = []
-    start = time.perf_counter()
-    for index in range(max(1, frames)):
-        capture_t = start + index / 60.0
-        frame = TrackerFrame(None, 1920, 1080, capture_t)
-        t0 = time.perf_counter_ns()
-        orchestrator.step_frame(frame)
-        loop_ms.append((time.perf_counter_ns() - t0) / 1e6)
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    orchestrator.close()
+    def measure_loop(orchestrator):
+        tracemalloc.start()
+        samples = []
+        start_t = time.perf_counter()
+        for index in range(max(1, frames)):
+            capture_t = start_t + index / 60.0
+            frame = TrackerFrame(None, 1920, 1080, capture_t)
+            t0 = time.perf_counter_ns()
+            orchestrator.step_frame(frame)
+            samples.append((time.perf_counter_ns() - t0) / 1e6)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return samples, peak
+
+    baseline_loop_ms, baseline_peak = measure_loop(baseline)
+    voice_loop_ms, voice_peak = measure_loop(voice_sidecar)
+    baseline.close()
+    voice_sidecar.close()
+    loop_ms = voice_loop_ms
+    overhead_delta = [v - b for v, b in zip(voice_loop_ms, baseline_loop_ms)]
 
     result = {
         "frames": max(1, frames),
@@ -70,12 +82,19 @@ def run(frames: int = 600, include_stt: bool = True) -> dict:
         "anchor_capture_latency_ms": {"p50": percentile(anchor_ms, .50),
                                       "p95": percentile(anchor_ms, .95),
                                       "max": max(anchor_ms)},
-        "vision_step_overhead_ms": {"p50": percentile(loop_ms, .50),
+        "vision_step_overhead_ms_voice_sidecar": {"p50": percentile(loop_ms, .50),
                                     "p95": percentile(loop_ms, .95),
                                     "p99": percentile(loop_ms, .99)},
+        "vision_step_overhead_ms_baseline": {"p50": percentile(baseline_loop_ms, .50),
+                                    "p95": percentile(baseline_loop_ms, .95),
+                                    "p99": percentile(baseline_loop_ms, .99)},
+        "voice_sidecar_incremental_overhead_ms": {"p50": percentile(overhead_delta, .50),
+                                    "p95": percentile(overhead_delta, .95),
+                                    "p99": percentile(overhead_delta, .99)},
         "vision_step_budget_ms_at_60hz": 1000.0 / 60.0,
         "vision_step_p95_within_60hz_budget": percentile(loop_ms, .95) < (1000.0 / 60.0),
-        "python_tracemalloc_peak_bytes": peak_bytes,
+        "python_tracemalloc_peak_bytes_baseline": baseline_peak,
+        "python_tracemalloc_peak_bytes_voice_sidecar": voice_peak,
     }
     if include_stt:
         provider = FasterWhisperSttProvider(SttConfig())
