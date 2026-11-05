@@ -48,6 +48,35 @@ impl Default for GestureConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceDaemonConfig {
+    #[serde(default = "default_voice_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub start_muted: bool,
+    #[serde(default = "default_voice_model")]
+    pub model_name: String,
+    #[serde(default = "default_voice_compute")]
+    pub compute_type: String,
+    #[serde(default = "default_voice_threads")]
+    pub cpu_threads: u32,
+    #[serde(default = "default_voice_restarts")]
+    pub max_restarts_per_minute: u32,
+    #[serde(default = "default_voice_observation_only")]
+    pub observation_only_g1: bool,
+}
+fn default_voice_enabled() -> bool { true }
+fn default_voice_model() -> String { "base.en".to_string() }
+fn default_voice_compute() -> String { "int8".to_string() }
+fn default_voice_threads() -> u32 { 4 }
+fn default_voice_restarts() -> u32 { 3 }
+fn default_voice_observation_only() -> bool { true }
+impl Default for VoiceDaemonConfig {
+    fn default() -> Self { Self { enabled: true, start_muted: false, model_name: default_voice_model(),
+        compute_type: default_voice_compute(), cpu_threads: 4, max_restarts_per_minute: 3,
+        observation_only_g1: true } }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub version: String,
     pub camera_index: u32,
@@ -57,6 +86,8 @@ pub struct AppConfig {
     pub smoother: SmootherConfig,
     pub autostart: bool,
     pub show_debug: bool,
+    #[serde(default)]
+    pub voice: VoiceDaemonConfig,
 }
 
 impl Default for AppConfig {
@@ -70,6 +101,7 @@ impl Default for AppConfig {
             smoother: SmootherConfig::default(),
             autostart: false,
             show_debug: false,
+            voice: VoiceDaemonConfig::default(),
         }
     }
 }
