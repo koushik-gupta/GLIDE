@@ -1789,6 +1789,7 @@ impl EngineSupervisor {
         let forward = Arc::clone(&self.worker_stdin);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
+            let mut last_sequence = 0u64;
             for line in reader.lines().map_while(Result::ok) {
                 let line = line.trim();
                 let Some(payload) = line.strip_prefix("GLIDE_VOICE_EVENT ") else { continue; };
