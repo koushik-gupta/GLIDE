@@ -6,6 +6,7 @@ Falls back to sensible defaults if file not found.
 """
 
 import json
+import copy
 import logging
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,24 @@ DEFAULT_CONFIG = {
     "debug": {
         "show_window":  False,
         "log_fps":      True,
+    },
+    "voice": {
+        "enabled": True,
+        "start_muted": False,
+        "sample_rate_hz": 16000,
+        "block_size_samples": 512,
+        "ring_buffer_seconds": 15.0,
+        "callback_stall_ms": 500,
+        "pre_roll_frames": 6,
+        "min_speech_duration_ms": 160,
+        "min_silence_duration_ms": 300,
+        "max_utterance_seconds": 12.0,
+        "vad_onset_threshold": 0.50,
+        "vad_offset_threshold": 0.35,
+        "tts_tail_guard_ms": 250,
+        "stt_model_name": "base.en",
+        "stt_compute_type": "int8",
+        "stt_cpu_threads": 4,
     }
 }
 
@@ -39,7 +58,7 @@ class Config:
     """Simple config loader with dot-access and defaults."""
 
     def __init__(self, path: str = None):
-        self._data = dict(DEFAULT_CONFIG)
+        self._data = copy.deepcopy(DEFAULT_CONFIG)
 
         if path:
             config_path = Path(path)

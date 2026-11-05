@@ -65,6 +65,8 @@ from input_client import (  # noqa: E402
 )
 from gestures import StageTimer  # noqa: E402
 from tracker import FrameStatus, HybridTracker, TrackerFrame  # noqa: E402
+from voice.coordinator import VoiceCoordinator  # noqa: E402
+from voice.schemas import SpeechStartAnchor, now_monotonic_ms  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -471,6 +473,9 @@ class HybridOrchestrator:
         recovery_required_frames: int = VISION_RECOVERY_FRAMES,
         supervisor_pid: Optional[int] = None,
         trace_path: Optional[str] = None,
+        enable_voice: bool = False,
+        voice_start_muted: bool = False,
+        voice_supervised_external: bool = False,
     ) -> None:
         self.vision_only = bool(vision_only)
         if mouse is not None:
@@ -564,6 +569,16 @@ class HybridOrchestrator:
         self._last_t: Optional[float] = None
         self._last_nav_banner: Tuple[float, str] = (-1e9, "")
 
+        # V1-G1 voice is an observation-only sidecar. It never receives InputClient.
+        self.voice_coordinator: Optional[VoiceCoordinator] = None
+        if enable_voice:
+            self.voice_coordinator = VoiceCoordinator(
+                anchor_provider=self,
+                manage_worker_process=not voice_supervised_external,
+                start_muted=voice_start_muted,
+            )
+            self.voice_coordinator.start()
+
         self._trace_file = None
         self._trace_writer = None
         if trace_path:
@@ -629,7 +644,37 @@ class HybridOrchestrator:
                 self._expected_cursor[0], self._expected_cursor[1]
             )
 
+    def snapshot_speech_start_anchor(
+        self, utterance_id: str, t_speech_start_monotonic_ms: int
+    ) -> SpeechStartAnchor:
+        """Capture O(1) vision/input context at the audio worker's onset timestamp."""
+        now_t = self._last_t if self._last_t is not None else time.perf_counter()
+        override = bool(now_t < self._mouse_override_until)
+        owner = (
+            "PAUSED" if self._external_ui_paused
+            else ("MOUSE_OVERRIDE" if override else str(getattr(self.hand, "mode", "IDLE")))
+        )
+        client = getattr(self.mouse, "client", None)
+        session_state = str(client.session_state) if client is not None else (
+            "VISION_ONLY" if self.vision_only else "UNKNOWN"
+        )
+        paused = bool(getattr(client, "paused", self._external_ui_paused or self._native_paused_latch))
+        x, y = self.mouse.get_cursor_pos()
+        return SpeechStartAnchor(
+            utterance_id=utterance_id,
+            t_speech_start_monotonic_ms=int(t_speech_start_monotonic_ms),
+            anchor_captured_monotonic_ms=now_monotonic_ms(),
+            display_id="primary",
+            cursor_x=int(x), cursor_y=int(y),
+            owner_modality=owner, session_state=session_state, paused=paused,
+            mouse_override_active=override,
+            hand_pinch_state=str(getattr(self.hand, "active_button", None) or "OPEN"),
+        )
+
     def close(self) -> None:
+        if self.voice_coordinator is not None:
+            self.voice_coordinator.stop()
+            self.voice_coordinator = None
         self.mouse.release_all()
         if self._trace_file is not None:
             self._trace_file.flush()
@@ -1478,6 +1523,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run 5-point gaze calibration on startup",
     )
     p.add_argument("--show", action="store_true", help="Show debug HUD window")
+    p.add_argument("--no-voice", action="store_true", help="Disable the V1-G1 voice subsystem")
+    p.add_argument("--voice-muted", action="store_true", help="Start voice capture software-muted")
+    p.add_argument("--voice-supervised-external", action="store_true",
+                   help="Receive voice events forwarded by the Rust EngineSupervisor")
     p.add_argument(
         "--trace",
         type=str,
@@ -1555,6 +1604,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         enable_scroll=not args.no_scroll,
         enable_swipe=args.swipe,
         trace_path=args.trace,
+        enable_voice=not args.no_voice,
+        voice_start_muted=args.voice_muted,
+        voice_supervised_external=args.voice_supervised_external,
     )
 
     stop_event = threading.Event()

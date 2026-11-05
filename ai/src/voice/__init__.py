@@ -20,3 +20,7 @@ __all__ = [
     "read_bounded_line", "VoiceEventStreamWriter", "VoiceControlStreamWriter",
     "ParentProcessWatchdog",
 ]
+
+# V1-G1 observation-only runtime interfaces.
+from .coordinator import VoiceCoordinator, VoiceRuntimeStatus
+__all__.extend(["VoiceCoordinator", "VoiceRuntimeStatus"])

@@ -15,6 +15,14 @@ numpy>=1.26.0               # Array operations on landmarks
 # ── Networking / IPC ─────────────────────────────────────────────
 # (uses stdlib socket — no extra deps needed)
 
+# ── V1-G1 Voice Subsystem (local capture, VAD and offline STT) ──
+sounddevice>=0.4.7
+onnxruntime>=1.19.2
+faster-whisper>=1.0.3
+psutil>=6.0.0
+pycaw>=20240210; sys_platform == "win32"
+comtypes>=1.4.0; sys_platform == "win32"
+
 # ── Development & Testing ────────────────────────────────────────
 pytest>=8.3.0               # Test runner
 pytest-cov>=5.0.0           # Coverage reporting
