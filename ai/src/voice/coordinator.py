@@ -50,7 +50,7 @@ class VoiceCoordinator:
         self._anchor_provider=anchor_provider; self._enabled=bool(enabled)
         self._manage_worker=bool(manage_worker_process); self._worker_script=Path(worker_script or Path(__file__).with_name("worker_main.py"))
         self._python_exe=python_exe or sys.executable; self._start_muted=bool(start_muted)
-        self._extra_worker_args=list(extra_worker_args or []); self._on_observation=on_observation
+        self._extra_worker_args=list(extra_worker_args or []); self._on_observation=on_observation; self._control_request_callback=control_request_callback
         self._backoff_delays=tuple(backoff_delays); self._restart_window_s=float(restart_window_s)
         self._max_restarts=int(max_restarts)
         self._lock=threading.RLock(); self._stop_event=threading.Event()
