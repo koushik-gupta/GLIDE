@@ -133,6 +133,11 @@ class VoiceWorkerRuntime:
                 ctrl=decode_voice_control_line(line)
                 if ctrl:self.handle_control_envelope(ctrl)
             except SchemaValidationError as exc:log.warning("Rejected malformed control line: %s",exc)
+            except Exception as exc:
+                log.exception("Voice control command failed safely: %s", exc)
+                self._state = ListeningState.DEGRADED_NO_MIC
+                try:self._emit_event(VoiceEventType.RECOGNITION_ERROR,error_code="VOICE_CONTROL_FAILED",error_message=str(exc)[:MAX_ERROR_CHARS])
+                except Exception:pass
     def shutdown(self,reason="normal_shutdown"):
         self._stop_event.set();self._watchdog.stop();self._capture.stop()
         try:self._stt.close()
