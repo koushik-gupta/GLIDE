@@ -1388,6 +1388,51 @@ def start_daemon_control_listener(
                     if supervised and not normal_shutdown_ev.is_set():
                         _trigger_loss("Supervisor control stdin reached unexpected EOF")
                     return
+                # Voice controls share the existing supervisor<->vision pipe.
+                # They are observation/mute operations only and never enter InputClient.
+                try:
+                    import json as _json
+                    _payload = raw_line.strip()
+                    if _payload.startswith("GLIDE_CTRL_REQ "):
+                        _req = _json.loads(_payload[len("GLIDE_CTRL_REQ "):])
+                        _action = str(_req.get("action", ""))
+                        if _action in ("voice_mute", "voice_unmute", "voice_status", "voice_tts_lockout"):
+                            if orchestrator is None or orchestrator.voice_coordinator is None:
+                                _ok = False
+                                _error = "Voice subsystem is disabled"
+                                _voice = {"enabled": False, "observation_only_g1": True}
+                            else:
+                                if _action == "voice_mute":
+                                    _ok = orchestrator.set_voice_mute(True)
+                                elif _action == "voice_unmute":
+                                    _ok = orchestrator.set_voice_mute(False)
+                                elif _action == "voice_tts_lockout":
+                                    _ok = orchestrator.notify_tts_playback(
+                                        bool(_req.get("speaking", False)),
+                                        tail_guard_ms=max(0, min(5000, int(_req.get("tail_guard_ms", 250)))),
+                                    )
+                                else:
+                                    _ok = True
+                                _error = "" if _ok else "Voice control pipe is unavailable"
+                                _voice = orchestrator.voice_status()
+                            _vresp = {
+                                "request_id": str(_req.get("request_id", "")),
+                                "action": _action,
+                                "ok": bool(_ok),
+                                "status": "SUCCESS" if _ok else "VOICE_UNAVAILABLE",
+                                "session_state": client.session_state if client is not None else "VISION_ONLY",
+                                "paused": client.paused if client is not None else False,
+                                "session_id": client.session_id if client is not None else "",
+                                "voice": _voice,
+                                "error": _error,
+                            }
+                            if out_stream is not None:
+                                with out_lock:
+                                    out_stream.write("GLIDE_CTRL_RESP " + _json.dumps(_vresp, separators=(",", ":")) + "\\n")
+                                    out_stream.flush()
+                            continue
+                except Exception as _voice_exc:
+                    sys.stderr.write(f"[VoiceControl] rejected control request: {_voice_exc}\\n")
                 resp_line = handle_daemon_control_line(
                     raw_line,
                     client,
