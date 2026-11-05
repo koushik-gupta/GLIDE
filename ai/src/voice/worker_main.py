@@ -42,6 +42,14 @@ class VoiceWorkerRuntime:
         self._control_thread=threading.Thread(target=self._control_loop,name="glide-voice-control",daemon=True)
         self._control_thread.start()
         try:
+            if getattr(self._vad, "backend_error", "") and not getattr(self._vad, "_cfg", VadConfig()).allow_energy_fallback:
+                self._state = ListeningState.DEGRADED_NO_MIC
+                self._emit_event(VoiceEventType.RECOGNITION_ERROR,
+                    error_code="VAD_MODEL_UNAVAILABLE", error_message=self._vad.backend_error)
+            if getattr(self._stt, "startup_error", ""):
+                self._state = ListeningState.DEGRADED_NO_MIC
+                self._emit_event(VoiceEventType.RECOGNITION_ERROR,
+                    error_code="STT_MODEL_UNAVAILABLE", error_message=self._stt.startup_error)
             if not self._capture.software_muted and not self._capture.stream_active:
                 if not self._capture.start():
                     self._state=ListeningState.DEGRADED_NO_MIC
@@ -145,7 +153,16 @@ def main(argv=None):
         if raw.isdigit():args.supervisor_pid=int(raw)
     capture=AudioCapture(AudioCaptureConfig(start_muted=args.start_muted))
     vad=SileroVadDetector(VadConfig(allow_energy_fallback=args.allow_energy_vad_fallback))
-    stt=FasterWhisperSttProvider(SttConfig(model_name=args.model,compute_type=args.compute_type,cpu_threads=args.cpu_threads))
+    try:
+        stt=FasterWhisperSttProvider(SttConfig(model_name=args.model,compute_type=args.compute_type,cpu_threads=args.cpu_threads))
+    except Exception as exc:
+        class UnavailableStt:
+            startup_error = str(exc)
+            def transcribe(self, *_args, **_kwargs):
+                raise RuntimeError(self.startup_error)
+            def close(self):
+                return None
+        stt=UnavailableStt()
     return VoiceWorkerRuntime(capture=capture,vad=vad,stt=stt,supervisor_pid=args.supervisor_pid).run()
 if __name__=="__main__":
     logging.basicConfig(level=logging.INFO,stream=sys.stderr)
