@@ -47,7 +47,7 @@ V1 is delivered in seven gated groups. The initial command grammar is English, w
 
 | Domain | V1 capability (enabled only in its group) |
 |---|---|
-| Listening | Push-to-talk through UI/hotkey; explicit user-armed listening session; visible software/hardware mute state |
+| Listening | Automatic microphone startup with GLIDE; continuous VAD-based speech detection; visible immediate software mute; hardware mute awareness where available |
 | GLIDE safety | Pause, resume, emergency-stop request, contextual stop/cancel |
 | Pointer | Left click, double-click, guarded explicit right-click, bounded directional cursor steps |
 | Scroll | Bounded scroll-up/down lease and stop-scrolling |
@@ -78,7 +78,7 @@ No V2 capability is to be implemented until all V1 groups pass their defined acc
 **Process A — Rust daemon and EngineSupervisor**
 - Supervises the native C++ engine, Python interaction worker and separate Python voice worker.
 - Starts, monitors and reaps the voice worker.
-- Relays PTT, mute, status and TTS-suppression control.
+- Relays mute, listening status and TTS-suppression control.
 - Applies bounded restart/backoff policy and disables voice independently if its worker repeatedly fails.
 
 **Process B — Python vision and interaction process**
@@ -89,7 +89,7 @@ No V2 capability is to be implemented until all V1 groups pass their defined acc
 
 **Process C — supervised Python Voice Worker**
 - Entry point: `ai/src/voice/worker_main.py`.
-- Owns microphone capture, PTT/mute gating, Silero VAD, local faster-whisper STT and transcript normalization / candidate generation.
+- Owns microphone capture, automatic listening lifecycle, software-mute gating, Silero VAD, local faster-whisper STT and transcript normalization / candidate generation.
 - Emits typed events to Process B.
 - Never opens an InputClient connection, dispatches OS input, calls window/media APIs, or authorizes an action.
 - Does not persist raw audio by default.
@@ -149,7 +149,7 @@ Speech-start event (conceptual schema):
   "event_type": "voice.speech_start",
   "utterance_id": "unique-id",
   "t_speech_start_monotonic_ms": 18492014,
-  "listening_mode": "PTT_HELD"
+  "listening_mode": "ALWAYS_ON"
 }
 ```
 
@@ -346,7 +346,7 @@ All figures below are engineering targets from v0.2, not verified performance cl
 |---|---|
 | Audio callback delivery to ring buffer | p50 20 ms / p95 32 ms |
 | VAD onset | ≤35 ms |
-| Silence endpoint | 250–350 ms (or PTT release) |
+| Silence endpoint | 250–350 ms VAD endpointing |
 | STT after endpoint, short reflex word | 80–160 ms |
 | STT after endpoint, 1–3 s command | 160–320 ms |
 | Parse/context/policy with cached context | ≤3 ms |
