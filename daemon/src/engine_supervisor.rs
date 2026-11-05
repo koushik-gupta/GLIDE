@@ -1601,6 +1601,10 @@ impl EngineSupervisor {
             .arg("--endpoint")
             .arg(&self.paths.ipc_endpoint)
             .args(extra_args)
+            // Rust owns the isolated voice process. The vision process only
+            // receives forwarded events and sends control requests back to Rust.
+            .arg(if env::var("GLIDE_VOICE_ENABLED").map(|v| v == "0" || v.eq_ignore_ascii_case("false")).unwrap_or(false) { "--no-voice" } else { "--voice-supervised-external" })
+            .args(if env::var("GLIDE_VOICE_START_MUTED").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false) { vec!["--voice-muted"] } else { vec![] })
             .current_dir(&self.paths.workspace_root)
             .env("GLIDE_IPC_ENDPOINT", &self.paths.ipc_endpoint)
             .env("GLIDE_SUPERVISED", "1")
@@ -1787,7 +1791,7 @@ impl EngineSupervisor {
             for line in reader.lines().map_while(Result::ok) {
                 let line = line.trim();
                 let Some(payload) = line.strip_prefix("GLIDE_VOICE_EVENT ") else { continue; };
-                if line.len() > 8192 { continue; }
+                if line.as_bytes().len() > 8192 { continue; }
                 let Ok(event) = serde_json::from_str::<Value>(payload) else { continue; };
                 if event.get("schema_version").and_then(Value::as_u64) != Some(1) { continue; }
                 let event_type = event.get("event_type").and_then(Value::as_str).unwrap_or("");
@@ -2085,13 +2089,14 @@ impl EngineSupervisor {
                 while restart_times.front().map(|t| now.duration_since(*t) > Duration::from_secs(60)).unwrap_or(false) {
                     restart_times.pop_front();
                 }
-                if restart_times.len() >= 3 {
+                let restart_limit = env::var("GLIDE_VOICE_MAX_RESTARTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(1, 10);
+                if restart_times.len() >= restart_limit {
                     let mut health = self.health.lock().unwrap();
                     health.voice_worker_alive = false;
                     health.voice_worker_ready = false;
                     health.voice_fault_latched = true;
                     health.voice_listening_state = "STOPPED".to_string();
-                    health.voice_last_error = "VOICE_DISABLED_FAULT: voice worker exceeded 3 restarts in 60 seconds".to_string();
+                    health.voice_last_error = format!("VOICE_DISABLED_FAULT: voice worker exceeded {} restarts in 60 seconds", restart_limit);
                 } else {
                     let delay = [250u64, 750, 1500][restart_times.len()];
                     restart_times.push_back(now);
