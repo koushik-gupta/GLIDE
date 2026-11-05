@@ -12,7 +12,7 @@
 
 > **IPC implementation update (2026-11-03):** The cross-platform IPC implementation and test results have been recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md). Important: the validated implementation is on `feat/cross-platform-ipc-phase2`; it has **not** been merged into `main`. The documentation update on `main` does not imply that the implementation code is present on `main`.
 
-> **Voice architecture update (2026-11-05):** [14_VOICE_CONTROL_ARCHITECTURE.md](./14_VOICE_CONTROL_ARCHITECTURE.md) consolidates the Argon-approved voice architecture, safety contracts, red-team requirements and seven gated V1 groups. Implementation authorization is **V1-G1 only**. The voice implementation has not started.
+> **Voice architecture update (2026-11-05):** [14_VOICE_CONTROL_ARCHITECTURE.md](./14_VOICE_CONTROL_ARCHITECTURE.md) consolidates the Argon-approved voice architecture, safety contracts, red-team requirements and seven gated V1 groups. The initial implementation is **integrated runtime bring-up**: hand/gaze and voice start together, with automatic microphone startup, VAD and immediate software mute; G1 remains observation-only with no OS/application actions. Cross-modality coordination is refined in later groups. The voice implementation has not started.
 
 ## Document Library
 
