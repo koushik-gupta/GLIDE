@@ -120,7 +120,7 @@ class SileroVadDetector:
                 self._input_names = [item.name for item in inputs]
                 self._output_names = [item.name for item in outputs]
                 self._input_shapes = {
-                    item.name: _fixed_shape(item, (1, self.FRAME_SAMPLES))
+                    item.name: tuple(getattr(item, "shape", None) or ())
                     for item in inputs
                 }
                 if "state" in self._input_names:
@@ -135,8 +135,12 @@ class SileroVadDetector:
                     if "c" in input_by_name:
                         self._c_shape = _fixed_shape(input_by_name["c"], (2, 1, 64))
 
-                input_shape = self._input_shapes.get("input", (1, self.FRAME_SAMPLES))
-                model_samples = input_shape[-1] if input_shape else self.FRAME_SAMPLES
+                input_shape = self._input_shapes.get("input") or (1, self.FRAME_SAMPLES)
+                model_samples = (
+                    input_shape[-1]
+                    if input_shape and isinstance(input_shape[-1], int)
+                    else self.FRAME_SAMPLES
+                )
                 if model_samples > self.FRAME_SAMPLES:
                     self._context_size = model_samples - self.FRAME_SAMPLES
                 self._reset_states_locked()
@@ -209,10 +213,14 @@ class SileroVadDetector:
     def _sample_rate_tensor(self):
         if "sr" not in self._input_names:
             return None
-        shape = self._input_shapes.get("sr", (1,))
+        shape = self._input_shapes.get("sr", ())
         if not shape:
             return np.asarray(self._cfg.sample_rate_hz, dtype=np.int64)
-        return np.full(shape, self._cfg.sample_rate_hz, dtype=np.int64)
+        resolved_shape = tuple(
+            dimension if isinstance(dimension, int) and dimension > 0 else 1
+            for dimension in shape
+        )
+        return np.full(resolved_shape, self._cfg.sample_rate_hz, dtype=np.int64)
 
     def _infer_locked(self, samples):
         audio = np.asarray(samples, dtype=np.float32).reshape(1, -1)
