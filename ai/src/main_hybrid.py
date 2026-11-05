@@ -1433,6 +1433,10 @@ def start_daemon_control_listener(
                             continue
                 except Exception as _voice_exc:
                     sys.stderr.write(f"[VoiceControl] rejected control request: {_voice_exc}\\n")
+                if raw_line.startswith("GLIDE_VOICE_EVENT "):
+                    if orchestrator is not None and orchestrator.voice_coordinator is not None:
+                        orchestrator.voice_coordinator.ingest_event_line(raw_line.strip())
+                    continue
                 resp_line = handle_daemon_control_line(
                     raw_line,
                     client,
