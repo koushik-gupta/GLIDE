@@ -143,8 +143,22 @@ def test_bounded_transport_drains_oversized_frame():
 
 
 def test_worker_module_has_no_native_input_or_action_dispatch_dependency():
+    import ast
     from pathlib import Path
     source = Path(__file__).parents[1] / "src" / "voice" / "worker_main.py"
-    content = source.read_text(encoding="utf-8")
-    assert "InputClient" not in content
-    assert "dispatch_action" not in content
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    imported_names = set()
+    referenced_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported_names.add(node.module or "")
+            imported_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+    forbidden = {"InputClient", "dispatch_action", "dispatch_input_action"}
+    assert not (forbidden & imported_names)
+    assert not (forbidden & referenced_names)
