@@ -1,0 +1,107 @@
+"""V1-G1 latency and runtime-impact benchmark.
+
+Run from the repository root:
+    python -m ai.src.voice.benchmark_g1 --frames 600
+
+The benchmark reports measurements; it does not open a microphone unless
+--include-audio is supplied. Audio/STT measurements use the configured local
+Silero ONNX and faster-whisper models and never persist captured audio.
+"""
+from __future__ import annotations
+import argparse
+import json
+import statistics
+import time
+import tracemalloc
+
+import numpy as np
+
+from .audio.capture import AudioFrame
+from .audio.vad import SileroVadDetector, VadConfig
+from .recognition.base import SttConfig
+from .recognition.faster_whisper_stt import FasterWhisperSttProvider
+from .schemas import now_monotonic_ms
+
+
+def percentile(values, p):
+    ordered = sorted(float(v) for v in values)
+    if not ordered:
+        return 0.0
+    return ordered[min(len(ordered) - 1, int(round((len(ordered) - 1) * p)))]
+
+
+def run(frames: int = 600, include_stt: bool = True) -> dict:
+    from ..main_hybrid import HybridOrchestrator
+    from ..tracker import TrackerFrame
+
+    vad = SileroVadDetector(VadConfig())
+    waveform = np.zeros(512, dtype=np.float32)
+    audio_frame = AudioFrame(waveform, 16000, now_monotonic_ms(), 1)
+    vad_ms = []
+    for _ in range(max(1, frames)):
+        t0 = time.perf_counter_ns()
+        vad.evaluate_frame(audio_frame)
+        vad_ms.append((time.perf_counter_ns() - t0) / 1e6)
+
+    orchestrator = HybridOrchestrator(vision_only=True, enable_voice=False)
+    anchor_ms = []
+    for index in range(max(1, frames)):
+        t0 = time.perf_counter_ns()
+        orchestrator.snapshot_speech_start_anchor("bench", now_monotonic_ms())
+        anchor_ms.append((time.perf_counter_ns() - t0) / 1e6)
+
+    tracemalloc.start()
+    loop_ms = []
+    start = time.perf_counter()
+    for index in range(max(1, frames)):
+        capture_t = start + index / 60.0
+        frame = TrackerFrame(None, 1920, 1080, capture_t)
+        t0 = time.perf_counter_ns()
+        orchestrator.step_frame(frame)
+        loop_ms.append((time.perf_counter_ns() - t0) / 1e6)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    orchestrator.close()
+
+    result = {
+        "frames": max(1, frames),
+        "vad_latency_ms": {"p50": percentile(vad_ms, .50), "p95": percentile(vad_ms, .95),
+                           "p99": percentile(vad_ms, .99)},
+        "anchor_capture_latency_ms": {"p50": percentile(anchor_ms, .50),
+                                      "p95": percentile(anchor_ms, .95),
+                                      "max": max(anchor_ms)},
+        "vision_step_overhead_ms": {"p50": percentile(loop_ms, .50),
+                                    "p95": percentile(loop_ms, .95),
+                                    "p99": percentile(loop_ms, .99)},
+        "vision_step_budget_ms_at_60hz": 1000.0 / 60.0,
+        "vision_step_p95_within_60hz_budget": percentile(loop_ms, .95) < (1000.0 / 60.0),
+        "python_tracemalloc_peak_bytes": peak_bytes,
+    }
+    if include_stt:
+        provider = FasterWhisperSttProvider(SttConfig())
+        try:
+            t0 = time.perf_counter()
+            provider.transcribe(np.zeros(16000, dtype=np.float32), 1000)
+            result["stt_inference_latency_ms"] = (time.perf_counter() - t0) * 1000.0
+            result["stt_model_load_latency_ms"] = provider.load_latency_ms
+        finally:
+            provider.close()
+    try:
+        import psutil
+        result["process_rss_bytes"] = psutil.Process().memory_info().rss
+    except Exception:
+        result["process_rss_bytes"] = None
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="GLIDE V1-G1 benchmark")
+    parser.add_argument("--frames", type=int, default=600)
+    parser.add_argument("--skip-stt", action="store_true")
+    args = parser.parse_args(argv)
+    print(json.dumps(run(max(1, args.frames), not args.skip_stt), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
