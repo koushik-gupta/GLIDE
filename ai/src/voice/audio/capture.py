@@ -88,7 +88,14 @@ class AudioCapture:
                 self._stream = stream
                 self._stream_active = True
                 self._stream_started_monotonic_ms = now_monotonic_ms()
-                self._device_name = str(getattr(stream, "device", "") or "")
+                device_name = str(getattr(stream, "device", "") or "")
+                try:
+                    device_info = sd.query_devices(stream.device, "input")
+                    if isinstance(device_info, dict) and device_info.get("name"):
+                        device_name = str(device_info["name"])
+                except Exception:
+                    pass
+                self._device_name = device_name[:256]
             return True
         except Exception as exc:
             self._set_error("AUDIO_DEVICE_OPEN_FAILED", exc)
