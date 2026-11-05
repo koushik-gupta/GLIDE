@@ -1374,7 +1374,7 @@ def start_daemon_control_listener(
     """
     in_stream = stdin_stream if stdin_stream is not None else sys.stdin
     out_stream = stdout_stream if stdout_stream is not None else sys.stdout
-    out_lock = threading.Lock()
+    out_lock = getattr(orchestrator, "_voice_control_lock", None) or threading.Lock()
     normal_shutdown_ev = threading.Event()
 
     eff_sup_pid = supervisor_pid
