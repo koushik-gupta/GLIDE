@@ -10,7 +10,9 @@
 
 > **Execution backlog:** [GitHub issue tracker #1 — ordered GLIDE / GestureFlow project roadmap](https://github.com/koushik-gupta/GLIDE/issues/1). It links 46 dependency-aware child issues covering stabilization through post-release iteration.
 
-> **IPC implementation update (2026-11-03):** The cross-platform IPC implementation and test results have been recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md). Important: the validated implementation is on `feat/cross-platform-ipc-phase2` at `44f17e0`; it has **not** been merged into `main`. The documentation update on `main` does not imply that the implementation code is present on `main`.
+> **IPC implementation update (2026-11-03):** The cross-platform IPC implementation and test results have been recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md). Important: the validated implementation is on `feat/cross-platform-ipc-phase2`; it has **not** been merged into `main`. The documentation update on `main` does not imply that the implementation code is present on `main`.
+
+> **Voice architecture update (2026-11-05):** [14_VOICE_CONTROL_ARCHITECTURE.md](./14_VOICE_CONTROL_ARCHITECTURE.md) consolidates the Argon-approved voice architecture, safety contracts, red-team requirements and seven gated V1 groups. Implementation authorization is **V1-G1 only**. The voice implementation has not started.
 
 ## Document Library
 
@@ -20,15 +22,16 @@
 | 02 | [SYSTEM_ARCHITECTURE.md](./02_SYSTEM_ARCHITECTURE.md) | Runtime architecture, data-flow pipeline, ADRs, IPC protocol | Developers |
 | 03 | [GESTURE_ENGINE.md](./03_GESTURE_ENGINE.md) | Gesture vocabulary, normalisation, rule-based classifier, safety engine, state machine | AI / CV Engineers |
 | 04 | [ML_AND_DATASET.md](./04_ML_AND_DATASET.md) | ML strategy, model candidates, training pipeline, dataset specification, versioning | AI / ML Engineers |
-| 05 | [CROSS_DEVICE_TRANSFER.md](./05_CROSS_DEVICE_TRANSFER.md) | Transfer architecture, networking, security, mobile PWA, spatial targeting | Backend / Networking |
+| 05 | [CROSS_DEVICE_TRANSFER.md](./05_CROSS_DEVICE_TRANSFER.md) | Transfer architecture, networking, mobile PWA, spatial targeting | Backend / Networking |
 | 06 | [FRONTEND_AND_UI.md](./06_FRONTEND_AND_UI.md) | Design system, pages, calibration wizard, onboarding, accessibility | UI / Frontend |
-| 07 | [RESEARCH_AND_UX.md](./07_RESEARCH_AND_UX.md) | Research findings, formal experiments (A–E), UX studies, novelty assessment | Researchers / Designers |
+| 07 | [RESEARCH_AND_UX.md](./07_RESEARCH_AND_UX.md) | Research findings, formal experiments, UX studies, novelty assessment | Researchers / Designers |
 | 08 | [ENGINEERING_QUALITY.md](./08_ENGINEERING_QUALITY.md) | Testing strategy, observability, CI/CD, performance targets, packaging | QA / DevOps |
-| 09 | [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) | 31-phase roadmap, dependency graph, phase table, MVP/V1/V2 boundaries | All |
+| 09 | [ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) | Project roadmap, dependency graph, phase table, MVP/V1/V2 boundaries | All |
 | 10 | [RISK_AND_DECISIONS.md](./10_RISK_AND_DECISIONS.md) | Risk register, technical debt rules, feature prioritisation, license inventory | All |
 | 11 | [MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) | Accepted hand-first interaction direction: hand gestures, gaze-only pointer tracking, voice commands, arbitration, safety and privacy | All |
 | 12 | [CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) | Target architecture for Windows, macOS, Linux X11 and supported Wayland sessions; platform adapters, IPC, permissions, safety, CI and migration roadmap | Developers / QA |
-| 13 | [IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) | Evidence-based IPC implementation status, cross-platform validation results, branch boundary, and deferred hardening backlog | Developers / QA |
+| 13 | [IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md) | Evidence-based IPC implementation status, validation results, branch boundary and deferred hardening backlog | Developers / QA |
+| 14 | [VOICE_CONTROL_ARCHITECTURE.md](./14_VOICE_CONTROL_ARCHITECTURE.md) | Approved adaptive voice architecture, supervised audio/STT worker, context anchoring, safety, adapters, verification, red-team tests and gated V1 implementation plan | Developers / QA |
 | Audit | [GESTUREFLOW_FULL_AUDIT_REPORT.md](./GESTUREFLOW_FULL_AUDIT_REPORT.md) | Evidence-based implementation, test/build results, deficits, and priorities | All |
 | Phase 0 | [PHASE_0_BASELINE_REVIEW.md](./PHASE_0_BASELINE_REVIEW.md) | Closure decision, review evidence, scope and maintenance rules | All |
 
@@ -66,4 +69,4 @@ The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine
 
 ---
 
-*Index version: 1.3 — Last updated: 2026-11-03*
+*Index version: 1.4 — Last updated: 2026-11-05*
