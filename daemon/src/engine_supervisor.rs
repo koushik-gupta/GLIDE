@@ -2449,7 +2449,8 @@ mod tests {
             engine_bin: root.join("nonexistent_gestureflow_core"),
             python_bin: PathBuf::from("python3"),
             worker_script: root.join("main_hybrid.py"),
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
         let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new());
         let res = sup.start_engine(Duration::from_millis(200), true);
@@ -2587,7 +2588,8 @@ mod tests {
             engine_bin,
             python_bin: py,
             worker_script: fake_engine,
-            ipc_endpoint: root.join("never.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("never.sock").to_string_lossy().into_owned(),
         };
 
         let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new())
@@ -2622,7 +2624,8 @@ mod tests {
             engine_bin: root.join("none"),
             python_bin: PathBuf::from("python3"),
             worker_script: root.join("none.py"),
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
         let sup = EngineSupervisor::new(paths, coord);
         sup.shutdown();
@@ -2771,7 +2774,8 @@ mod additional_lifecycle_tests {
             engine_bin: fake_engine,
             python_bin: env::current_exe().unwrap_or_else(|_| PathBuf::from("python3")),
             worker_script: root.join("unused-worker.py"),
-            ipc_endpoint: endpoint.to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: endpoint.to_string_lossy().into_owned(),
         };
         let supervisor = Arc::new(
             EngineSupervisor::new(paths, ShutdownCoordinator::new())
@@ -2842,7 +2846,8 @@ mod additional_lifecycle_tests {
             engine_bin: py.clone(),
             python_bin: py.clone(),
             worker_script: vo_worker,
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
 
         let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new())
@@ -2888,7 +2893,8 @@ mod additional_lifecycle_tests {
             engine_bin: py.clone(),
             python_bin: py.clone(),
             worker_script: crash_worker,
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
         let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new())
             .with_graceful_timeout(Duration::from_millis(100));
@@ -2922,7 +2928,8 @@ mod additional_lifecycle_tests {
             engine_bin: py.clone(),
             python_bin: py.clone(),
             worker_script: root.join("none.py"),
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
         let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new());
 
@@ -2973,7 +2980,8 @@ mod additional_lifecycle_tests {
             engine_bin: py.clone(),
             python_bin: py.clone(),
             worker_script: root.join("none.py"),
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
 
         let sup = Arc::new(
@@ -3072,7 +3080,8 @@ for line in sys.stdin:
             engine_bin: py.clone(),
             python_bin: py.clone(),
             worker_script: mock_worker,
-            ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
+            voice_worker_script: root.join("voice_worker.py"),
+ipc_endpoint: root.join("ipc.sock").to_string_lossy().into_owned(),
         };
 
         let sup = EngineSupervisor::new(paths, ShutdownCoordinator::new())
