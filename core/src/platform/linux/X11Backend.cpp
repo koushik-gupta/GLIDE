@@ -22,6 +22,12 @@
     #include <X11/extensions/Xrandr.h>
 #endif
 
+// Xlib defines `None` as a macro, which collides with the scoped enum
+// EmergencyHotkeyAction::None used by the platform abstraction.
+#ifdef None
+    #undef None
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <iostream>
