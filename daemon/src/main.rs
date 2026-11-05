@@ -59,6 +59,16 @@ fn main() -> Result<()> {
     );
 
     let config = Arc::new(RwLock::new(AppConfig::load_or_default()));
+    // Pass the persisted voice runtime settings to EngineSupervisor without
+    // changing its public constructor or coupling it to Tokio's config lock.
+    {
+        let cfg = config.blocking_read();
+        std::env::set_var("GLIDE_VOICE_ENABLED", if cfg.voice.enabled { "1" } else { "0" });
+        std::env::set_var("GLIDE_VOICE_START_MUTED", if cfg.voice.start_muted { "1" } else { "0" });
+        std::env::set_var("GLIDE_VOICE_MODEL", &cfg.voice.model_name);
+        std::env::set_var("GLIDE_VOICE_COMPUTE_TYPE", &cfg.voice.compute_type);
+        std::env::set_var("GLIDE_VOICE_CPU_THREADS", cfg.voice.cpu_threads.to_string());
+    }
     let shutdown = ShutdownCoordinator::new();
 
     // Resolve paths and create the process supervisor
