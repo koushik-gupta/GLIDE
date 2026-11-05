@@ -50,6 +50,9 @@ DEFAULT_CONFIG = {
         "stt_model_name": "base.en",
         "stt_compute_type": "int8",
         "stt_cpu_threads": 4,
+        "stt_beam_size": 1,
+        "max_restarts_per_minute": 3,
+        "observation_only_g1": True,
     }
 }
 
