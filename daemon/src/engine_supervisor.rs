@@ -1410,7 +1410,7 @@ pub struct EngineSupervisor {
     engine_child: Mutex<Option<ManagedChild>>,
     worker_child: Mutex<Option<ManagedChild>>,
     voice_child: Mutex<Option<ManagedChild>>,
-    voice_stdin: Mutex<Option<ChildStdin>>,
+    voice_stdin: Arc<Mutex<Option<ChildStdin>>>,
     voice_restart_times: Mutex<VecDeque<Instant>>,
     worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending_ctrl_requests: Arc<Mutex<HashMap<String, Sender<WorkerControlOutcome>>>>,
@@ -1433,7 +1433,7 @@ impl EngineSupervisor {
             engine_child: Mutex::new(None),
             worker_child: Mutex::new(None),
             voice_child: Mutex::new(None),
-            voice_stdin: Mutex::new(None),
+            voice_stdin: Arc::new(Mutex::new(None)),
             voice_restart_times: Mutex::new(VecDeque::new()),
             worker_stdin: Arc::new(Mutex::new(None)),
             pending_ctrl_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -1639,7 +1639,7 @@ impl EngineSupervisor {
         let ready_clone = Arc::clone(&ready_flag);
         let vo_clone = Arc::clone(&vision_only_flag);
         let pending_clone = Arc::clone(&self.pending_ctrl_requests);
-        let voice_forward_stdin = Arc::clone(&self.worker_stdin);
+        let voice_forward_stdin = Arc::clone(&self.voice_stdin);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -1648,15 +1648,21 @@ impl EngineSupervisor {
                     ready_clone.store(true, Ordering::SeqCst);
                 } else if trimmed.contains("GLIDE_WORKER_VISION_ONLY") {
                     vo_clone.store(true, Ordering::SeqCst);
-                } else if trimmed.starts_with("GLIDE_VOICE_EVENT ") {
-                    // The vision process owns the single InputClient. Voice events
-                    // are forwarded to its existing stdin control listener only.
-                    if trimmed.len() <= 8192 {
-                        if let Ok(mut guard) = voice_forward_stdin.lock() {
-                            if let Some(ref mut stdin) = *guard {
-                                let _ = stdin.write_all(trimmed.as_bytes())
-                                    .and_then(|_| stdin.write_all(b"\n"))
-                                    .and_then(|_| stdin.flush());
+                } else if let Some(payload) = trimmed.strip_prefix("GLIDE_VOICE_CTRL_REQUEST ") {
+                    // Keyboard/HUD requests originate in the vision process but the
+                    // Rust supervisor exclusively owns the voice worker's stdin.
+                    if trimmed.as_bytes().len() <= 8192 {
+                        if let Ok(value) = serde_json::from_str::<Value>(payload) {
+                            let command_type = value.get("command_type").and_then(Value::as_str).unwrap_or("");
+                            let allowed = matches!(command_type,
+                                "voice.set_mute" | "voice.tts_lockout" | "voice.ping");
+                            if value.get("schema_version").and_then(Value::as_u64) == Some(1) && allowed {
+                                let line = format!("GLIDE_VOICE_CTRL {}\\n", value);
+                                if let Ok(mut guard) = voice_forward_stdin.lock() {
+                                    if let Some(stdin) = guard.as_mut() {
+                                        let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1854,11 +1860,25 @@ impl EngineSupervisor {
         timeout: Duration,
     ) -> std::result::Result<WorkerControlOutcome, ControlDispatchError> {
         if matches!(action, "voice_mute" | "voice_unmute" | "voice_status" | "voice_tts_lockout") {
+            if action == "voice_status" {
+                let h = self.health.lock().unwrap().clone();
+                return Ok(WorkerControlOutcome {
+                    request_id: generate_unique_session_id("voice-status"),
+                    action: action.to_string(), ok: true, status: "SUCCESS".to_string(),
+                    session_state: h.voice_listening_state.clone(), paused: false,
+                    session_id: String::new(), error: String::new(),
+                    voice: json!({"worker_alive":h.voice_worker_alive,"worker_ready":h.voice_worker_ready,
+                        "listening_state":h.voice_listening_state,"software_muted":h.voice_software_muted,
+                        "hardware_mute":h.voice_hardware_mute,"restart_count":h.voice_restart_count,
+                        "fault_latched":h.voice_fault_latched,"last_transcript":h.voice_last_transcript,
+                        "last_error":h.voice_last_error,"observation_only_g1":true}),
+                });
+            }
             let mut stdin_guard = self.voice_stdin.lock().unwrap();
             let Some(stdin) = stdin_guard.as_mut() else {
                 return Err(ControlDispatchError::WorkerNotConnected("Voice worker is not running".to_string()));
             };
-            if action != "voice_status" {
+            {
                 let command = match action {
                     "voice_mute" => json!({"schema_version":1,"command_type":"voice.set_mute","muted":true}),
                     "voice_unmute" => json!({"schema_version":1,"command_type":"voice.set_mute","muted":false}),
@@ -1869,6 +1889,28 @@ impl EngineSupervisor {
                 stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush())
                     .map_err(|e| ControlDispatchError::TransportError(e.to_string()))?;
             }
+            drop(stdin_guard);
+            let target_muted = action == "voice_mute";
+            let deadline = Instant::now() + timeout.min(Duration::from_secs(2));
+            loop {
+                let h = self.health.lock().unwrap().clone();
+                if h.voice_worker_ready && h.voice_software_muted == target_muted {
+                    return Ok(WorkerControlOutcome {
+                        request_id: generate_unique_session_id("voice-ctrl"),
+                        action: action.to_string(), ok: true, status: "ACKNOWLEDGED".to_string(),
+                        session_state: h.voice_listening_state.clone(), paused: false,
+                        session_id: String::new(), error: String::new(),
+                        voice: json!({"worker_alive":h.voice_worker_alive,"worker_ready":h.voice_worker_ready,
+                            "listening_state":h.voice_listening_state,"software_muted":h.voice_software_muted,
+                            "hardware_mute":h.voice_hardware_mute,"observation_only_g1":true}),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    return Err(ControlDispatchError::Timeout("Voice worker did not acknowledge mute state".to_string()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            /* unreachable */
             let h = self.health.lock().unwrap().clone();
             return Ok(WorkerControlOutcome {
                 request_id: generate_unique_session_id("voice-ctrl"),
