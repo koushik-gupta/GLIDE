@@ -108,9 +108,14 @@ class VoiceWorkerRuntime:
         if ctrl.command_type==VoiceControlType.SET_MUTE:
             self._utterance_mgr.reset();self._vad.reset_states()
             ok=self._capture.set_software_mute(ctrl.muted)
+            pipeline_degraded = bool(
+                getattr(self._vad, "backend_error", "")
+                and not getattr(self._vad, "_cfg", VadConfig()).allow_energy_fallback
+            ) or bool(getattr(self._stt, "startup_error", ""))
             self._state = (
                 ListeningState.MUTED if ctrl.muted and ok
-                else (ListeningState.LISTENING if (not ctrl.muted and ok) else ListeningState.DEGRADED_NO_MIC)
+                else (ListeningState.LISTENING if (not ctrl.muted and ok and not pipeline_degraded)
+                      else ListeningState.DEGRADED_NO_MIC)
             )
             if not ok:
                 code, message = self._capture.last_error
