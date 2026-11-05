@@ -1766,6 +1766,15 @@ impl EngineSupervisor {
             return Ok(()); // Voice is optional; vision remains operational.
         }
         let muted = env::var("GLIDE_VOICE_START_MUTED").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+        {
+            let mut health = self.health.lock().unwrap();
+            if health.voice_fault_latched {
+                anyhow::bail!("Voice worker restart circuit breaker is latched");
+            }
+            health.voice_software_muted = muted;
+            health.voice_listening_state = if muted { "MUTED" } else { "INITIALIZING" }.to_string();
+            health.voice_last_error.clear();
+        }
         let model = env::var("GLIDE_VOICE_MODEL").unwrap_or_else(|_| "base.en".to_string());
         let compute = env::var("GLIDE_VOICE_COMPUTE_TYPE").unwrap_or_else(|_| "int8".to_string());
         let threads = env::var("GLIDE_VOICE_CPU_THREADS").unwrap_or_else(|_| "4".to_string());
