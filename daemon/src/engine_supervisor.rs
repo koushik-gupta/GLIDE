@@ -1757,9 +1757,15 @@ impl EngineSupervisor {
         let compute = env::var("GLIDE_VOICE_COMPUTE_TYPE").unwrap_or_else(|_| "int8".to_string());
         let threads = env::var("GLIDE_VOICE_CPU_THREADS").unwrap_or_else(|_| "4".to_string());
         let mut cmd = Command::new(&self.paths.python_bin);
-        cmd.arg("-u").arg(&script).arg("--supervisor-pid").arg(std::process::id().to_string())
+        let ai_src = self.paths.workspace_root.join("ai").join("src");
+        cmd.arg("-u").arg("-m").arg("voice.worker_main").arg("--supervisor-pid").arg(std::process::id().to_string())
             .arg("--model").arg(model).arg("--compute-type").arg(compute).arg("--cpu-threads").arg(threads)
-            .current_dir(&self.paths.workspace_root)
+            .current_dir(&ai_src)
+            .env("PYTHONPATH", {
+                let prior = env::var("PYTHONPATH").unwrap_or_default();
+                if prior.is_empty() { ai_src.to_string_lossy().to_string() }
+                else { format!("{}{}{}", ai_src.to_string_lossy(), if cfg!(windows) { ";" } else { ":" }, prior) }
+            })
             .env("GLIDE_SUPERVISED", "1").env("GLIDE_SUPERVISOR_PID", std::process::id().to_string())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if muted { cmd.arg("--start-muted"); }
