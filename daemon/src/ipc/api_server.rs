@@ -119,6 +119,9 @@ pub async fn start(
         .route("/api/v1/action/pause", post(action_pause))
         .route("/api/action/resume", post(action_resume))
         .route("/api/v1/action/resume", post(action_resume))
+        .route("/api/voice/status", get(voice_status))
+        .route("/api/voice/mute", post(voice_mute))
+        .route("/api/voice/unmute", post(voice_unmute))
         .route("/api/action/quit", post(action_quit))
         .route("/api/v1/action/quit", post(action_quit))
         .nest_service("/", ServeDir::new("ui/dist"))
@@ -195,6 +198,18 @@ async fn get_status(State(st): State<ApiState>) -> impl IntoResponse {
             "capabilities": snap.capabilities,
             "ipc_endpoint": snap.ipc_endpoint,
             "last_error": snap.last_error,
+            "voice": {
+                "worker_alive": snap.voice_worker_alive,
+                "worker_ready": snap.voice_worker_ready,
+                "listening_state": snap.voice_listening_state,
+                "software_muted": snap.voice_software_muted,
+                "hardware_mute": snap.voice_hardware_mute,
+                "restart_count": snap.voice_restart_count,
+                "fault_latched": snap.voice_fault_latched,
+                "last_transcript": snap.voice_last_transcript,
+                "last_error": snap.voice_last_error,
+                "observation_only_g1": true
+            }
         }));
     }
 
@@ -239,7 +254,8 @@ async fn dispatch_runtime_control(
                 "engine_status": outcome.status,
                 "session_state": outcome.session_state,
                 "paused": outcome.paused,
-                "session_id": outcome.session_id
+                "session_id": outcome.session_id,
+                "voice": outcome.voice
             })),
         ),
         Ok(Err(err)) => {
@@ -294,6 +310,16 @@ async fn dispatch_runtime_control(
             })),
         ),
     }
+}
+
+async fn voice_status(State(st): State<ApiState>) -> impl IntoResponse {
+    dispatch_runtime_control(&st, "voice_status", "voice_status").await
+}
+async fn voice_mute(State(st): State<ApiState>) -> impl IntoResponse {
+    dispatch_runtime_control(&st, "voice_mute", "voice_muted").await
+}
+async fn voice_unmute(State(st): State<ApiState>) -> impl IntoResponse {
+    dispatch_runtime_control(&st, "voice_unmute", "voice_unmuted").await
 }
 
 async fn action_pause(State(st): State<ApiState>) -> impl IntoResponse {
