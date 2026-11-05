@@ -108,7 +108,15 @@ class VoiceWorkerRuntime:
         if ctrl.command_type==VoiceControlType.SET_MUTE:
             self._utterance_mgr.reset();self._vad.reset_states()
             ok=self._capture.set_software_mute(ctrl.muted)
-            self._state=ListeningState.MUTED if ctrl.muted else (ListeningState.LISTENING if ok else ListeningState.DEGRADED_NO_MIC)
+            self._state = (
+                ListeningState.MUTED if ctrl.muted and ok
+                else (ListeningState.LISTENING if (not ctrl.muted and ok) else ListeningState.DEGRADED_NO_MIC)
+            )
+            if not ok:
+                code, message = self._capture.last_error
+                self._emit_event(VoiceEventType.AUDIO_DEVICE_FAILURE,
+                    error_code=code or "AUDIO_MUTE_TRANSITION_FAILED",
+                    error_message=message or "Audio device mute transition failed")
             self._emit_event(VoiceEventType.MUTE_STATE)
         elif ctrl.command_type==VoiceControlType.TTS_LOCKOUT:
             self._vad.set_tts_lockout(ctrl.tts_speaking,ctrl.tail_guard_ms)
