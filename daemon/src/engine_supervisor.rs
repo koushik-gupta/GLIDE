@@ -141,7 +141,18 @@ pub struct RuntimeHealthSnapshot {
     pub ipc_endpoint: String,
     pub capabilities: Value,
     pub last_error: String,
+    #[serde(default)] pub voice_worker_alive: bool,
+    #[serde(default)] pub voice_worker_ready: bool,
+    #[serde(default = "default_voice_stopped")] pub voice_listening_state: String,
+    #[serde(default)] pub voice_software_muted: bool,
+    #[serde(default = "default_voice_unknown")] pub voice_hardware_mute: String,
+    #[serde(default)] pub voice_restart_count: u32,
+    #[serde(default)] pub voice_fault_latched: bool,
+    #[serde(default)] pub voice_last_transcript: String,
+    #[serde(default)] pub voice_last_error: String,
 }
+fn default_voice_stopped() -> String { "STOPPED".to_string() }
+fn default_voice_unknown() -> String { "UNKNOWN".to_string() }
 
 impl Default for RuntimeHealthSnapshot {
     fn default() -> Self {
@@ -157,6 +168,10 @@ impl Default for RuntimeHealthSnapshot {
             ipc_endpoint: default_ipc_endpoint(),
             capabilities: json!({}),
             last_error: String::new(),
+            voice_worker_alive: false, voice_worker_ready: false,
+            voice_listening_state: default_voice_stopped(), voice_software_muted: false,
+            voice_hardware_mute: default_voice_unknown(), voice_restart_count: 0,
+            voice_fault_latched: false, voice_last_transcript: String::new(), voice_last_error: String::new(),
         }
     }
 }
@@ -180,6 +195,7 @@ pub struct WorkerControlOutcome {
     pub session_id: String,
     #[serde(default)]
     pub error: String,
+    #[serde(default)] pub voice: Value,
 }
 
 fn default_paused_true() -> bool {
@@ -1393,6 +1409,7 @@ pub struct EngineSupervisor {
     lifecycle_lock: Mutex<()>,
     engine_child: Mutex<Option<ManagedChild>>,
     worker_child: Mutex<Option<ManagedChild>>,
+    voice_child: Mutex<Option<ManagedChild>>,
     worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending_ctrl_requests: Arc<Mutex<HashMap<String, Sender<WorkerControlOutcome>>>>,
     health: Arc<Mutex<RuntimeHealthSnapshot>>,
@@ -1413,6 +1430,7 @@ impl EngineSupervisor {
             lifecycle_lock: Mutex::new(()),
             engine_child: Mutex::new(None),
             worker_child: Mutex::new(None),
+            voice_child: Mutex::new(None),
             worker_stdin: Arc::new(Mutex::new(None)),
             pending_ctrl_requests: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(initial_health)),
@@ -1625,6 +1643,12 @@ impl EngineSupervisor {
                     ready_clone.store(true, Ordering::SeqCst);
                 } else if trimmed.contains("GLIDE_WORKER_VISION_ONLY") {
                     vo_clone.store(true, Ordering::SeqCst);
+                } else if trimmed.starts_with("GLIDE_VOICE_EVENT ") {
+                    if let Ok(mut guard) = pending_clone.lock() {
+                        // Voice event lines are forwarded through the vision worker's
+                        // existing control channel; they never open a second InputClient.
+                        drop(guard);
+                    }
                 } else if let Some(json_part) = trimmed.strip_prefix("GLIDE_CTRL_RESP ") {
                     if let Ok(outcome) =
                         serde_json::from_str::<WorkerControlOutcome>(json_part.trim())
