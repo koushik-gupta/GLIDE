@@ -1646,6 +1646,7 @@ impl EngineSupervisor {
         let voice_forward_stdin = Arc::clone(&self.voice_stdin);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
+            let mut last_sequence = 0u64;
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.contains("GLIDE_WORKER_READY") {
@@ -1800,9 +1801,9 @@ impl EngineSupervisor {
                     "voice.mute_state" | "voice.speech_start" | "voice.speech_end" |
                     "voice.transcript" | "voice.recognition_error" |
                     "voice.audio_device_failure" | "voice.worker_shutdown");
-                if !allowed_event || event.get("sequence").and_then(Value::as_u64).unwrap_or(0) == 0 {
-                    continue;
-                }
+                let sequence = event.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                if !allowed_event || sequence == 0 || sequence <= last_sequence { continue; }
+                last_sequence = sequence;
                 if let Ok(mut h) = voice_health.lock() {
                     h.voice_worker_alive = event_type != "voice.worker_shutdown";
                     match event_type {
