@@ -1410,6 +1410,7 @@ pub struct EngineSupervisor {
     engine_child: Mutex<Option<ManagedChild>>,
     worker_child: Mutex<Option<ManagedChild>>,
     voice_child: Mutex<Option<ManagedChild>>,
+    voice_stdin: Mutex<Option<ChildStdin>>,
     worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending_ctrl_requests: Arc<Mutex<HashMap<String, Sender<WorkerControlOutcome>>>>,
     health: Arc<Mutex<RuntimeHealthSnapshot>>,
@@ -1431,6 +1432,7 @@ impl EngineSupervisor {
             engine_child: Mutex::new(None),
             worker_child: Mutex::new(None),
             voice_child: Mutex::new(None),
+            voice_stdin: Mutex::new(None),
             worker_stdin: Arc::new(Mutex::new(None)),
             pending_ctrl_requests: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(initial_health)),
@@ -1809,9 +1811,7 @@ impl EngineSupervisor {
             }
         });
         let stdin = child.stdin.take().context("Voice worker stdin unavailable")?;
-        // The voice child stdin is retained for supervisor mute/shutdown commands.
-        // A dedicated mutex is introduced on EngineSupervisor in the next field.
-        drop(stdin);
+        *self.voice_stdin.lock().unwrap() = Some(stdin);
         *self.voice_child.lock().unwrap() = Some(ManagedChild::new("voice_worker", child));
         self.health.lock().unwrap().voice_worker_alive = true;
         Ok(())
@@ -2041,7 +2041,8 @@ impl EngineSupervisor {
                 }
                 ShutdownPhase::Completed => {
                     let has_children = self.worker_child.lock().unwrap().is_some()
-                        || self.engine_child.lock().unwrap().is_some();
+                        || self.engine_child.lock().unwrap().is_some()
+                        || self.voice_child.lock().unwrap().is_some();
                     let is_stopped = self.health.lock().unwrap().state == SupervisorState::Stopped;
                     if !has_children && is_stopped {
                         return;
@@ -2050,7 +2051,8 @@ impl EngineSupervisor {
                 }
                 ShutdownPhase::Idle => {
                     let has_children = self.worker_child.lock().unwrap().is_some()
-                        || self.engine_child.lock().unwrap().is_some();
+                        || self.engine_child.lock().unwrap().is_some()
+                        || self.voice_child.lock().unwrap().is_some();
                     let is_stopped = self.health.lock().unwrap().state == SupervisorState::Stopped;
                     if !has_children && is_stopped {
                         *phase = ShutdownPhase::Completed;
@@ -2067,7 +2069,16 @@ impl EngineSupervisor {
             h.state = SupervisorState::ShuttingDown;
         }
 
-        // 1. Notify the worker of orderly shutdown before closing its control pipe.
+        // 0. Stop voice capture before vision and native input teardown.
+        if let Some(mut stdin) = self.voice_stdin.lock().unwrap().take() {
+            let _ = stdin.write_all(b"GLIDE_VOICE_CTRL {\"schema_version\":1,\"command_type\":\"voice.shutdown\",\"reason\":\"supervisor_shutdown\"}\n");
+            let _ = stdin.flush();
+        }
+        if let Some(mut voice) = self.voice_child.lock().unwrap().take() {
+            info!("Stopping isolated voice worker...");
+            voice.terminate_and_reap(self.graceful_timeout.min(Duration::from_millis(750)));
+        }
+        // 1. Notify the vision worker of orderly shutdown before closing its control pipe.
         if let Some(mut stdin) = self.worker_stdin.lock().unwrap().take() {
             let shutdown_req = concat!(
                 "GLIDE_CTRL_REQ {\"request_id\":\"supervisor-shutdown\",",
@@ -2123,6 +2134,9 @@ impl EngineSupervisor {
             h.engine_ready = false;
             h.worker_alive = false;
             h.worker_ready = false;
+            h.voice_worker_alive = false;
+            h.voice_worker_ready = false;
+            h.voice_listening_state = "STOPPED".to_string();
             h.state = SupervisorState::Stopped;
         }
 
