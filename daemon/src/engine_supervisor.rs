@@ -1961,7 +1961,12 @@ impl EngineSupervisor {
             let deadline = Instant::now() + timeout.min(Duration::from_secs(2));
             loop {
                 let h = self.health.lock().unwrap().clone();
-                if h.voice_worker_ready && h.voice_software_muted == target_muted {
+                let target_state_confirmed = if target_muted {
+                    h.voice_listening_state == "MUTED"
+                } else {
+                    h.voice_listening_state == "LISTENING"
+                };
+                if h.voice_worker_ready && h.voice_software_muted == target_muted && target_state_confirmed {
                     return Ok(WorkerControlOutcome {
                         request_id: generate_unique_session_id("voice-ctrl"),
                         action: action.to_string(), ok: true, status: "ACKNOWLEDGED".to_string(),
@@ -1970,6 +1975,12 @@ impl EngineSupervisor {
                         voice: json!({"worker_alive":h.voice_worker_alive,"worker_ready":h.voice_worker_ready,
                             "listening_state":h.voice_listening_state,"software_muted":h.voice_software_muted,
                             "hardware_mute":h.voice_hardware_mute,"observation_only_g1":true}),
+                    });
+                }
+                if h.voice_worker_ready && h.voice_listening_state == "DEGRADED_NO_MIC" {
+                    return Err(ControlDispatchError::Rejected {
+                        status: "VOICE_DEGRADED".to_string(),
+                        message: if h.voice_last_error.is_empty() { "Voice worker could not complete the audio-device transition".to_string() } else { h.voice_last_error.clone() },
                     });
                 }
                 if Instant::now() >= deadline {
