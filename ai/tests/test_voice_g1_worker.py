@@ -96,6 +96,7 @@ def _runtime(capture=None, vad=None, manager=None, stt=None, sink=None):
         utterance_mgr=manager or FakeUtteranceManager(),
         stt=stt or FakeStt(), event_writer=StopAfterReadyWriter(),
         ctrl_in_stream=io.StringIO(""), health_interval_s=3600,
+        hardware_mute_probe=lambda: __import__("ai.src.voice.schemas", fromlist=["HardwareMuteStatus"]).HardwareMuteStatus.UNKNOWN,
     )
     holder["runtime"] = runtime
     return runtime, sink
@@ -224,8 +225,22 @@ def test_speech_onset_event_uses_first_audio_timestamp():
 
 
 def test_observation_worker_has_no_input_client_or_action_dispatch_imports():
+    import ast
     from pathlib import Path
     source = Path(__file__).parents[1] / "src" / "voice" / "worker_main.py"
-    text = source.read_text(encoding="utf-8")
-    assert "InputClient" not in text
-    assert "dispatch_action" not in text
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    imported_names = set()
+    referenced_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported_names.add(node.module or "")
+            imported_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+    forbidden = {"InputClient", "dispatch_action", "dispatch_input_action"}
+    assert not (forbidden & imported_names)
+    assert not (forbidden & referenced_names)
