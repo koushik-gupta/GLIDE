@@ -61,6 +61,7 @@ class SileroVadDetector:
         self._lock = threading.RLock()
         self._session = None
         self._using_onnx = False
+        self._backend_error = ""
         self._input_names = []
         self._output_names = []
         self._input_shapes = {}
@@ -79,6 +80,10 @@ class SileroVadDetector:
     @property
     def using_onnx(self):
         return self._using_onnx
+
+    @property
+    def backend_error(self):
+        return self._backend_error
 
     def _resolve_onnx_path(self):
         # An explicit path is authoritative: do not silently substitute a different model.
@@ -150,11 +155,16 @@ class SileroVadDetector:
                 log.warning("Silero ONNX initialization failed: %s", exc)
                 self._session = None
 
-        if not self._cfg.allow_energy_fallback:
-            raise RuntimeError(
-                "Silero VAD ONNX model unavailable; set GLIDE_SILERO_VAD_ONNX_PATH "
-                "or install compatible model assets"
-            )
+        self._backend_error = (
+            "Silero VAD ONNX model unavailable; set GLIDE_SILERO_VAD_ONNX_PATH "
+            "or install compatible model assets"
+        )
+        if self._cfg.allow_energy_fallback:
+            log.warning("%s; explicitly enabled energy fallback is active", self._backend_error)
+        else:
+            # Keep the supervised worker alive and report degraded health. The
+            # inference path below fails closed (zero speech probability).
+            log.error("%s; speech detection is disabled", self._backend_error)
 
     def _reset_states_locked(self):
         self._state = np.zeros(self._state_shape, dtype=np.float32)
@@ -230,6 +240,8 @@ class SileroVadDetector:
             audio = audio[:, :self.FRAME_SAMPLES]
 
         if not self._using_onnx:
+            if not self._cfg.allow_energy_fallback:
+                return 0.0
             rms = float(np.sqrt(np.mean(np.square(audio))))
             return float(np.clip((rms - 0.015) / 0.085, 0.0, 1.0))
 
