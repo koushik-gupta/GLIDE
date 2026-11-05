@@ -14,7 +14,7 @@ log=logging.getLogger("glide.voice.worker")
 class VoiceWorkerRuntime:
     def __init__(self,*,capture=None,vad=None,utterance_mgr=None,stt=None,event_writer=None,
                  ctrl_in_stream:Optional[IO[str]]=None,supervisor_pid=None,start_muted=False,
-                 health_interval_s=2.0):
+                 health_interval_s=2.0,hardware_mute_probe=None):
         self._capture=capture or AudioCapture(AudioCaptureConfig(start_muted=start_muted))
         self._vad=vad or SileroVadDetector(VadConfig())
         self._utterance_mgr=utterance_mgr or UtteranceManager(UtteranceConfig())
@@ -24,7 +24,8 @@ class VoiceWorkerRuntime:
         self._supervisor_pid=supervisor_pid;self._health_interval_s=max(.1,float(health_interval_s))
         self._lock=threading.RLock();self._stop_event=threading.Event()
         self._sequence=0;self._state=ListeningState.MUTED if self._capture.software_muted else ListeningState.INITIALIZING
-        self._hw_mute=probe_hardware_mute();self._device_fault_reported=False
+        self._hardware_mute_probe=hardware_mute_probe or probe_hardware_mute
+        self._hw_mute=self._hardware_mute_probe();self._device_fault_reported=False
         self._shutdown_reason="normal_shutdown"
         self._watchdog=ParentProcessWatchdog(supervisor_pid,self._on_supervisor_lost)
         self._control_thread=None
@@ -60,7 +61,7 @@ class VoiceWorkerRuntime:
             last_health=time.monotonic()
             while not self._stop_event.is_set():
                 if time.monotonic()-last_health>=self._health_interval_s:
-                    self._hw_mute=probe_hardware_mute()
+                    self._hw_mute=self._hardware_mute_probe()
                     self._emit_event(VoiceEventType.HEALTH);last_health=time.monotonic()
                 healthy,msg=self._capture.check_callback_health()
                 if not healthy and not self._capture.software_muted:
