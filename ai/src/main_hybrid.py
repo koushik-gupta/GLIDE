@@ -689,8 +689,13 @@ class HybridOrchestrator:
         session_state = str(client.session_state) if client is not None else (
             "VISION_ONLY" if self.vision_only else "UNKNOWN"
         )
-        paused = bool(getattr(client, "paused", self._external_ui_paused or self._native_paused_latch))
-        x, y = self.mouse.get_cursor_pos()
+        paused = (
+            bool(client.paused) if client is not None
+            else bool(self._external_ui_paused or self._native_paused_latch or override)
+        )
+        # Use the last vision-owned cursor snapshot. Never make an OS or IPC
+        # query from the audio worker's speech-start callback.
+        x, y = self._expected_cursor
         return SpeechStartAnchor(
             utterance_id=utterance_id,
             t_speech_start_monotonic_ms=int(t_speech_start_monotonic_ms),
@@ -699,7 +704,8 @@ class HybridOrchestrator:
             cursor_x=int(x), cursor_y=int(y),
             owner_modality=owner, session_state=session_state, paused=paused,
             mouse_override_active=override,
-            hand_pinch_state=str(getattr(self.hand, "active_button", None) or "OPEN"),
+            hand_pinch_state=str(getattr(self.hand, "pinch_state",
+                                         getattr(self.hand, "active_button", None) or "OPEN")),
         )
 
     def close(self) -> None:
