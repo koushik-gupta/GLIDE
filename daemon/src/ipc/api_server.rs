@@ -177,7 +177,7 @@ async fn update_config(State(st): State<ApiState>, Json(body): Json<Value>) -> i
     if let Some(v) = body.pointer("/voice/model_name").and_then(Value::as_str) { config.voice.model_name = v.chars().take(64).collect(); }
     if let Some(v) = body.pointer("/voice/compute_type").and_then(Value::as_str) { config.voice.compute_type = v.chars().take(32).collect(); }
     if let Some(v) = body.pointer("/voice/cpu_threads").and_then(Value::as_u64) { config.voice.cpu_threads = v.clamp(1, 32) as u32; }
-    if let Some(v) = body.pointer("/voice/max_restarts_per_minute").and_then(Value::as_u64) { config.voice.max_restarts_per_minute = v.clamp(1, 10) as u32; }
+    if let Some(v) = body.pointer("/voice/max_restarts_per_minute").and_then(Value::as_u64) { config.voice.max_restarts_per_minute = v.clamp(1, 3) as u32; }
     // V1-G1 is an observation-only release. This invariant cannot be disabled
     // through the local settings API.
     config.voice.observation_only_g1 = true;
