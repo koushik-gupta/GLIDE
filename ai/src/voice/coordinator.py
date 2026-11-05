@@ -105,14 +105,24 @@ class VoiceCoordinator:
         if th and th.is_alive() and th is not threading.current_thread():th.join(timeout=1.5)
     def set_software_mute(self,muted):
         target=bool(muted)
+        envelope=VoiceControlEnvelope(command_type=VoiceControlType.SET_MUTE,muted=target)
         with self._lock:
-            self._software_muted=target;self._listening_mode=ListeningMode.SOFTWARE_MUTED if target else ListeningMode.ALWAYS_ON
-            if target:self._listening_state=ListeningState.MUTED;self._anchors.clear()
-            elif self._worker_ready:self._listening_state=ListeningState.LISTENING
-            writer=self._ctrl_writer; callback=self._control_request_callback; external=not self._manage_worker
-        if external and callback:
-            return bool(callback(VoiceControlEnvelope(command_type=VoiceControlType.SET_MUTE,muted=target)))
-        return writer.send(VoiceControlEnvelope(command_type=VoiceControlType.SET_MUTE,muted=target)) if writer else False
+            writer=self._ctrl_writer
+            callback=self._control_request_callback
+            external=not self._manage_worker
+        # In externally supervised mode, Rust owns the worker and its health
+        # events are the sole authority for the reported mute state.
+        if external:
+            return bool(callback(envelope)) if callback else False
+        sent=writer.send(envelope) if writer else False
+        if sent:
+            with self._lock:
+                self._software_muted=target
+                self._listening_mode=ListeningMode.SOFTWARE_MUTED if target else ListeningMode.ALWAYS_ON
+                if target:
+                    self._listening_state=ListeningState.MUTED
+                    self._anchors.clear()
+        return sent
     def notify_tts_playback(self,speaking,tail_guard_ms=250):
         with self._lock:self._anchors.clear();writer=self._ctrl_writer;callback=self._control_request_callback;external=not self._manage_worker
         envelope=VoiceControlEnvelope(command_type=VoiceControlType.TTS_LOCKOUT,
