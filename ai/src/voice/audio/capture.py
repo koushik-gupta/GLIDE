@@ -24,6 +24,7 @@ class AudioCaptureConfig:
     block_size_samples: int = 512
     ring_buffer_seconds: float = 15.0
     callback_stall_ms: int = 500
+    callback_startup_timeout_ms: int = 5000
     device: Optional[object] = None
     start_muted: bool = False
 
@@ -35,6 +36,8 @@ class AudioCapture:
             raise ValueError("V1-G1 capture requires 16 kHz audio")
         if self._cfg.block_size_samples <= 0 or self._cfg.ring_buffer_seconds <= 0:
             raise ValueError("block size and ring duration must be positive")
+        if self._cfg.callback_stall_ms <= 0 or self._cfg.callback_startup_timeout_ms <= 0:
+            raise ValueError("callback health timeouts must be positive")
         max_frames = max(1, int(self._cfg.ring_buffer_seconds * self._cfg.sample_rate_hz /
                                 self._cfg.block_size_samples))
         self._ring: Deque[AudioFrame] = collections.deque(maxlen=max_frames)
@@ -84,25 +87,30 @@ class AudioCapture:
             if device is None:
                 default_input = sd.query_devices(kind="input")
                 device = int(default_input["index"])
+            # Query host API metadata before starting the real-time stream and
+            # without holding the callback mutex. PortAudio queries can block.
+            try:
+                device_info = sd.query_devices(device, "input")
+                device_name = str(device_info.get("name", "") or "")
+            except Exception:
+                device_name = ""
             stream = sd.InputStream(samplerate=self._cfg.sample_rate_hz,
                 blocksize=self._cfg.block_size_samples, device=device,
                 channels=1, dtype="float32", callback=self._sounddevice_callback,
                 extra_settings=extra)
+            with self._lock:
+                if self._stopped or self._software_muted:
+                    stream.close()
+                    return False
+                self._last_frame_monotonic_ms = 0
+                self._stream_started_monotonic_ms = now_monotonic_ms()
             stream.start()
             with self._lock:
                 if self._stopped or self._software_muted:
                     stream.stop(); stream.close(); return False
                 self._stream = stream
                 self._stream_active = True
-                self._stream_started_monotonic_ms = now_monotonic_ms()
-                device_name = str(getattr(stream, "device", "") or "")
-                try:
-                    device_info = sd.query_devices(stream.device, "input")
-                    if isinstance(device_info, dict) and device_info.get("name"):
-                        device_name = str(device_info["name"])
-                except Exception:
-                    pass
-                self._device_name = device_name[:256]
+                self._device_name = (device_name or str(device))[:256]
             return True
         except Exception as exc:
             self._set_error("AUDIO_DEVICE_OPEN_FAILED", exc)
@@ -151,6 +159,8 @@ class AudioCapture:
             if target:
                 stream, self._stream = self._stream, None
                 self._stream_active = False
+                self._last_frame_monotonic_ms = 0
+                self._stream_started_monotonic_ms = 0
             self._cond.notify_all()
         stop_error = None
         if stream is not None:
@@ -175,10 +185,19 @@ class AudioCapture:
     def check_callback_health(self, now_ms=None):
         with self._lock:
             if self._software_muted or not self._stream_active: return True, ""
-            last = self._last_frame_monotonic_ms or self._stream_started_monotonic_ms
+            last_frame = self._last_frame_monotonic_ms
+            stream_started = self._stream_started_monotonic_ms
         cur = now_monotonic_ms() if now_ms is None else int(now_ms)
-        if last and cur - last > self._cfg.callback_stall_ms:
-            return False, f"Audio callback stalled for {cur-last} ms"
+        if last_frame:
+            age_ms = cur - last_frame
+            if age_ms > self._cfg.callback_stall_ms:
+                return False, f"Audio callback stalled for {age_ms} ms"
+            return True, ""
+        # Some host APIs (including WSLg/PulseAudio) need endpoint negotiation
+        # before the first callback. Keep this bounded and fail closed.
+        startup_age_ms = cur - stream_started if stream_started else 0
+        if startup_age_ms > self._cfg.callback_startup_timeout_ms:
+            return False, f"Audio callback did not start within {startup_age_ms} ms"
         return True, ""
 
     def close_stalled_stream(self):
@@ -186,6 +205,8 @@ class AudioCapture:
         with self._cond:
             stream, self._stream = self._stream, None
             self._stream_active = False
+            self._last_frame_monotonic_ms = 0
+            self._stream_started_monotonic_ms = 0
             self._ring.clear()
             self._cond.notify_all()
         if stream is not None:
@@ -206,6 +227,8 @@ class AudioCapture:
             self._ring.clear()
             stream, self._stream = self._stream, None
             self._stream_active = False
+            self._last_frame_monotonic_ms = 0
+            self._stream_started_monotonic_ms = 0
             self._cond.notify_all()
         if stream is not None:
             try: stream.stop()
