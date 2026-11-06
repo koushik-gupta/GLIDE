@@ -1443,6 +1443,7 @@ pub struct EngineSupervisor {
     voice_child: Mutex<Option<ManagedChild>>,
     voice_stdin: Arc<Mutex<Option<ChildStdin>>>,
     voice_restart_times: Mutex<VecDeque<Instant>>,
+    next_voice_restart_at: Mutex<Option<Instant>>,
     worker_stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending_ctrl_requests: Arc<Mutex<HashMap<String, Sender<WorkerControlOutcome>>>>,
     health: Arc<Mutex<RuntimeHealthSnapshot>>,
@@ -1466,6 +1467,7 @@ impl EngineSupervisor {
             voice_child: Mutex::new(None),
             voice_stdin: Arc::new(Mutex::new(None)),
             voice_restart_times: Mutex::new(VecDeque::new()),
+            next_voice_restart_at: Mutex::new(None),
             worker_stdin: Arc::new(Mutex::new(None)),
             pending_ctrl_requests: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(initial_health)),
@@ -1898,54 +1900,38 @@ impl EngineSupervisor {
         Ok(())
     }
 
-    /// Apply the bounded 250/750/1500ms restart schedule to both process
-    /// crashes and spawn failures. A fourth failure in the rolling 60s window
-    /// latches voice off without affecting the vision runtime.
+    /// Schedule a non-blocking voice restart. The supervisor's regular liveness
+    /// poll performs the spawn when the deadline expires, so voice recovery never
+    /// sleeps on the engine/vision monitoring thread.
     fn restart_voice_worker(&self) -> Result<()> {
         let delays = [250u64, 750, 1500];
         let limit = env::var("GLIDE_VOICE_MAX_RESTARTS").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(1, 3);
-        for delay in delays {
-            let now = Instant::now();
-            let mut times = self.voice_restart_times.lock().unwrap();
-            while times.front().map(|t| now.duration_since(*t) > Duration::from_secs(60)).unwrap_or(false) {
-                times.pop_front();
-            }
-            if times.len() >= limit {
-                let mut h = self.health.lock().unwrap();
-                h.voice_worker_alive = false;
-                h.voice_worker_ready = false;
-                h.voice_fault_latched = true;
-                h.voice_listening_state = "STOPPED".to_string();
-                h.voice_last_error = format!("VOICE_DISABLED_FAULT: exceeded {} restarts in 60 seconds", limit);
-                return Ok(());
-            }
-            times.push_back(now);
-            let restart_number = times.len();
-            drop(times);
-            {
-                let mut h = self.health.lock().unwrap();
-                h.voice_restart_count = h.voice_restart_count.saturating_add(1);
-                h.voice_worker_alive = false;
-                h.voice_worker_ready = false;
-            }
-            thread::sleep(Duration::from_millis(delay));
-            if self.shutdown.is_triggered() { return Ok(()); }
-            match self.start_voice_worker() {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    self.health.lock().unwrap().voice_last_error = format!(
-                        "Voice worker spawn attempt {} failed: {}", restart_number, err
-                    );
-                }
-            }
+        let now = Instant::now();
+        let mut times = self.voice_restart_times.lock().unwrap();
+        while times.front().map(|t| now.duration_since(*t) > Duration::from_secs(60)).unwrap_or(false) {
+            times.pop_front();
         }
-        let mut h = self.health.lock().unwrap();
-        h.voice_fault_latched = true;
-        h.voice_listening_state = "STOPPED".to_string();
-        h.voice_worker_alive = false;
-        h.voice_worker_ready = false;
-        h.voice_last_error = "VOICE_DISABLED_FAULT: voice worker could not be restarted".to_string();
+        if times.len() >= limit {
+            let mut h = self.health.lock().unwrap();
+            h.voice_worker_alive = false;
+            h.voice_worker_ready = false;
+            h.voice_fault_latched = true;
+            h.voice_listening_state = "STOPPED".to_string();
+            h.voice_last_error = format!("VOICE_DISABLED_FAULT: exceeded {} restarts in 60 seconds", limit);
+            *self.next_voice_restart_at.lock().unwrap() = None;
+            return Ok(());
+        }
+        let delay = delays[times.len().min(delays.len() - 1)];
+        times.push_back(now);
+        drop(times);
+        {
+            let mut h = self.health.lock().unwrap();
+            h.voice_restart_count = h.voice_restart_count.saturating_add(1);
+            h.voice_worker_alive = false;
+            h.voice_worker_ready = false;
+        }
+        *self.next_voice_restart_at.lock().unwrap() = Some(now + Duration::from_millis(delay));
         Ok(())
     }
 
@@ -2212,8 +2198,33 @@ impl EngineSupervisor {
                 if !self.shutdown.is_triggered() {
                     if let Err(err) = self.restart_voice_worker() {
                         let mut health = self.health.lock().unwrap();
-                        health.voice_last_error = format!("Voice restart failed: {}", err);
+                        health.voice_last_error = format!("Voice restart scheduling failed: {}", err);
                     }
+                }
+            }
+        }
+        let restart_due = {
+            let mut next = self.next_voice_restart_at.lock().unwrap();
+            if next.map(|deadline| Instant::now() >= deadline).unwrap_or(false) {
+                *next = None;
+                true
+            } else {
+                false
+            }
+        };
+        if restart_due && !self.shutdown.is_triggered() {
+            match self.start_voice_worker() {
+                Ok(()) => {
+                    if self.voice_child.lock().unwrap().is_none() {
+                        // A configured worker path that disappeared is treated as
+                        // a failed restart and consumes the same rolling budget.
+                        let _ = self.restart_voice_worker();
+                    }
+                }
+                Err(err) => {
+                    self.health.lock().unwrap().voice_last_error =
+                        format!("Voice worker spawn failed: {}", err);
+                    let _ = self.restart_voice_worker();
                 }
             }
         }
