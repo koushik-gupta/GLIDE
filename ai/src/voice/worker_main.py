@@ -51,12 +51,25 @@ class VoiceWorkerRuntime:
                 self._state = ListeningState.DEGRADED_NO_MIC
                 self._emit_event(VoiceEventType.RECOGNITION_ERROR,
                     error_code="STT_MODEL_UNAVAILABLE", error_message=self._stt.startup_error)
+            pipeline_degraded = bool(
+                getattr(self._vad, "backend_error", "")
+                and not getattr(self._vad, "_cfg", VadConfig()).allow_energy_fallback
+            ) or bool(getattr(self._stt, "startup_error", ""))
             if not self._capture.software_muted and not self._capture.stream_active:
                 if not self._capture.start():
-                    self._state=ListeningState.DEGRADED_NO_MIC
-                    code,msg=self._capture.last_error
-                    self._emit_event(VoiceEventType.AUDIO_DEVICE_FAILURE,error_code=code or "AUDIO_DEVICE_OPEN_FAILED",error_message=msg)
-            else:self._state=ListeningState.MUTED if self._capture.software_muted else ListeningState.LISTENING
+                    self._state = ListeningState.DEGRADED_NO_MIC
+                    code, msg = self._capture.last_error
+                    self._emit_event(
+                        VoiceEventType.AUDIO_DEVICE_FAILURE,
+                        error_code=code or "AUDIO_DEVICE_OPEN_FAILED",
+                        error_message=msg,
+                    )
+            if self._capture.software_muted:
+                self._state = ListeningState.MUTED
+            elif pipeline_degraded or not self._capture.stream_active:
+                self._state = ListeningState.DEGRADED_NO_MIC
+            else:
+                self._state = ListeningState.LISTENING
             self._emit_event(VoiceEventType.WORKER_READY)
             last_health=time.monotonic()
             while not self._stop_event.is_set():
