@@ -242,3 +242,46 @@ def test_explicit_missing_vad_model_does_not_auto_discover_other_models(tmp_path
     assert "ONNX model unavailable" in detector.backend_error
     assessment = detector.evaluate_frame(frame(1, 1000))
     assert assessment.speech_probability == 0.0
+
+
+def test_stalled_stream_can_be_closed_and_reopened_without_changing_mute_preference(monkeypatch):
+    import sys
+    from ai.src.voice.audio.capture import AudioCapture, AudioCaptureConfig
+
+    streams = []
+
+    class FakeStream:
+        device = "test-microphone"
+        def __init__(self):
+            self.started = False
+            self.stopped = False
+            self.closed = False
+        def start(self):
+            self.started = True
+        def stop(self):
+            self.stopped = True
+        def close(self):
+            self.closed = True
+
+    class FakeSoundDevice:
+        @staticmethod
+        def InputStream(**_kwargs):
+            stream = FakeStream()
+            streams.append(stream)
+            return stream
+
+    monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice)
+    capture = AudioCapture(AudioCaptureConfig(), start_stream=True)
+    assert capture.stream_active
+
+    capture.close_stalled_stream()
+
+    assert not capture.stream_active
+    assert capture.software_muted is False
+    assert streams[0].stopped and streams[0].closed
+
+    assert capture.set_software_mute(True)
+    assert capture.set_software_mute(False)
+    assert capture.stream_active
+    assert len(streams) == 2
+    capture.stop()
