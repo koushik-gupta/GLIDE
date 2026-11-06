@@ -285,3 +285,14 @@ def test_stalled_stream_can_be_closed_and_reopened_without_changing_mute_prefere
     assert capture.stream_active
     assert len(streams) == 2
     capture.stop()
+
+
+def test_capture_stop_blocks_audio_without_overwriting_software_mute_preference():
+    capture = AudioCapture(AudioCaptureConfig(start_muted=False), start_stream=False)
+    assert capture.software_muted is False
+
+    capture.stop()
+
+    assert capture.software_muted is False
+    assert capture.stream_active is False
+    assert capture.pop_frame(timeout_s=0) is None
