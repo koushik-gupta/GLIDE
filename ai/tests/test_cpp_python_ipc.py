@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import socket
 import stat
@@ -122,6 +123,23 @@ class CppTestHostProcess:
         self.endpoint: str = ""
         self.state_file: str = ""
         self._runtime_dir: Optional[str] = None
+        self._stdout_lines: queue.Queue = queue.Queue()
+        self._command_lock = threading.Lock()
+        self._stderr_tail: list[str] = []
+
+    def _drain_stdout(self) -> None:
+        assert self.proc is not None and self.proc.stdout is not None
+        try:
+            for line in self.proc.stdout:
+                self._stdout_lines.put(line.rstrip("\\r\\n"))
+        finally:
+            self._stdout_lines.put(None)
+
+    def _drain_stderr(self) -> None:
+        assert self.proc is not None and self.proc.stderr is not None
+        for line in self.proc.stderr:
+            self._stderr_tail.append(line.rstrip("\\r\\n"))
+            del self._stderr_tail[:-40]
 
     def start(self) -> str:
         uid = os.geteuid() if hasattr(os, "geteuid") else os.getpid()
@@ -152,22 +170,52 @@ class CppTestHostProcess:
             bufsize=1,
         )
 
+        threading.Thread(target=self._drain_stdout, name="cpp-test-host-stdout", daemon=True).start()
+        threading.Thread(target=self._drain_stderr, name="cpp-test-host-stderr", daemon=True).start()
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                err_out = self.proc.stderr.read() if self.proc.stderr else ""
+                err_out = "\\n".join(self._stderr_tail)
                 raise RuntimeError(f"gestureflow_test_host exited early: {err_out}")
-            line = self.proc.stdout.readline().strip() if self.proc.stdout else ""
+            remaining = max(0.01, deadline - time.monotonic())
+            try:
+                line = self._stdout_lines.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                continue
+            if line is None:
+                break
             if line.startswith("HOST_READY "):
                 return self.endpoint
         self.stop()
-        raise RuntimeError("Timed out waiting for HOST_READY from gestureflow_test_host")
+        err_out = "\\n".join(self._stderr_tail)
+        raise RuntimeError(
+            "Timed out after 5s waiting for HOST_READY from gestureflow_test_host"
+            + (f"; stderr: {err_out}" if err_out else "")
+        )
 
-    def command(self, cmd_line: str) -> str:
-        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(cmd_line + "\n")
-        self.proc.stdin.flush()
-        return self.proc.stdout.readline().strip()
+    def command(self, cmd_line: str, *, timeout_s: float = 5.0) -> str:
+        assert self.proc is not None and self.proc.stdin is not None
+        with self._command_lock:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    "gestureflow_test_host exited before command "
+                    f"{cmd_line!r}; stderr: {' | '.join(self._stderr_tail)}"
+                )
+            self.proc.stdin.write(cmd_line + "\\n")
+            self.proc.stdin.flush()
+            try:
+                response = self._stdout_lines.get(timeout=timeout_s)
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"gestureflow_test_host did not answer {cmd_line!r} "
+                    f"within {timeout_s:.1f}s; stderr: {' | '.join(self._stderr_tail)}"
+                ) from exc
+            if response is None:
+                raise RuntimeError(
+                    f"gestureflow_test_host closed stdout while handling {cmd_line!r}; "
+                    f"stderr: {' | '.join(self._stderr_tail)}"
+                )
+            return response.strip()
 
     def dump_state(self) -> dict:
         if self.proc is not None and self.proc.poll() is None:
