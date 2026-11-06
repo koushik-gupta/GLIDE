@@ -254,13 +254,16 @@ def test_worker_ready_stays_degraded_when_models_missing_with_active_microphone(
     stt.startup_error = "Whisper model unavailable"
     runtime, sink = _runtime(capture=capture, vad=vad, stt=stt)
 
+    # The fake microphone is active before run(); the ready event snapshots
+    # the state before run()'s finally block shuts the capture down.
+    assert capture.stream_active is True
     assert runtime.run() == 0
 
     events = _events(sink)
     ready = next(e for e in events if e.event_type == VoiceEventType.WORKER_READY)
-    heartbeat_state = ready.listening_state
-    assert capture.stream_active is True
-    assert heartbeat_state == ListeningState.DEGRADED_NO_MIC
+    assert ready.listening_state == ListeningState.DEGRADED_NO_MIC
+    assert capture.stopped is True
+
 
 
 def test_successful_unmute_clears_device_fault_report_latch():
