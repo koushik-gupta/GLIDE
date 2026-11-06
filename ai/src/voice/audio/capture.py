@@ -208,14 +208,26 @@ class AudioCapture:
 def probe_hardware_mute() -> HardwareMuteStatus:
     """Only report a state when Windows Core Audio reliably exposes it."""
     if sys.platform != "win32": return HardwareMuteStatus.UNKNOWN
+    com_initialized = False
     try:
-        from pycaw.pycaw import AudioUtilities
+        from ctypes import POINTER, cast
+        from comtypes import CLSCTX_ALL, CoInitialize, CoUninitialize
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+        # This probe runs on worker threads as well as the main runtime thread.
+        # COM apartment initialization is per-thread and must be paired.
+        CoInitialize()
+        com_initialized = True
         device = AudioUtilities.GetMicrophone()
         if device is None: return HardwareMuteStatus.UNKNOWN
-        interface = device.Activate(__import__("pycaw.pycaw", fromlist=["IAudioEndpointVolume"]).IAudioEndpointVolume._iid_, 23, None)
-        from ctypes import POINTER, cast
-        from comtypes import CLSCTX_ALL
-        endpoint = cast(interface, POINTER(__import__("pycaw.pycaw", fromlist=["IAudioEndpointVolume"]).IAudioEndpointVolume))
+        interface = device.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        endpoint = cast(interface, POINTER(IAudioEndpointVolume))
         return HardwareMuteStatus.MUTED if endpoint.GetMute() else HardwareMuteStatus.UNMUTED
     except Exception:
         return HardwareMuteStatus.UNKNOWN
+    finally:
+        if com_initialized:
+            try:
+                CoUninitialize()
+            except Exception:
+                pass
