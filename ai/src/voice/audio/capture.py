@@ -174,6 +174,23 @@ class AudioCapture:
             return False, f"Audio callback stalled for {cur-last} ms"
         return True, ""
 
+    def close_stalled_stream(self):
+        """Close a non-responsive PortAudio stream without changing user mute state."""
+        with self._cond:
+            stream, self._stream = self._stream, None
+            self._stream_active = False
+            self._ring.clear()
+            self._cond.notify_all()
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception as exc:
+                self._set_error("AUDIO_STREAM_STOP_FAILED", exc)
+
     def stop(self):
         with self._cond:
             self._stopped = True
