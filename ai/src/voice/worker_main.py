@@ -131,6 +131,8 @@ class VoiceWorkerRuntime:
                 else (ListeningState.LISTENING if (not ctrl.muted and ok and not pipeline_degraded)
                       else ListeningState.DEGRADED_NO_MIC)
             )
+            if not ctrl.muted and ok and self._capture.stream_active:
+                self._device_fault_reported = False
             if not ok:
                 code, message = self._capture.last_error
                 self._emit_event(VoiceEventType.AUDIO_DEVICE_FAILURE,
