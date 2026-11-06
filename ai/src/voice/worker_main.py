@@ -149,7 +149,9 @@ class VoiceWorkerRuntime:
             self._emit_event(VoiceEventType.LISTENING_STATE)
         elif ctrl.command_type==VoiceControlType.SHUTDOWN:
             self._shutdown_reason=ctrl.reason or "supervisor_shutdown";self._stop_event.set()
-        elif ctrl.command_type==VoiceControlType.PING:self._emit_event(VoiceEventType.HEALTH)
+        elif ctrl.command_type==VoiceControlType.PING:
+            self._hw_mute = self._hardware_mute_probe()
+            self._emit_event(VoiceEventType.HEALTH)
     def _on_supervisor_lost(self,reason):
         self._shutdown_reason="supervisor_lost:"+reason;self._capture.stop();self._stop_event.set()
     def _control_loop(self):
