@@ -68,6 +68,7 @@ from gestures import StageTimer  # noqa: E402
 from tracker import FrameStatus, HybridTracker, TrackerFrame  # noqa: E402
 from voice.coordinator import VoiceCoordinator  # noqa: E402
 from voice.schemas import SpeechStartAnchor, now_monotonic_ms  # noqa: E402
+from voice.transport import read_bounded_line  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1422,8 +1423,11 @@ def start_daemon_control_listener(
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return
-                raw_line = in_stream.readline()
-                if not raw_line:
+                raw_line, eof, oversized = read_bounded_line(in_stream, 8192)
+                if oversized:
+                    sys.stderr.write("[VoiceControl] discarded oversized supervisor frame\\n")
+                    continue
+                if eof:
                     # EOF on control stdin
                     if supervised and not normal_shutdown_ev.is_set():
                         _trigger_loss("Supervisor control stdin reached unexpected EOF")
