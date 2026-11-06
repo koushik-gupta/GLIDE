@@ -235,3 +235,33 @@ def test_utterance_enforces_maximum_duration():
     assert completed is not None
     assert completed.t_speech_start_monotonic_ms == 1000
     assert completed.t_speech_end_monotonic_ms >= 1000
+
+
+def test_runtime_mute_preference_is_used_for_restarted_worker_command(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    commands = []
+    class FakeProcess:
+        def __init__(self, command):
+            commands.append(command)
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            self.stdin = io.StringIO()
+            self.pid = 4321
+        def wait(self, timeout=None):
+            return 0
+        def poll(self):
+            return 0
+        def kill(self):
+            pass
+
+    monkeypatch.setattr("ai.src.voice.coordinator.subprocess.Popen",
+                        lambda command, **_kwargs: FakeProcess(command))
+    coordinator = VoiceCoordinator(start_muted=False, manage_worker_process=True,
+                                    backoff_delays=(0.0,), max_restarts=0)
+    coordinator._software_muted = True
+    coordinator._supervise_worker_loop()
+
+    assert commands
+    assert "--start-muted" in commands[0]
