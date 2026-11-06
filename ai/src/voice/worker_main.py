@@ -84,6 +84,9 @@ class VoiceWorkerRuntime:
                         code,err=self._capture.last_error;self._emit_event(VoiceEventType.AUDIO_DEVICE_FAILURE,
                             error_code=code or "AUDIO_CALLBACK_STALLED",error_message=msg or err or "Audio stream interrupted")
                         self._device_fault_reported=True
+                        close_stalled = getattr(self._capture, "close_stalled_stream", None)
+                        if callable(close_stalled):
+                            close_stalled()
                     time.sleep(.05);continue
                 frame=self._capture.pop_frame(.04)
                 if frame is not None:self.process_audio_frame(frame)
