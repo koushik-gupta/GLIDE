@@ -275,3 +275,15 @@ def test_successful_unmute_clears_device_fault_report_latch():
 
     assert runtime._capture.stream_active is True
     assert runtime._device_fault_reported is False
+
+
+def test_worker_shutdown_event_preserves_unmuted_preference():
+    capture = FakeCapture(muted=False)
+    runtime, sink = _runtime(capture=capture)
+
+    runtime.shutdown("test_shutdown")
+
+    event = _events(sink)[-1]
+    assert event.event_type == VoiceEventType.WORKER_SHUTDOWN
+    assert event.software_muted is False
+    assert capture.stopped is True
