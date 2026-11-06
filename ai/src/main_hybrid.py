@@ -1425,7 +1425,7 @@ def start_daemon_control_listener(
                     return
                 raw_line, eof, oversized = read_bounded_line(in_stream, 8192)
                 if oversized:
-                    sys.stderr.write("[VoiceControl] discarded oversized supervisor frame\\n")
+                    sys.stderr.write("[VoiceControl] discarded oversized supervisor frame\n")
                     continue
                 if eof:
                     # EOF on control stdin
