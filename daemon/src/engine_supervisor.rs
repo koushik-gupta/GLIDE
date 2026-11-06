@@ -50,7 +50,7 @@ fn read_bounded_protocol_line<R: BufRead>(
             }
             return Ok(Some((line, oversized)));
         }
-        let newline = available.iter().position(|byte| *byte == b'\\n');
+        let newline = available.iter().position(|byte| *byte == b'\n');
         let consumed = newline.map(|index| index + 1).unwrap_or(available.len());
         if !oversized {
             let remaining = max_bytes.saturating_add(1).saturating_sub(line.len());
