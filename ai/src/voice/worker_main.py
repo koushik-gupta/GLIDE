@@ -190,7 +190,9 @@ def main(argv=None):
     if args.supervisor_pid is None:
         raw=os.environ.get("GLIDE_SUPERVISOR_PID","")
         if raw.isdigit():args.supervisor_pid=int(raw)
-    capture=AudioCapture(AudioCaptureConfig(start_muted=args.start_muted))
+    # Load VAD/STT before opening PortAudio; model initialization can delay callbacks.
+    # VoiceWorkerRuntime.run() starts capture after these components are ready.
+    capture=AudioCapture(AudioCaptureConfig(start_muted=args.start_muted), start_stream=False)
     vad=SileroVadDetector(VadConfig(allow_energy_fallback=args.allow_energy_vad_fallback))
     try:
         stt=FasterWhisperSttProvider(SttConfig(model_name=args.model,compute_type=args.compute_type,cpu_threads=args.cpu_threads))
