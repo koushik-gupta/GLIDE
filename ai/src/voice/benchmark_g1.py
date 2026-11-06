@@ -10,16 +10,29 @@ process RSS, and optionally local faster-whisper inference.
 from __future__ import annotations
 import argparse
 import json
+import sys
 import time
 import tracemalloc
+from pathlib import Path
 
 import numpy as np
 
-from .audio.capture import AudioFrame
-from .audio.vad import SileroVadDetector, VadConfig
-from .recognition.base import SttConfig
-from .recognition.faster_whisper_stt import FasterWhisperSttProvider
-from .schemas import now_monotonic_ms
+# Support both module execution and direct script execution from any cwd.
+if __package__ in (None, ""):
+    _SRC_ROOT = Path(__file__).resolve().parents[1]
+    if str(_SRC_ROOT) not in sys.path:
+        sys.path.insert(0, str(_SRC_ROOT))
+    from voice.audio.capture import AudioFrame
+    from voice.audio.vad import SileroVadDetector, VadConfig
+    from voice.recognition.base import SttConfig
+    from voice.recognition.faster_whisper_stt import FasterWhisperSttProvider
+    from voice.schemas import now_monotonic_ms
+else:
+    from .audio.capture import AudioFrame
+    from .audio.vad import SileroVadDetector, VadConfig
+    from .recognition.base import SttConfig
+    from .recognition.faster_whisper_stt import FasterWhisperSttProvider
+    from .schemas import now_monotonic_ms
 
 
 def percentile(values, p):
@@ -29,11 +42,16 @@ def percentile(values, p):
     return ordered[min(len(ordered) - 1, int(round((len(ordered) - 1) * p)))]
 
 
-def run(frames: int = 600, include_stt: bool = True) -> dict:
-    from ..main_hybrid import HybridOrchestrator
-    from ..tracker import TrackerFrame
+def run(frames: int = 600, include_stt: bool = True,
+        allow_energy_vad_fallback: bool = False) -> dict:
+    if __package__ in (None, ""):
+        from main_hybrid import HybridOrchestrator
+        from tracker import TrackerFrame
+    else:
+        from ..main_hybrid import HybridOrchestrator
+        from ..tracker import TrackerFrame
 
-    vad = SileroVadDetector(VadConfig())
+    vad = SileroVadDetector(VadConfig(allow_energy_fallback=allow_energy_vad_fallback))
     waveform = np.zeros(512, dtype=np.float32)
     audio_frame = AudioFrame(waveform, 16000, now_monotonic_ms(), 1)
     vad_ms = []
@@ -123,8 +141,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="GLIDE V1-G1 benchmark")
     parser.add_argument("--frames", type=int, default=600)
     parser.add_argument("--skip-stt", action="store_true")
+    parser.add_argument("--allow-energy-vad-fallback", action="store_true",
+                        help="Allow energy-based VAD when Silero ONNX is unavailable")
     args = parser.parse_args(argv)
-    print(json.dumps(run(max(1, args.frames), not args.skip_stt), indent=2))
+    print(json.dumps(run(max(1, args.frames), not args.skip_stt,
+                         args.allow_energy_vad_fallback), indent=2))
     return 0
 
 
