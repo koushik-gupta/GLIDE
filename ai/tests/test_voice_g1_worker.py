@@ -244,3 +244,20 @@ def test_observation_worker_has_no_input_client_or_action_dispatch_imports():
     forbidden = {"InputClient", "dispatch_action", "dispatch_input_action"}
     assert not (forbidden & imported_names)
     assert not (forbidden & referenced_names)
+
+
+def test_worker_ready_stays_degraded_when_models_missing_with_active_microphone():
+    capture = FakeCapture()
+    vad = FakeVad()
+    vad.backend_error = "Silero model unavailable"
+    stt = FakeStt()
+    stt.startup_error = "Whisper model unavailable"
+    runtime, sink = _runtime(capture=capture, vad=vad, stt=stt)
+
+    assert runtime.run() == 0
+
+    events = _events(sink)
+    ready = next(e for e in events if e.event_type == VoiceEventType.WORKER_READY)
+    heartbeat_state = ready.listening_state
+    assert capture.stream_active is True
+    assert heartbeat_state == ListeningState.DEGRADED_NO_MIC
