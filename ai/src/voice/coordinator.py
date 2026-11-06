@@ -208,8 +208,17 @@ class VoiceCoordinator:
             try:proc.wait(timeout=.5)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
             with self._lock:
+                writer=self._ctrl_writer
                 self._worker_proc=None;self._ctrl_writer=None;self._worker_alive=False;self._worker_ready=False;self._anchors.clear()
-                if self._stop_event.is_set():self._listening_state=ListeningState.STOPPED;return
+                if self._stop_event.is_set():self._listening_state=ListeningState.STOPPED
+            if writer:
+                writer.close()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:pipe.close()
+                    except Exception:log.debug("Failed to close exited voice worker pipe", exc_info=True)
+            if self._stop_event.is_set():
+                return
             if not self._record_crash_and_allow_restart():return
     def _record_crash_and_allow_restart(self):
         now=time.monotonic()
