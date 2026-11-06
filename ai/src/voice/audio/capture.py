@@ -194,7 +194,8 @@ class AudioCapture:
     def stop(self):
         with self._cond:
             self._stopped = True
-            self._software_muted = True
+            # Keep the user's last software-mute preference observable after
+            # shutdown; _stopped independently prevents further capture.
             self._ring.clear()
             stream, self._stream = self._stream, None
             self._stream_active = False
