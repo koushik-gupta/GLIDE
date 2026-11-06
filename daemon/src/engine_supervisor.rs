@@ -1593,6 +1593,12 @@ impl EngineSupervisor {
         let mut last_probe_err = String::from("IPC endpoint did not become ready");
 
         while Instant::now() < deadline {
+            if self.shutdown.is_triggered() {
+                managed.terminate_and_reap(self.graceful_timeout);
+                let msg = "C++ engine startup aborted because application shutdown was requested".to_string();
+                self.set_failed(&msg);
+                anyhow::bail!(msg);
+            }
             if !managed.is_alive() {
                 managed.terminate_and_reap(Duration::from_millis(100));
                 let msg = "C++ engine process exited prematurely during startup".to_string();
@@ -1805,6 +1811,13 @@ impl EngineSupervisor {
         let deadline = Instant::now() + startup_timeout;
 
         while Instant::now() < deadline {
+            if self.shutdown.is_triggered() {
+                *self.worker_stdin.lock().unwrap() = None;
+                managed.terminate_and_reap(self.graceful_timeout);
+                let msg = "Python worker startup aborted because application shutdown was requested".to_string();
+                self.set_failed(&msg);
+                anyhow::bail!(msg);
+            }
             if vo_clone_check(&vision_only_flag) {
                 *self.worker_stdin.lock().unwrap() = None;
                 managed.terminate_and_reap(self.graceful_timeout);
