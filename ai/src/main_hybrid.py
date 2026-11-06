@@ -1448,10 +1448,8 @@ def start_daemon_control_listener(
                             else:
                                 if _action == "voice_mute":
                                     _ok = orchestrator.set_voice_mute(True)
-                                    expected_muted = True
                                 elif _action == "voice_unmute":
                                     _ok = orchestrator.set_voice_mute(False)
-                                    expected_muted = False
                                 elif _action == "voice_tts_lockout":
                                     _ok = orchestrator.notify_tts_playback(
                                         bool(_req.get("speaking", False)),
