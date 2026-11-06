@@ -1783,12 +1783,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                         (80, 180, 255),
                         2,
                     )
-                _cv2.imshow("GestureFlow v5 HUD (Q/ESC: quit, R: recalibrate)", hud)
+                voice_status = orchestrator.voice_status()
+                if voice_status.get("enabled", False):
+                    voice_state = str(voice_status.get("listening_state", "UNKNOWN"))
+                    voice_muted = bool(voice_status.get("software_muted", False))
+                    voice_label = "MUTED" if voice_muted else voice_state
+                    _cv2.putText(
+                        hud,
+                        f"Voice: {voice_label} (M: toggle mute)",
+                        (12, 114),
+                        _cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (80, 180, 255) if voice_muted else (0, 255, 180),
+                        1,
+                    )
+                _cv2.imshow("GestureFlow v5 HUD (Q/ESC: quit, R: recalibrate, M: voice mute)", hud)
                 key = _cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q"), ord("Q")):
                     break
                 if key in (ord("r"), ord("R")):
                     run_calibration_routine(tracker, orchestrator)
+                elif key in (ord("m"), ord("M")) and voice_status.get("enabled", False):
+                    orchestrator.set_voice_mute(not bool(voice_status.get("software_muted", False)))
     except KeyboardInterrupt:
         pass
     finally:
