@@ -268,10 +268,16 @@ int main(int argc, char* argv[]) {
                 });
                 std::cout << "OK\n"; std::cout.flush();
             } else if (line == "PAUSE_SESSION") {
-                router.pause_session();
+                std::cerr << "[test-host] PAUSE_SESSION received; entering router.pause_session()" << std::endl;
+                const auto result = router.pause_session();
+                std::cerr << "[test-host] router.pause_session() returned: "
+                          << (result.is_ok() ? "OK" : result.error().message) << std::endl;
                 std::cout << "OK\n"; std::cout.flush();
             } else if (line == "RESUME_SESSION") {
-                router.resume_session();
+                std::cerr << "[test-host] RESUME_SESSION received; entering router.resume_session()" << std::endl;
+                const auto result = router.resume_session();
+                std::cerr << "[test-host] router.resume_session() returned: "
+                          << (result.is_ok() ? "OK" : result.error().message) << std::endl;
                 std::cout << "OK\n"; std::cout.flush();
             } else if (line == "EMERGENCY_STOP") {
                 router.emergency_stop("Host stdin EMERGENCY_STOP");
