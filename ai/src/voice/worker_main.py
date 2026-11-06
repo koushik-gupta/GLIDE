@@ -15,7 +15,10 @@ class VoiceWorkerRuntime:
     def __init__(self,*,capture=None,vad=None,utterance_mgr=None,stt=None,event_writer=None,
                  ctrl_in_stream:Optional[IO[str]]=None,supervisor_pid=None,start_muted=False,
                  health_interval_s=2.0,hardware_mute_probe=None):
-        self._capture=capture or AudioCapture(AudioCaptureConfig(start_muted=start_muted))
+        self._capture=capture or AudioCapture(
+            AudioCaptureConfig(start_muted=start_muted),
+            start_stream=False,
+        )
         self._vad=vad or SileroVadDetector(VadConfig())
         self._utterance_mgr=utterance_mgr or UtteranceManager(UtteranceConfig())
         self._stt=stt or FasterWhisperSttProvider(SttConfig())
