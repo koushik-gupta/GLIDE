@@ -1271,7 +1271,7 @@ def test_d2_supervisor_loss_idle_drag_eof_failure_and_normal_shutdown():
         orch3 = HybridOrchestrator(mouse=IpcMouseAdapter(ipc_client=client3))
 
         class _FailingStream:
-            def readline(self):
+            def readline(self, _size: int = -1):
                 raise OSError("Simulated broken control pipe")
 
         stop_ev3 = threading.Event()
