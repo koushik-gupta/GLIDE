@@ -77,8 +77,15 @@ class AudioCapture:
             if sys.platform == "win32" and hasattr(sd, "WasapiSettings"):
                 try: extra = sd.WasapiSettings(exclusive=False)
                 except Exception: pass
+            # Resolve the host API's default input to a concrete PortAudio index.
+            # Some backends (notably WSLg/PulseAudio) report device=-1 for the
+            # implicit default even though query_devices(kind="input") resolves it.
+            device = self._cfg.device
+            if device is None:
+                default_input = sd.query_devices(kind="input")
+                device = int(default_input["index"])
             stream = sd.InputStream(samplerate=self._cfg.sample_rate_hz,
-                blocksize=self._cfg.block_size_samples, device=self._cfg.device,
+                blocksize=self._cfg.block_size_samples, device=device,
                 channels=1, dtype="float32", callback=self._sounddevice_callback,
                 extra_settings=extra)
             stream.start()
