@@ -75,7 +75,7 @@ mod bounded_protocol_line_tests {
 
     #[test]
     fn bounded_reader_accepts_frame_at_limit() {
-        let input = format!("{}\\n", "x".repeat(7));
+        let input = format!("{}\n", "x".repeat(7));
         let mut reader = Cursor::new(input.into_bytes());
         let (frame, oversized) = read_bounded_protocol_line(&mut reader, 8)
             .unwrap().unwrap();
@@ -85,7 +85,7 @@ mod bounded_protocol_line_tests {
 
     #[test]
     fn bounded_reader_drains_oversized_frame_before_next_frame() {
-        let input = format!("{}\\nOK\\n", "x".repeat(32));
+        let input = format!("{}\nOK\n", "x".repeat(32));
         let mut reader = Cursor::new(input.into_bytes());
         let (frame, oversized) = read_bounded_protocol_line(&mut reader, 8)
             .unwrap().unwrap();
@@ -94,7 +94,7 @@ mod bounded_protocol_line_tests {
         let (next, next_oversized) = read_bounded_protocol_line(&mut reader, 8)
             .unwrap().unwrap();
         assert!(!next_oversized);
-        assert_eq!(String::from_utf8(next).unwrap(), "OK\\n");
+        assert_eq!(String::from_utf8(next).unwrap(), "OK\n");
     }
 }
 
