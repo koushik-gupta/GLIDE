@@ -261,3 +261,14 @@ def test_worker_ready_stays_degraded_when_models_missing_with_active_microphone(
     heartbeat_state = ready.listening_state
     assert capture.stream_active is True
     assert heartbeat_state == ListeningState.DEGRADED_NO_MIC
+
+
+def test_successful_unmute_clears_device_fault_report_latch():
+    runtime, _ = _runtime(capture=FakeCapture())
+    runtime._device_fault_reported = True
+
+    runtime.handle_control_envelope(VoiceControlEnvelope(
+        command_type=VoiceControlType.SET_MUTE, muted=False))
+
+    assert runtime._capture.stream_active is True
+    assert runtime._device_fault_reported is False
