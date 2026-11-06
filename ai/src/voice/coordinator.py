@@ -180,7 +180,10 @@ class VoiceCoordinator:
         while not self._stop_event.is_set() and not self._fault_latched:
             src_root = Path(__file__).resolve().parents[1]
             cmd=[self._python_exe,"-u","-m","voice.worker_main","--supervisor-pid",str(os.getpid())]
-            if self._start_muted:cmd.append("--start-muted")
+            # Runtime mute is user-controlled state; preserve it across child restarts.
+            with self._lock:
+                restart_muted = self._software_muted
+            if restart_muted:cmd.append("--start-muted")
             cmd.extend(self._extra_worker_args)
             env=dict(os.environ,GLIDE_SUPERVISED="1",GLIDE_SUPERVISOR_PID=str(os.getpid()))
             prior_path=env.get("PYTHONPATH","")
