@@ -34,6 +34,40 @@ use tracing::{error, info, warn};
 
 static NEXT_UNIQUE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Read one newline-delimited protocol frame without ever buffering more than
+/// max_bytes + 1 bytes. Oversized frames are drained through their newline.
+fn read_bounded_protocol_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    let mut line = Vec::with_capacity(max_bytes.min(1024));
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if line.is_empty() && !oversized {
+                return Ok(None);
+            }
+            return Ok(Some((line, oversized)));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\\n');
+        let consumed = newline.map(|index| index + 1).unwrap_or(available.len());
+        if !oversized {
+            let remaining = max_bytes.saturating_add(1).saturating_sub(line.len());
+            let copied = consumed.min(remaining);
+            line.extend_from_slice(&available[..copied]);
+            if line.len() > max_bytes {
+                oversized = true;
+                line.clear();
+            }
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(Some((line, oversized)));
+        }
+    }
+}
+
 /// Generate a collision-resistant UUIDv4-formatted session or request identifier
 /// combining OS-seeded RandomState entropy, system wall-clock nanoseconds, PID,
 /// and a strictly monotonic atomic counter (Phase 2.2 §5 Problem A).
@@ -1678,9 +1712,15 @@ impl EngineSupervisor {
         let pending_clone = Arc::clone(&self.pending_ctrl_requests);
         let voice_forward_stdin = Arc::clone(&self.voice_stdin);
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let (frame, oversized) = match read_bounded_protocol_line(&mut reader, 8192) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) | Err(_) => break,
+                };
+                if oversized { continue; }
+                let trimmed = String::from_utf8_lossy(&frame);
+                let trimmed = trimmed.trim();
                 if trimmed.contains("GLIDE_WORKER_READY") {
                     ready_clone.store(true, Ordering::SeqCst);
                 } else if trimmed.contains("GLIDE_WORKER_VISION_ONLY") {
@@ -1844,12 +1884,17 @@ impl EngineSupervisor {
         let voice_health = Arc::clone(&self.health);
         let forward = Arc::clone(&self.worker_stdin);
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
+            let mut reader = BufReader::new(stdout);
             let mut last_sequence = 0u64;
-            for line in reader.lines().map_while(Result::ok) {
+            loop {
+                let (frame, oversized) = match read_bounded_protocol_line(&mut reader, 8192) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) | Err(_) => break,
+                };
+                if oversized { continue; }
+                let line = String::from_utf8_lossy(&frame);
                 let line = line.trim();
                 let Some(payload) = line.strip_prefix("GLIDE_VOICE_EVENT ") else { continue; };
-                if line.as_bytes().len() > 8192 { continue; }
                 let Ok(event) = serde_json::from_str::<Value>(payload) else { continue; };
                 if event.get("schema_version").and_then(Value::as_u64) != Some(1) { continue; }
                 let event_type = event.get("event_type").and_then(Value::as_str).unwrap_or("");
