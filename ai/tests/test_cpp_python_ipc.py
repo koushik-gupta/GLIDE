@@ -131,14 +131,14 @@ class CppTestHostProcess:
         assert self.proc is not None and self.proc.stdout is not None
         try:
             for line in self.proc.stdout:
-                self._stdout_lines.put(line.rstrip("\\r\\n"))
+                self._stdout_lines.put(line.rstrip("\r\n"))
         finally:
             self._stdout_lines.put(None)
 
     def _drain_stderr(self) -> None:
         assert self.proc is not None and self.proc.stderr is not None
         for line in self.proc.stderr:
-            self._stderr_tail.append(line.rstrip("\\r\\n"))
+            self._stderr_tail.append(line.rstrip("\r\n"))
             del self._stderr_tail[:-40]
 
     def start(self) -> str:
@@ -175,7 +175,7 @@ class CppTestHostProcess:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                err_out = "\\n".join(self._stderr_tail)
+                err_out = "\n".join(self._stderr_tail)
                 raise RuntimeError(f"gestureflow_test_host exited early: {err_out}")
             remaining = max(0.01, deadline - time.monotonic())
             try:
@@ -187,7 +187,7 @@ class CppTestHostProcess:
             if line.startswith("HOST_READY "):
                 return self.endpoint
         self.stop()
-        err_out = "\\n".join(self._stderr_tail)
+        err_out = "\n".join(self._stderr_tail)
         raise RuntimeError(
             "Timed out after 5s waiting for HOST_READY from gestureflow_test_host"
             + (f"; stderr: {err_out}" if err_out else "")
@@ -201,7 +201,7 @@ class CppTestHostProcess:
                     "gestureflow_test_host exited before command "
                     f"{cmd_line!r}; stderr: {' | '.join(self._stderr_tail)}"
                 )
-            self.proc.stdin.write(cmd_line + "\\n")
+            self.proc.stdin.write(cmd_line + "\n")
             self.proc.stdin.flush()
             try:
                 response = self._stdout_lines.get(timeout=timeout_s)
