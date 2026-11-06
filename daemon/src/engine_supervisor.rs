@@ -68,6 +68,36 @@ fn read_bounded_protocol_line<R: BufRead>(
     }
 }
 
+#[cfg(test)]
+mod bounded_protocol_line_tests {
+    use super::read_bounded_protocol_line;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reader_accepts_frame_at_limit() {
+        let input = format!("{}\\n", "x".repeat(7));
+        let mut reader = Cursor::new(input.into_bytes());
+        let (frame, oversized) = read_bounded_protocol_line(&mut reader, 8)
+            .unwrap().unwrap();
+        assert!(!oversized);
+        assert_eq!(frame.len(), 8);
+    }
+
+    #[test]
+    fn bounded_reader_drains_oversized_frame_before_next_frame() {
+        let input = format!("{}\\nOK\\n", "x".repeat(32));
+        let mut reader = Cursor::new(input.into_bytes());
+        let (frame, oversized) = read_bounded_protocol_line(&mut reader, 8)
+            .unwrap().unwrap();
+        assert!(oversized);
+        assert!(frame.is_empty());
+        let (next, next_oversized) = read_bounded_protocol_line(&mut reader, 8)
+            .unwrap().unwrap();
+        assert!(!next_oversized);
+        assert_eq!(String::from_utf8(next).unwrap(), "OK\\n");
+    }
+}
+
 /// Generate a collision-resistant UUIDv4-formatted session or request identifier
 /// combining OS-seeded RandomState entropy, system wall-clock nanoseconds, PID,
 /// and a strictly monotonic atomic counter (Phase 2.2 §5 Problem A).
