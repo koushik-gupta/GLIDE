@@ -1,9 +1,9 @@
 # 14 — GLIDE Adaptive Voice Control: Implementation Specification
 
-**Status:** APPROVED ARCHITECTURE; IMPLEMENTATION NOT STARTED  
+**Status:** APPROVED V1-G1 ARCHITECTURE; V1-G1 SOURCE ON FEATURE BRANCH; MAIN REMAINS DOCUMENTATION-ONLY  
 **Document:** 14 — Adaptive Voice Control  
-**Baseline:** Argon-reviewed Document 16 v0.2, consolidated for implementation  
-**Last updated:** 2026-11-05  
+**Baseline:** Argon-reviewed Document 16 v0.2, consolidated V1-G1 design, plus the 2026-11-07 context-aware NLU and target-resolution amendment  
+**Last updated:** 2026-11-07  
 **Audience:** Developers, QA, project maintainers  
 **Related docs:** [00_INDEX.md](./00_INDEX.md) · [02_SYSTEM_ARCHITECTURE.md](./02_SYSTEM_ARCHITECTURE.md) · [08_ENGINEERING_QUALITY.md](./08_ENGINEERING_QUALITY.md) · [09_ROADMAP_AND_PHASES.md](./09_ROADMAP_AND_PHASES.md) · [11_MULTIMODAL_INTERACTION_PLAN.md](./11_MULTIMODAL_INTERACTION_PLAN.md) · [12_CROSS_PLATFORM_ARCHITECTURE.md](./12_CROSS_PLATFORM_ARCHITECTURE.md) · [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md)
 
@@ -17,17 +17,19 @@ GLIDE will add local, context-aware voice commands as a cooperative input modali
 
 **Authorized starting point: integrated V1-G1 bring-up.** Start the existing hand/gaze vision-interaction runtime and the supervised voice runtime together as one GLIDE session. Voice uses continuously active microphone capture with VAD-based speech detection from application startup; push-to-talk is not the default interaction model. A visible mute control must let the user immediately disable microphone capture. G1 connects the voice event stream to the existing interaction process for observation and integration testing, but performs **zero operating-system or application actions**. We will improve cross-modality coordination, arbitration and conflict resolution in later groups; this does not authorize independent action dispatch by either modality.
 
-This is an architecture and implementation plan, not evidence that voice functionality has already been implemented or hardware-validated.
+The V1-G1 voice worker implementation exists on the feature branch noted in §1.1; that branch status is not a claim that the broader NLU, desktop-context, clarification, media/window action or hardware-acceptance work is complete. This documentation amendment does not merge source code into main.
 
 ### 1.1 Repository and branch boundary
 
 - Repository: `koushik-gupta/GLIDE`.
 - This documentation is maintained on `main`.
-- Voice implementation work is to start from the current validated integration line, `feat/cross-platform-ipc-phase2`, after confirming the branch is up to date.
-- The existing C++ InputRouter / IpcServer and Python InputClient session remain the only native input route.
-- Adding this document to `main` does not mean the IPC implementation or voice implementation has been merged into `main`.
+- Voice source work is currently tracked on `feat/voice-v1-g1-integrated-runtime` (observed branch head: `599805980802dc497188b2f5ec64ec75f76081a5`). The branch contains the V1-G1 voice implementation work; it is not merged into `main`.
+- At this documentation revision, `main` contains the voice architecture documents but does not contain the `ai/src/voice/` implementation tree. This document update does not merge or copy feature-branch source code.
+- `feat/cross-platform-ipc-phase2` remains the separately documented IPC integration line. Before further voice implementation, verify the voice branch's actual merge base and required IPC commits rather than assuming that branch names imply integration.
+- The existing C++ InputRouter / IpcServer and Python InputClient session remain the only native pointer/keyboard input route.
+- Documentation on `main` is the architecture reference; implementation and validation status must be reported from the branch and test evidence that actually contain the source.
 
-Before creating the voice implementation branch, sync the validated integration branch and preserve unrelated working-tree changes. Do not force-push or rewrite shared branch history.
+Preserve unrelated working-tree changes. Do not force-push or rewrite shared branch history. A documentation-only commit on `main` must not imply that voice actions are enabled or that the feature branch has been merged.
 
 ## 2. Goals and non-goals
 
@@ -486,3 +488,478 @@ Architecture changes affecting IPC ownership, process boundaries, emergency-stop
 ---
 
 *Baseline source: Argon, GLIDE Document 16 v0.2 — Adaptive Voice Control Architecture & Second Architectural Review (2026-11-05). This document consolidates that approved design and the implementation boundaries agreed for GLIDE.*
+
+
+---
+
+## 16. Context-aware command understanding: closed intents, slots, and staged offline NLU
+
+This section extends the V1 architecture without turning GLIDE into a conversational assistant. The user-facing product remains a command-and-control system: understand an allowed desktop operation, resolve its target, validate it, and execute or abstain. Natural-language flexibility applies within a closed and versioned action ontology; it does not authorize arbitrary actions.
+
+### 16.1 Separate intent from target
+
+Every command is interpreted in two distinct steps:
+
+1. **Intent resolution:** determine the canonical operation the user is requesting.
+2. **Target and slot resolution:** determine which window, application, browser tab, media session, UI element, monitor, pointer target, or GLIDE subsystem the operation applies to.
+
+For example, “Pause the Barcelona match on the right monitor” should first produce an intent such as `PAUSE_MEDIA`, plus slots such as `media_query=Barcelona match` and `spatial_monitor=right`. The Desktop Context Manager then resolves those slots against live OS/application state. The language model or parser must never invent a target identifier.
+
+Use a typed `IntentFrame` (name illustrative; freeze the actual schema before implementation) with at least:
+
+- `utterance_id` and schema version.
+- Canonical `intent`.
+- `target_kind` or unresolved `target_query`.
+- Named entity, application, title, tab, monitor, spatial, ordinal, scope, direction and temporal slots where applicable.
+- Negation, cancellation and self-correction markers.
+- ASR metrics and freshness timestamps.
+- Parser/model provenance and calibrated intent/slot confidence where available.
+- An explicit outcome: `RESOLVED`, `AMBIGUOUS`, `OUT_OF_DOMAIN` or `LOW_CONFIDENCE`.
+
+The frame is a candidate interpretation, not permission to act. The VoiceCoordinator remains the authorization boundary.
+
+Example:
+
+~~~json
+{
+  "schema_version": 1,
+  "utterance_id": "utt-example",
+  "intent": "PAUSE_MEDIA",
+  "slots": {
+    "media_query": "Barcelona match",
+    "spatial_monitor": "right",
+    "target_app": null,
+    "scope": "media_session"
+  },
+  "interpretation_status": "RESOLVED",
+  "provenance": "DETERMINISTIC_RULES"
+}
+~~~
+
+The example is illustrative, not a frozen wire contract. Use stable enum values and strict schema validation when the implementation contract is approved.
+
+### 16.2 NLU strategy: deterministic first, learned components only when measured
+
+Adopt a staged offline cascade, not an immediate commitment to a custom model:
+
+**Tier 0 — deterministic parser (initial implementation).**
+- Closed intent catalogue, explicit grammar, synonym/alias tables and slot extraction.
+- Recognize high-frequency reflex commands and clear explicit targets.
+- Handle negation, cancellation, temporal qualifiers and self-corrections explicitly.
+- Return `AMBIGUOUS` or `OUT_OF_DOMAIN` instead of forcing every sentence into an action.
+- Keep rules small, testable and operation-specific. Do not rely on a large regex collection as a substitute for defined grammar.
+
+**Tier 1 — pretrained local semantic matching (evaluate after the deterministic baseline).**
+- Evaluate a compact sentence-embedding/bi-encoder model locally, for example a MiniLM-class model exported or run through ONNX Runtime.
+- Compare utterances against curated examples for the supported intents.
+- Use semantic similarity only to propose candidate intents or paraphrase matches; it must not authorize a target or action.
+- Add explicit negation, antonym, polarity, scope and hard-negative checks. Embedding similarity alone is unsafe for pairs such as “maximize” / “do not maximize”, “close” / “do not close”, or “minimize” / “close”.
+- Extract named targets and spatial qualifiers separately; similarity scores are not a replacement for slot extraction.
+
+**Tier 2 — fine-tuned lightweight intent-and-slot classifier (conditional future step).**
+- Consider a compact pretrained encoder with intent classification and token/span slot tagging only if the evaluation corpus shows that Tier 0 plus Tier 1 misses a meaningful class of natural expressions.
+- Fine-tune an existing backbone; do not train an acoustic ASR model or a language model from scratch for this problem.
+- Require held-out speaker/template evaluation, negative examples, calibration and a measurable improvement over the simpler baseline before accepting it.
+- Export and run offline (for example, quantized ONNX) only after hardware, latency, memory and licensing checks.
+
+**Local SLM/LLM:** deferred and not part of the initial execution path. It may be researched later for difficult compound phrasing, but it must not select OS targets, generate executable commands, override a deterministic safety decision, or sit on latency-critical reflex actions. It is not required for the architecture to be flexible.
+
+No performance figures, model size, confidence threshold or accuracy percentage from a proposal is an established GLIDE result. Benchmark candidate models on the actual deployment hardware while the vision loop is running. A larger model is not automatically more accurate or safer.
+
+### 16.3 Closed ontology and language boundaries
+
+Maintain a versioned list of supported intents, grouped by domain:
+
+- GLIDE control: pause, resume, stop, cancel and emergency-stop request (subject to the existing native safety authority).
+- Pointer/gesture-adjacent operations: click variants, bounded cursor movement and scroll operations already authorized by the relevant V1 group.
+- Media: directional play, pause, stop, next, previous, mute and volume operations supported by the relevant adapter.
+- Browser: allow-listed tab and navigation operations supported by the approved extension bridge.
+- Window/application: minimize, maximize, restore, switch and allow-listed launch operations.
+- Future-only intents: close tab/window, quit application, arbitrary UI-element activation and compound plans remain disabled until their own policy and acceptance gates are approved.
+
+Do not silently map an unsupported request to the nearest supported action. For example:
+- “Put this away for now” may propose `MINIMIZE_WINDOW`.
+- “I don't need this anymore” is not sufficiently precise to choose between minimize and close; return `AMBIGUOUS`.
+- “Give this the whole screen” may mean maximize or application full-screen mode; resolve using application capability and explicit context, otherwise clarify.
+- “Bring this down” may mean minimize, scroll down or lower volume; use the object and operation context, not the phrase alone.
+
+Treat ordinary conversation, dictation fragments, quoted speech and unsupported commands as non-actions. Preserve the distinction between ignored background speech and a clearly addressed but unsupported command.
+
+---
+
+## 17. Desktop Context Manager and versioned desktop scene
+
+The Desktop Context Manager is the authoritative source of *observable desktop facts* used by target resolution. It does not infer hidden application content. It maintains a bounded, in-memory, versioned context assembled from OS providers, approved browser integration and GLIDE's own interaction state.
+
+### 17.1 Context entities
+
+The initial context model should support the following entity types:
+
+| Entity | Minimum useful attributes | Purpose |
+|---|---|---|
+| Display | Stable runtime ID, bounds, work area, scale/DPI, primary flag, spatial alias, topology epoch | Resolve monitor references and coordinate systems |
+| Window | Native handle, PID/process identity, creation/start identity, title, app identity, bounds, visibility/state, foreground/focus, Z-order, workspace and permission status where available | Resolve window/application operations |
+| Browser tab | Browser window ID, stable tab ID, title/URL origin as permitted, index, audible/activity signal, supported media metadata | Distinguish tabs within a browser window |
+| Media session | Provider/session ID, application/process, correlated window/tab if known, title/artist where exposed, playback state and provider timestamp | Resolve media operations |
+| UI element | Accessibility provider ID, role/control type, name, bounds, enabled/visible state and parent window | Resolve a specifically named or spatially referenced control |
+| Interaction anchor | Speech-onset pointer/gaze coordinates, owning modality, display ID, focused/hovered window identities, hand/pinch state and physical-override state | Resolve “this”, “that” and pointer/gaze commands |
+| Recent interaction | Short-lived references to the last resolved entity/action and candidate set | Resolve limited follow-ups such as “the other one” |
+
+Use native window/session identifiers plus process identity and, where needed, creation time/generation data to guard against recycled OS handles. A title string or PID alone is not a stable target ID.
+
+### 17.2 Snapshot freshness and collection strategy
+
+- Keep lightweight, event-driven context current where platform APIs support notifications.
+- Perform bounded on-demand refreshes when a transcript arrives and immediately before dispatch.
+- Store provider timestamps, snapshot version and a monitor-topology epoch.
+- Do not walk an entire browser DOM or accessibility tree on every utterance. Query UI Automation/AT-SPI lazily and scope it to the relevant window, tab strip or pointer/gaze region.
+- Keep the camera/vision frame loop non-blocking. UI Automation and platform calls run on a bounded worker or provider thread; the orchestrator consumes cached results with explicit freshness.
+- If a provider is unavailable, timed out or contradictory, represent that fact as `UNKNOWN`; do not substitute a guessed value.
+- Keep context in memory by default. Logs should avoid raw audio, full private window titles, URLs or document names unless the user explicitly opts into a diagnostic capture.
+
+### 17.3 Multi-monitor correctness
+
+- Use the existing GLIDE display geometry/coordinate contract as the shared source for physical desktop bounds and normalized coordinates.
+- Assign runtime display IDs from current monitor topology; compute “left”, “right”, “top”, “bottom” and “primary” from actual geometry, not assumptions about HDMI order or monitor numbering.
+- Preserve negative virtual-desktop coordinates and per-monitor DPI/scale. Normalize UIA and native coordinates through one documented coordinate transform before hit-testing or pointer dispatch.
+- A window spanning monitors may belong to more than one display region. Keep its full bounds and per-display intersection; do not arbitrarily assign it to one monitor when the user refers to a sub-region.
+- Monitor connect/disconnect, resolution, orientation or scaling changes increment the topology epoch and invalidate anchors/pending coordinate operations created under the old topology.
+- Inactive virtual desktops/workspaces and cloaked/hidden windows are excluded from ordinary visible-target selection unless the user explicitly references that workspace.
+
+The first implementation target remains Windows 11, consistent with `8.6. Linux X11/Wayland support requires separate provider work and capability reporting; the context model must not pretend all platforms expose identical information.
+
+---
+
+## 18. Operation-specific target resolution
+
+Target resolution is a matching and policy problem against the live Desktop Context, not a language-model guess. Keep a single generic framework but use different candidate filters and signal priorities for each action family.
+
+### 18.1 Candidate-resolution sequence
+
+1. Parse the intent and slots; reject low-confidence, negated, cancelled or out-of-domain commands.
+2. Select the required target kind for the intent (window, tab, media session, UI element, monitor, pointer location or GLIDE subsystem).
+3. Filter candidates by operation preconditions (for example, `PAUSE_MEDIA` requires an eligible playing session; `RESUME_MEDIA` requires a paused session).
+4. Apply explicit target information (application/title/team/tab name, ordinal, monitor or spatial qualifier).
+5. Apply the correct speech-start anchor and modality context for deictic expressions such as “this” or “that”.
+6. Use operation-specific defaults such as foreground window or unique playing session only where the wording and policy permit.
+7. If exactly one eligible candidate remains and all required confidence/freshness checks pass, create a candidate operation for validation.
+8. If multiple plausible candidates remain, or context signals conflict, request clarification. If no candidate exists, reject or report unsupported capability; never substitute a different target.
+
+Scoring may help rank candidates, but a numerical winner is not permission to act. Thresholds and tie margins must be calibrated against target-resolution fixtures and real desktop scenarios. Do not copy Argon's illustrative `0.20` margin or confidence cutoffs as validated production constants.
+
+### 18.2 Context signals are distinct
+
+Track these signals independently with their own timestamps and confidence/validity:
+
+- Keyboard-focused/foreground window.
+- Window under the pointer at speech onset.
+- Window/UI element under the gaze fixation at speech onset.
+- Explicitly named monitor or spatial region.
+- Active media session and audio activity.
+- Current hand/pinch state and physical mouse/keyboard override.
+- Recent interaction history, used only for short-lived anaphoric references.
+
+Do not use one universal priority order. Examples:
+- “Minimize this window” may resolve from the speech-start deictic anchor and the active pointer/gaze owner.
+- “Minimize the active window” explicitly refers to foreground focus.
+- “Pause Barcelona” resolves against media title/tab metadata, not keyboard focus.
+- “Click that” requires a current, stable pointer/gaze/accessible-element target and must yield to physical input override.
+- Bare “pause” must distinguish media pause from pausing GLIDE or stopping an active GLIDE operation. If more than one plausible subsystem/action is active, clarify rather than guess.
+
+Recent interaction history may support “the other one” only when there is a single, still-valid candidate set and a short, explicit expiry. Do not let conversation history silently override current desktop state.
+
+---
+
+## 19. Media-session resolution and browser limitations
+
+Media control is a distinct target domain. A browser window, browser tab, media session and process audio stream are related but are not interchangeable.
+
+### 19.1 Media discovery layers
+
+Use a layered provider model:
+
+1. **OS media transport:** Windows GSMTC/SMTC and, on a future Linux adapter, MPRIS2. Use session IDs, application identity, title/metadata when populated and playback state.
+2. **Application/browser integration:** the approved Chrome/Edge MV3 extension and Native Messaging bridge can report per-tab metadata/state and perform supported tab-scoped operations. A browser window title alone only identifies the active tab of that window; it cannot enumerate all background tabs.
+3. **Audio activity:** Core Audio/PipeWire per-process or per-session output activity can indicate that a process is producing audio. This is an activity hint, not proof of which video or tab is playing.
+4. **Window/accessibility metadata:** use title, application identity, tab-strip accessibility metadata and monitor association where exposed.
+5. **Opaque content:** if the title/content is not exposed through approved metadata, GLIDE does not know which match/video is playing. Do not infer video identity through process audio alone or assume OCR/screen understanding is available.
+
+A browser may expose only an aggregated or most-recent media session even when multiple tabs are playing. Two tabs within the same browser process can share a PID and one OS media session. Per-tab identification therefore requires explicit browser integration; OS audio metering alone cannot reliably separate those tabs.
+
+### 19.2 Required media behavior
+
+| Desktop state | User command | Required behavior |
+|---|---|---|
+| One eligible media session is playing | “Pause” | Pause that session if no competing GLIDE action makes the command ambiguous |
+| Two sessions exist; only one is playing | “Pause” | Filter out paused/stopped sessions and pause the unique playing session |
+| Two eligible sessions are playing | “Pause” | Ask which session; do not choose by monitor order or stale focus |
+| Two sessions are playing | “Pause Barcelona” | Match the title/tab metadata; execute only if one target is uniquely identified |
+| Title is unavailable | “Pause Barcelona” | Explain that the title is unavailable and offer verifiable application/monitor choices |
+| Media state is unknown or providers disagree | “Pause” | Refresh once within a bounded deadline; otherwise clarify or abstain |
+| Selected session stops or changes incompatibly during clarification | “Barcelona” | Revalidate the stable session identity and playback precondition; abort if no longer eligible |
+
+For the two-match example (Mohun Bagan vs East Bengal on one display, Barcelona vs Real Madrid on another), GLIDE must ask which match when both sessions are playing and neither is uniquely named. “Barcelona” is then interpreted as a selection from the pending candidate set, not as a new standalone command.
+
+Do not use a global media toggle or blind Space/media-key press when more than one target is possible. Prefer directional, session-specific operations. Audio muting is not equivalent to pausing media. Browser “audible” flags and output meters are supporting signals, not definitive playback truth.
+
+### 19.3 Media and GLIDE control are separate intents
+
+Keep `PAUSE_MEDIA`, `RESUME_MEDIA`, `PAUSE_GLIDE` and `STOP_ACTIVE_GLIDE_OPERATION` distinct. Explicit subsystem nouns take precedence. If the user's wording and current state do not distinguish them, use bounded clarification. Voice must never pause or override the native emergency-stop mechanism.
+
+---
+
+## 20. Window, application, pointer and multimodal target semantics
+
+### 20.1 Do not collapse similar operations
+
+Maintain explicit distinctions between:
+- Minimize vs. close vs. hide.
+- Maximize vs. application full-screen mode.
+- Restore vs. maximize.
+- Close tab vs. close window vs. quit application.
+- Pause media vs. mute media vs. mute GLIDE's microphone.
+- Pause GLIDE session vs. stop a continuous operation.
+
+“Put this away for now” may suggest minimize; “I don't need this anymore” is permanence-ambiguous and must not be mapped directly to close. A future close/quit capability requires its own authorization, unsaved-work/modal-dialog handling and confirmation policy. The existing V1 decision to defer voice-driven close-active-window remains in force.
+
+### 20.2 Pointer and UI-element targets
+
+- Bind deictic pointer commands to a speech-start anchor, not a coordinate sampled after STT.
+- Respect the actual pointer owner modality (hand or gaze) and the existing physical-input override priority.
+- Query accessibility elements lazily and within a bounded target window/region. A visual pixel coordinate alone is not proof that the intended control is present.
+- If several accessible controls plausibly match “the button on the right”, label/clarify rather than click an arbitrary nearby element.
+- Immediately re-check the target's accessible identity, bounds, visibility and hit-test result before dispatch.
+- If a notification, popup or overlapping window now covers the coordinate, abort the click.
+- Do not dispatch a voice pointer action while a hand pinch/drag is holding an input unless the utterance explicitly resolves that drag operation (for example, a supported “drop here” or “cancel drag”).
+- A physical mouse/keyboard override or a change in modality ownership cancels an in-flight voice pointer action.
+
+### 20.3 Additional real-world ambiguity and failure scenarios
+
+The football-video example is one instance of a general target/context problem. The following scenarios belong in the voice red-team suite. This list is not exhaustive; add newly discovered cases during testing.
+
+| Scenario | Why a naive system fails | Required context / resolution | Safe fallback |
+|---|---|---|---|
+| Two or more monitors with active windows | Keyboard focus may be on a different monitor from the object the user means | Monitor topology, speech-start pointer/gaze anchor, focus and explicit spatial words | Clarify which monitor/window |
+| Same application, multiple windows or profiles | App name or PID identifies more than one candidate | Stable window IDs, titles, process identity and monitor position | Offer labelled candidates |
+| Browser window with multiple tabs | Top-level window title only identifies the active tab; OS media can be aggregated | Approved extension, stable tab/window IDs and tab metadata | Ask which tab/window; no blind keyboard fallback |
+| Picture-in-Picture overlay | PiP and parent browser may share a process but represent different targets | Distinguish floating overlay from parent browser/tab where OS metadata permits | Ask whether to close PiP or affect the browser |
+| Inactive virtual desktop/workspace | Enumeration may include hidden/cloaked windows | Current workspace and visibility state | Exclude unless explicitly named |
+| Two media sources, or audio vs. video ambiguity | Global pause may affect the wrong session; audio activity does not identify content | Media type, playback state, session IDs, app/tab/monitor correlation | Ask which source |
+| Opaque/DRM/custom video player | No title or accessible media controls may be exposed | Use only available app/window/monitor metadata | Say title is unavailable; offer spatial/app choice |
+| Screen-sharing mirror or remote video of desktop | Pixels in a meeting window are not the original OS window | Resolve native OS window handles; do not use image similarity as identity | Target the real window or abstain |
+| Video/audio speaker says a command | Media playback can trigger VAD/STT and cause unintended actions | Acoustic echo handling, playback-aware safeguards, OOD checks and risk-gated activation | Reject/confirm suspicious destructive candidates |
+| Hand drag/pinch active during voice | Concurrent modalities can corrupt a held-button drag | Hand state, held-input state, modality owner and override | Defer/cancel incompatible voice action |
+| RDP/VM/full-screen app captures keyboard | Synthetic shortcut may be consumed by guest rather than host | Native target-window operation and platform adapter | Fail closed if host target cannot be controlled |
+| Modal dialog blocks parent application | Action sent to disabled parent is ineffective or hits the wrong UI | Owner/modal relationship and focused dialog | Ask about the modal choice; do not bypass it |
+| Identical titles/folder names | String match ties multiple windows | Full path or additional accessible metadata, process/window ID, monitor | Label by monitor/path where safe |
+| Mixed-DPI monitor boundary | Logical/physical coordinate mismatch clicks a different location | Unified DPI-aware coordinate transform | Abort on inconsistent geometry |
+| Notification or popup appears after speech onset | Original coordinate is now covered | Compare speech-start and pre-dispatch hit-test/window identity | Abort as occluded |
+| Monitor disconnect/rearrangement | Old coordinates and display aliases become invalid | Topology epoch and fresh display snapshot | Invalidate pending spatial operation |
+| Target changes during clarification | User's answer may refer to a target that no longer exists or has changed state | Stable target ID plus current state revalidation | Expire/reject; never redirect to another candidate |
+| Playlist/track advances in same player | Title changes although the media session remains the same | Stable provider session identity plus current playback state | Continue only if operation semantics still apply to that session |
+| Elevated/admin window or permission boundary | OS blocks control across privilege levels | Process integrity/permission capability check | Explain unsupported privilege boundary; never retry blindly |
+| User self-corrects (“Chrome—no, Edge”) | Parser may merge both names or act on the first phrase | Discourse repair marker and final corrected slot | Discard repaired prefix; clarify if the correction is incomplete |
+| Duplicate/delayed transcript | Same mutation may execute twice or execute much later | Utterance ID, freshness and idempotency key | Drop stale/duplicate event |
+| “The other one” | No reliable referent without recent candidate history | Short-lived, uniquely identified prior candidate set | Ask which one if history is missing or stale |
+
+A high-level scenario list is not proof of platform support. For each platform-specific case, implement only the API capability that has been verified on the supported OS/version.
+
+---
+
+## 21. Bounded clarification manager
+
+Clarification is a narrow command-resolution mechanism, not a general chat interface. It should be used only after intent is known but the target or operation remains ambiguous, or when policy requires confirmation.
+
+### 21.1 Minimal lifecycle
+
+Use a small, explicit state machine. The logical states may be represented with fewer implementation states if invariants remain clear:
+
+1. `IDLE`
+2. `COMMAND_RECEIVED`
+3. `INTENT_RESOLVED`
+4. `TARGET_RESOLUTION_PENDING`
+5. `AWAITING_CLARIFICATION`
+6. `TARGET_VALIDATED`
+7. `EXECUTING`
+8. Terminal outcome: `COMPLETED`, `CANCELLED`, `REJECTED` or `EXPIRED`
+
+Do not add a state merely to match a proposed state count. Define allowed transitions, timeout behavior and invariants in tests.
+
+### 21.2 Pending operation record
+
+When clarification is required, preserve an immutable pending record containing:
+
+- Operation/request ID and originating utterance ID.
+- Canonical intent and all resolved slots.
+- Speech-start anchor and context/topology snapshot versions.
+- Candidate list (stable target IDs, not only labels), candidate display labels and allowed voice/HUD aliases.
+- Reason for ambiguity or confirmation.
+- Creation and monotonic expiry timestamps.
+- Required action preconditions and safety tier.
+
+A single pending clarification should own the response context. Candidate choices should normally be limited to three concise options. If there are more candidates, group or narrow them (for example, ask which monitor/application first) rather than presenting an unmanageable list.
+
+### 21.3 Response and cancellation behavior
+
+Accept short, bounded replies such as:
+- Ordinal: “one”, “two”, “the second”.
+- Candidate alias: “Barcelona”, “Chrome”, “the right monitor”.
+- Spatial label: “left”, “right”.
+- Operation refinement: “minimize it” when asked “minimize or close?”.
+- Cancellation: “cancel”, “neither”, “never mind”, or HUD Escape.
+
+The reply is interpreted only against the active candidate set and pending operation. If it matches multiple choices or none, ask once more only if the policy allows; otherwise expire/reject and let the user issue a fresh command.
+
+A new self-contained command pre-empts and cancels the pending request. A cancellation never executes the original action. When the pending request expires, dismiss the HUD and clear the record. The proposed 8-second TTL is an initial UX parameter, not a validated invariant; make it configurable and measure it.
+
+### 21.4 HUD and optional TTS
+
+- A compact, non-focus-stealing HUD is the preferred clarification surface; it must not steal focus from the target application.
+- HUD choices should show the best verified labels available, such as title, application and monitor. Never fabricate a media title.
+- Optional offline TTS may be considered where visual feedback is insufficient. It is not required for the initial implementation.
+- If TTS is enabled, use the existing TTS/VAD lockout contract, a short post-playback guard and tests against speaker-to-microphone self-triggering.
+- Support voice reply and, where the HUD implementation allows it, explicit HUD/keyboard selection. Do not require a general speech dialogue loop.
+
+---
+
+## 22. Safety, target revalidation and execution authority
+
+False execution is more costly than an honest abstention. Keep authorization deterministic and independent from NLU model output.
+
+### 22.1 Risk classes
+
+Use operation-specific risk policy rather than one global confidence threshold:
+
+| Class | Examples | Policy |
+|---|---|---|
+| Protective | Emergency stop, stop/cancel active operation, mute voice input | Must remain available and must not be delayed by expensive context providers; cannot clear the native emergency-stop latch |
+| Reversible | Pause/resume media, minimize/maximize/restore window, bounded scroll | Execute only with a unique valid target and satisfied state preconditions; clarify on ties |
+| Potentially destructive or consequential | Close tab/window, quit app, pointer click on a destructive control, drag/drop or external submission | Separate authorization and stronger target checks; confirmation where required; keep disabled until the operation's own acceptance gate passes |
+
+A generic `CLICK` is not inherently safe or destructive; the risk depends on the resolved UI target and application consequence. The same click mechanism must not bypass application-specific safety policy.
+
+### 22.2 Immediate pre-dispatch revalidation
+
+Immediately before dispatch, re-check the minimum invariants relevant to the operation:
+
+- Pending operation is current, not cancelled, expired, duplicated or pre-empted.
+- Stable target identifier still resolves to the same window/process/session/tab identity.
+- Target still exists, is visible/eligible and supports the requested operation.
+- Current playback/window/UI state still requires the requested transition.
+- Monitor topology and coordinate transform still match the snapshot.
+- Pointer/UI element geometry and hit-test have not become stale or occluded for coordinate-based actions.
+- No physical mouse/keyboard override or incompatible hand pinch/drag has taken ownership.
+- Required permission/capability is available; elevated/secure surfaces are not bypassed.
+- Native InputClient/C++ session is healthy for actions routed through it.
+- The action is permitted by the current GLIDE session/emergency-stop state.
+
+“Atomic” OS validation cannot guarantee that the desktop will not change between a check and the underlying OS call. Describe this as immediate pre-dispatch revalidation, minimize the check/dispatch interval, use stable handles and verify the postcondition. Never claim a universal 20 ms atomicity guarantee.
+
+If any invariant fails, abort with a typed reason. Do not retarget to the next-scoring candidate and do not automatically retry a non-idempotent operation.
+
+### 22.3 Dispatch and verification
+
+Preserve the existing authority boundaries:
+- Voice Worker provides audio/transcript evidence only.
+- VoiceCoordinator/HybridOrchestrator resolves and authorizes.
+- Native pointer/keyboard actions go through the existing single InputClient/C++ InputRouter session.
+- Media, browser and window semantic operations use approved, typed platform adapters controlled by the coordinator.
+- Rust remains responsible for process supervision and hosting the bounded HUD/TTS surface.
+- No worker or local model may execute arbitrary shell commands, PowerShell, JavaScript, raw SendInput or an unvalidated OS action.
+
+Verify outcomes using the L1/L2/L3 model in `9. An acknowledgement is not proof that an application state changed.
+
+---
+
+## 23. Dataset, evaluation and production-readiness evidence
+
+Use data to reveal failures before deciding to train. Maintain four independent evaluation boundaries so that an ASR error is not mistaken for target-resolution failure.
+
+### 23.1 Dataset types
+
+| Dataset | Purpose | Training required initially? |
+|---|---|---|
+| Recorded audio + gold transcript | ASR WER, entity/name recall and accent/noise evaluation | No; evaluation first |
+| Text utterance + gold intent/slots | Natural-language intent, paraphrase, negation and OOD evaluation | No for rule/embedding baseline; later training only if justified |
+| IntentFrame + DesktopContextSnapshot + expected result | Target resolver must return the correct target ID or clarification/abstention | No; deterministic evaluation only |
+| End-to-end audio + mock/live context + expected operation | Validate ASR → NLU → resolver → clarification → safety → adapter | No; integration/system evaluation |
+
+Start with a representative pilot corpus and grow it based on observed error categories and learning curves. Do not treat any proposed count such as 3,000, 4,500 or 5,000 utterances as a prerequisite before baseline evidence exists.
+
+Include:
+- Multiple speakers and English accent varieties, including Indian English.
+- Natural paraphrases, speaking rates and microphone distances.
+- Quiet and noisy recordings (keyboard, fan, room speech, TV/video audio).
+- Negation, self-correction, incomplete phrases and homophones.
+- Hard negatives: background conversation, quoted instructions, dictation, “clickbait”, “pause for thought”, “close friend”.
+- Named application/window/media titles, including unfamiliar names.
+- Opaque or unavailable targets and ambiguous multi-target snapshots.
+
+Split evaluation by speaker and paraphrase/template family. Do not allow near-identical recordings or sentence templates to leak between training and held-out test sets.
+
+Raw microphone data remains volatile by default. Any collection of real audio for the corpus requires explicit user consent, a documented retention policy and local-only handling.
+
+### 23.2 Measure four separate stages
+
+1. **ASR:** WER, command entity recall and slot-token preservation on recorded audio.
+2. **NLU:** intent macro-F1, slot-span F1, held-out paraphrase recall, negation/hard-negative errors, OOD false-positive rate and confidence calibration.
+3. **Target resolution:** exact target-ID top-1 accuracy when unique; ambiguity detection precision/recall when multiple candidates tie; abstention correctness when metadata is insufficient.
+4. **Execution/safety:** verified postcondition, false execution rate, stale-target block rate, duplicate suppression, cancellation and clarification success.
+
+Also record end-to-end p50/p95 latency, CPU/RAM overhead and vision-loop impact on representative hardware. Measure long-running stability and multi-monitor hot-plug behavior.
+
+Acceptance values must be agreed after baseline measurement. Do not use illustrative accuracy, confidence or latency figures from an external proposal as if GLIDE had achieved them.
+
+---
+
+## 24. Revised implementation sequence and architecture decisions
+
+This amendment adds target-resolution prerequisites to the existing V1-G1 through V1-G7 delivery gates; it does not authorize skipping a gate or enabling all voice actions at once.
+
+| Work stage | Focus | Required exit evidence |
+|---|---|---|
+| G1 — Existing integrated observation baseline | Supervised voice runtime, VAD/STT, event delivery; zero OS/application actions | Existing G1 acceptance evidence; no action dispatch |
+| G2 — Intent schema and deterministic parser | Canonical closed ontology, slot schema, negation/OOD/repair handling, shadow-mode IntentFrame | Unit tests and labelled text corpus; no target-dependent action enabled solely by a parser result |
+| G3 — Speech anchor, desktop context foundation and bounded resolution | Correct display/pointer/gaze/hand/focus anchors; versioned context; initial Windows window/monitor provider; operation-specific resolver; basic clarification manager; pointer/scroll safety | Mocked and hardware-backed snapshots; stale context/override tests; ambiguous targets produce clarification or abstention |
+| G4 — Media | GSMTC discovery, session state, multi-session candidate resolution | Unique session executes; multiple sessions clarify; stale/unknown media state fails closed |
+| G5 — Browser | MV3 extension and Native Messaging bridge; stable per-tab/window context and target IDs | Per-tab discovery/control where supported; bridge security and tab mutation race tests |
+| G6 — Window/application | Native window context and approved minimize/maximize/restore/switch/allow-listed launch | Correct window selection across monitors/multiple instances; permission/modal/virtual-desktop tests |
+| G7 — Full context, arbitration and acceptance | Additional ambiguity scenarios, multimodal conflicts, feedback, physical and long-run tests | Full red-team matrix and per-platform acceptance evidence |
+
+If the existing implementation group boundaries require adjustment, update the table and acceptance gates together through an architecture decision; do not implement media/window actions before their required context and clarification foundations exist.
+
+### 24.1 Explicitly deferred architecture choices
+
+- Custom intent-model fine-tuning until held-out evaluation demonstrates a material gap in deterministic rules plus pretrained semantic matching.
+- Local SLM/LLM fallback, especially on the critical path.
+- General-purpose conversational behaviour or compound agentic desktop plans.
+- Arbitrary screen OCR/VLM as the default target resolver.
+- Broad accessibility-tree crawling.
+- Full cross-platform window/media parity before Windows 11 behavior is validated.
+- Closing windows, quitting applications and other destructive actions until their own safety gates are approved.
+- Persisting raw audio or private desktop context by default.
+
+### 24.2 Decision summary
+
+| Decision | Current direction |
+|---|---|
+| Language understanding | Closed intent ontology; deterministic parser first; optional offline embeddings after benchmark |
+| Model training | Not required to begin; fine-tune a compact intent/slot model only if evaluation justifies it |
+| Local LLM | Deferred; never an action authority |
+| Target selection | Deterministic, operation-specific matching against fresh desktop context |
+| Multi-monitor handling | Real display geometry, stable window/session IDs, topology epoch and explicit spatial qualifiers |
+| Media targeting | OS media sessions plus approved browser per-tab integration; audio meters are activity hints only |
+| Ambiguity | Bounded one-request clarification; no guessing |
+| Safety | Risk-tiered deterministic policy and immediate pre-dispatch revalidation |
+| Process topology | Preserve existing voice worker, Rust supervisor, Python orchestration and C++ input authority |
+| Platform rollout | Windows 11 first; other desktop environments require separately verified adapters |
+
+**Architecture rule:** GLIDE must determine what operation the user intends, what exact observable desktop entity that operation applies to, and whether the evidence is sufficient to proceed. If the target cannot be identified, GLIDE must ask a bounded question or abstain. It must never invent desktop state or choose a target merely because one candidate has the highest score.
+
+---
+
+## 25. Amendment record — 2026-11-07
+
+This amendment consolidates the useful engineering recommendations from the Claude architecture review and Argon's 20-page proposal with the existing GLIDE voice baseline. It intentionally adopts the shared core (intent/target separation, live desktop context, operation-specific target resolution, bounded clarification and pre-dispatch safety) while deferring premature model training, an always-on local SLM, unvalidated numeric thresholds and broad cross-platform implementation.
+
+This amendment is documentation only. It does not enable voice action dispatch, change the V1-G1 observation-only boundary, merge feature-branch source into main, or claim that any proposed context provider, classifier, HUD clarification flow or media/window adapter has been implemented or hardware-validated.

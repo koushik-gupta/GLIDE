@@ -12,7 +12,7 @@
 
 > **IPC implementation update (2026-11-03):** The cross-platform IPC implementation and test results have been recorded in [13_IPC_IMPLEMENTATION_STATUS.md](./13_IPC_IMPLEMENTATION_STATUS.md). Important: the validated implementation is on `feat/cross-platform-ipc-phase2`; it has **not** been merged into `main`. The documentation update on `main` does not imply that the implementation code is present on `main`.
 
-> **Voice architecture update (2026-11-05):** [14_VOICE_CONTROL_ARCHITECTURE.md](./14_VOICE_CONTROL_ARCHITECTURE.md) consolidates the Argon-approved voice architecture, safety contracts, red-team requirements and seven gated V1 groups. The initial implementation is **integrated runtime bring-up**: hand/gaze and voice start together, with automatic microphone startup, VAD and immediate software mute; G1 remains observation-only with no OS/application actions. Cross-modality coordination is refined in later groups. The voice implementation has not started.
+> **Voice architecture update (2026-11-07):** [14_VOICE_CONTROL_ARCHITECTURE.md](./14_VOICE_CONTROL_ARCHITECTURE.md) remains the authoritative voice design. Its amendment adds closed-ontology natural-language intent/slot resolution, a live desktop context model, operation-specific window/media/pointer target resolution, bounded clarification, multi-monitor and additional ambiguity scenarios, pre-dispatch revalidation, evaluation datasets and a staged implementation sequence. The V1-G1 source implementation is on `feat/voice-v1-g1-integrated-runtime` and is **not merged into main**; the main-branch change is documentation only. G1 remains observation-only: no OS/application action dispatch is authorized by this amendment.
 
 ## Document Library
 
@@ -69,4 +69,4 @@ The subsequent **Multimodal Interaction MVP** adds Phase 7 (formal state machine
 
 ---
 
-*Index version: 1.4 — Last updated: 2026-11-05*
+*Index version: 1.5 — Last updated: 2026-11-07*
