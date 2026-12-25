@@ -422,7 +422,7 @@ def draw(mode, state, pose, xy, trial, message):
         cv2.circle(canvas, pixel(xy), 15, color, 1, cv2.LINE_AA)
     labels = [(28, f"GLIDE   /   {mode.upper()}   /   {state.upper()}   /   PREVIEW ONLY"),
               (H - 38, message),
-              (H - 12, "M mapping    R neutral    SPACE clutch    +/- sensitivity    T trial    Q quit")]
+              (H - 12, "M mode  R neutral  SPACE clutch  +/- sens  [ ] vertical  T trial  J jitter  Q quit")]
     if pose:
         labels.append((54, f"Yaw {pose.yaw:+5.1f}    Pitch {pose.pitch:+5.1f}    "
                        f"Roll {pose.roll:+5.1f}    Quality {pose.confidence:.2f}"))
@@ -474,11 +474,6 @@ def draw_camera_debug(frame, pose, state):
 def draw_debug_view(frame, mode, state, pose, xy, trial, jitter, message, stats, settings, now):
     cam = draw_camera_debug(frame, pose, state)
     canvas = draw(mode, state, pose, xy, trial, message)
-    # Replace footer hint on virtual screen with full debug controls
-    cv2.rectangle(canvas, (0, H - 28), (W, H), (32, 24, 18), -1)
-    cv2.putText(canvas,
-                "M mode  R neutral  SPACE clutch  +/- sens  T 9-target  J 10s jitter  Q/ESC quit",
-                (18, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 220, 225), 1, cv2.LINE_AA)
     px_text = f"({pixel(xy)[0]}, {pixel(xy)[1]})" if xy is not None else "(--, --)"
     lines = [
         f"Mode: {mode.upper()}  State: {state.upper()}",
@@ -492,7 +487,8 @@ def draw_debug_view(frame, mode, state, pose, xy, trial, jitter, message, stats,
         lines.append(f"CPU: {stats.last_cpu_pct:4.1f}%  RAM: {stats.last_rss_mb:5.1f} MB")
     if jitter is not None:
         lines.append(f"JITTER TEST: {jitter.elapsed(now):.1f}/{jitter.duration_s:.0f}s  (hold still)")
-    y0 = 84
+    # Leave the upper target row clear during accuracy trials.
+    y0 = 300 if trial and TARGETS[trial.index][1] < .5 else 84
     for i, line in enumerate(lines):
         cv2.putText(canvas, line, (18, y0 + i * 20), cv2.FONT_HERSHEY_SIMPLEX,
                     0.46, (195, 225, 220), 1, cv2.LINE_AA)
@@ -510,7 +506,7 @@ def run(args):
 
     debug = bool(getattr(args, "debug", False))
     gain_x = float(getattr(args, "gain_x", 1.0))
-    gain_y = float(getattr(args, "gain_y", 1.0))
+    gain_y = float(getattr(args, "gain_y", Settings.gain_y))
     calibration_s = float(getattr(args, "calibration_s", 0.20))
     min_confidence = float(getattr(args, "min_confidence", 0.40))
     results_dir = getattr(args, "results_dir", None)
@@ -554,7 +550,7 @@ def run(args):
         if trace_path is not None:
             log = csv.writer(stack.enter_context(open(trace_path, "x", newline="", encoding="utf8")))
             log.writerow(
-                "seconds,mode,state,yaw,pitch,roll,quality,center_x,center_y,x,y,target,sensitivity,"
+                "seconds,mode,state,yaw,pitch,roll,quality,center_x,center_y,x,y,target,sensitivity,gain_x,gain_y,"
                 "read_ms,facemesh_ms,pose_ms,cursor_ms,age_ms".split(",")
             )
         tracker = HybridTracker(camera_index=args.camera, enable_hands=False,
@@ -624,7 +620,7 @@ def run(args):
                               pose.center_x, pose.center_y) if pose else ("",) * 6
                     log.writerow([
                         now - start, mode, state, *values, *(xy or ("", "")),
-                        trial.index if trial else "", settings.sensitivity,
+                        trial.index if trial else "", settings.sensitivity, settings.gain_x, settings.gain_y,
                         round(read_ms, 3), round(facemesh_ms, 3),
                         round(pose_ms, 3), round(cursor_ms, 3), round(age_ms, 3),
                     ])
@@ -659,9 +655,15 @@ def run(args):
                     clutch = not clutch
                     message = "Return to neutral, then press SPACE." if clutch else "Hold still."
                     continue
-                elif key in (43, 61, 45) and mode != "gaze":
-                    gain = settings.sensitivity + (-.1 if key == 45 else .1)
-                    settings = replace(settings, sensitivity=max(.1, min(5., round(gain, 2))))
+                elif key in (43, 61, 45, ord("["), ord("]")) and mode != "gaze":
+                    field = "gain_y" if key in (ord("["), ord("]")) else "sensitivity"
+                    gain = getattr(settings, field) + (-.1 if key in (45, ord("[")) else .1)
+                    settings = replace(settings, **{field: max(.1, min(5., round(gain, 2)))})
+                    trial, jitter = None, None
+                    pointer.cfg = settings
+                    pointer.recenter()
+                    message = f"Sensitivity {settings.sensitivity:.2f}   Vertical {settings.gain_y:.2f}"
+                    continue
                 elif key != ord("r"):
                     continue
                 trial, jitter, clutch = None, None, False
@@ -702,7 +704,7 @@ def main():
                         help="Show side-by-side camera landmarks, orientation axes, stats, and auto-save results")
     parser.add_argument("--sensitivity", type=float, default=1.)
     parser.add_argument("--gain-x", type=float, default=1.)
-    parser.add_argument("--gain-y", type=float, default=1.)
+    parser.add_argument("--gain-y", type=float, default=Settings.gain_y)
     parser.add_argument("--dead-zone", type=float, default=.45)
     parser.add_argument("--smoothing-ms", type=float, default=65)
     parser.add_argument("--acceleration", type=float, default=.65)

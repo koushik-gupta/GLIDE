@@ -16,7 +16,7 @@ class Settings:
     max_age: float = .15
     stable_s: float = .20
     gain_x: float = 1.0
-    gain_y: float = 1.0
+    gain_y: float = 1.6
     min_confidence: float = .4
 
     def __post_init__(self):
@@ -82,19 +82,23 @@ class Pointer:
         tau = cfg.smoothing_ms / 1000
         alpha = -math.expm1(-dt / tau) if tau else 1.
         self.filtered = tuple(a + alpha * (b - a) for a, b in zip(self.filtered, angles))
-        origin = self.reference if self.mode == "absolute" else self.accepted
-        delta = tuple(a - b for a, b in zip(self.filtered, origin))
-        radius = math.hypot(*delta)
-        scale = max(0., 1 - cfg.dead_zone / radius) if radius else 0.
-        step = tuple(d * scale for d in delta)
+        # Track the nearest edge of a moving dead band on each axis. This
+        # rejects tremor away from neutral without coupling yaw to pitch.
+        def outside(d):
+            return math.copysign(max(0., abs(d) - cfg.dead_zone), d)
+
+        step = tuple(outside(a - b) for a, b in zip(self.filtered, self.accepted))
+        self.accepted = tuple(a + d for a, d in zip(self.accepted, step))
         gain = cfg.sensitivity
         base = self.anchor
         if self.mode == "relative":
-            self.accepted = tuple(a + d for a, d in zip(self.accepted, step))
             gain *= 1 + cfg.acceleration * min(1., math.hypot(*step) / dt / 60)
             base = self.xy
+        else:
+            # Remove the residual band offset when returning to neutral.
+            step = tuple(outside(a - b) for a, b in zip(self.accepted, self.reference))
         gains = (gain * cfg.gain_x, gain * cfg.gain_y)
-        # Default half-screen travel takes 18 degrees horizontally or 12 vertically.
+        # Before axis gains and dead bands, half-screen travel is 18° yaw or 12° pitch.
         target = tuple(min(1., max(0., a + g * d / width))
                        for a, g, d, width in zip(base, gains, step, (36., 24.)))
         length = math.dist(target, self.xy)

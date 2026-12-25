@@ -20,6 +20,8 @@ Omit both options for head-only preview with no trace. Choose a different camera
 | R | Relearn head neutral at the current pointer. In gaze mode reset the percentile calibration. |
 | Space | Toggle clutch. Move the head back to neutral while frozen, then press again and hold still. |
 | + / − | Change head sensitivity in 0.1 increments and restart calibration. |
+| [ / ] | Decrease / increase vertical gain by 0.1 without changing horizontal travel. Hold still briefly to rearm at the current position. |
+| J | Measure stationary jitter over 10 seconds. Try this away from centre. |
 | T | Start or restart a nine-target trial once tracking is active. |
 | Q or Escape | Close and release the camera. |
 
@@ -33,10 +35,12 @@ Reject failed frames, clipped or degenerate geometry, eye span below 32 px, exce
 
 The controller waits for 200 ms within a two-degree radius. Samples older than 150 ms, out-of-order timestamps, gaps over 200 ms, implausible angular steps, loss and clutch invalidate motion history. Reacquisition anchors at the held position. Smoothing uses elapsed time. Movement is limited to 9% of normalized travel per sample and 2.5 normalized units per second.
 
-- **Absolute** maps filtered angles around the calibrated neutral to a fixed pointer anchor. An 18° horizontal or 12° vertical change beyond the dead zone corresponds to half the canvas at unit gain.
+- **Absolute** maps filtered angles around the calibrated neutral to a fixed pointer anchor. With default settings, moving outward from neutral takes about 18.9° horizontally or 8.4° vertically to reach an edge from centre. Each axis has its own moving dead band to absorb tremor at any position. A second neutral band removes the residual offset on return. Reversing direction may therefore require about 0.9° of movement.
 - **Relative** accumulates angular changes outside a moving dead zone. Faster changes increase gain up to the acceleration limit. Use clutch to return to neutral without reversing the cursor.
 
-Tune with `--sensitivity 1.0 --dead-zone 0.45 --smoothing-ms 65 --acceleration 0.65`. These are session settings. The preview never changes the production profile.
+Tune with `--gain-x 1.0 --gain-y 1.6 --sensitivity 1.0 --dead-zone 0.45 --smoothing-ms 65 --acceleration 0.65`. These are session settings. The preview never changes the production profile.
+
+Use `python tools/head_preview.py --debug` for a side-by-side view. This enables CSV and JSON logging in `results/head_tracking/`. Press J while pointing at a troublesome spot and compare RMS jitter with tracking availability. If vertical motion overshoots, lower the gain with [. If fine corrections feel sticky, try `--dead-zone 0.35`. Changing gain cancels an active trial. Press T to restart.
 
 ## Evidence and choice of default
 
@@ -44,9 +48,9 @@ Run `python tools/head_benchmark.py` inside the environment. An independent pinh
 
 | Simulated FPS | Mean absolute yaw error | Relative return error | Absolute return error | First recovery step, both |
 | --- | ---: | ---: | ---: | ---: |
-| 15 | 0.175° | 0.005371 | 0 | 0 |
-| 30 | 0.177° | 0.010827 | 0 | 0 |
-| 60 | 0.183° | 0.001787 | 0 | 0 |
+| 15 | 0.175° | 0.001053 | 0 | 0 |
+| 30 | 0.177° | 0.009994 | 0 | 0 |
+| 60 | 0.183° | 0.001482 | 0 | 0 |
 
 Distances use coordinates normalized by each canvas dimension. Return error compares the six-second position to the start. Absolute is the provisional default because it returned to centre consistently in this test. The benchmark tests projection and filtering. Matching reference shapes omit individual facial variation. These numbers cannot establish user pointing accuracy.
 

@@ -200,7 +200,8 @@ def test_unique_path_no_overwrite(tmp_path):
     assert not p2.exists()
 
 
-def test_debug_mode_lifecycle_and_outputs(monkeypatch, tmp_path):
+@pytest.mark.parametrize("key, expected", [("[", .9), ("]", 1.1), ("+", 1.)])
+def test_debug_mode_lifecycle_and_outputs(monkeypatch, tmp_path, key, expected):
     import json
     import numpy as np
 
@@ -215,7 +216,7 @@ def test_debug_mode_lifecycle_and_outputs(monkeypatch, tmp_path):
     monkeypatch.setattr(preview.cv2, "destroyWindow", Mock())
     monkeypatch.setattr(preview.cv2, "getWindowProperty", Mock(return_value=1))
     monkeypatch.setattr(preview.cv2, "imshow", lambda _t, img: shown.append(img.shape))
-    keys = iter(map(ord, "q"))
+    keys = iter(map(ord, key + "q"))
     monkeypatch.setattr(preview.cv2, "waitKey", lambda _: next(keys))
 
     args = SimpleNamespace(
@@ -227,11 +228,68 @@ def test_debug_mode_lifecycle_and_outputs(monkeypatch, tmp_path):
     )
     preview.run(args)
     tracker.stop.assert_called_once()
-    assert len(shown) == 1
+    assert len(shown) == 2
     assert shown[0][0] == preview.H and shown[0][1] > preview.W
     summaries = list(tmp_path.glob("head_summary_*.json"))
     traces = list(tmp_path.glob("head_session_*.csv"))
     assert len(summaries) == 1 and len(traces) == 1
     data = json.loads(summaries[0].read_text())
     assert "performance" in data and "settings" in data
+    assert data["settings"]["gain_y"] == expected
+    assert data["settings"]["gain_x"] == 1.
+    assert data["settings"]["sensitivity"] == (1.1 if key == "+" else 1.)
     assert data["canvas_px"] == [preview.W, preview.H]
+
+
+@pytest.mark.parametrize("mode", ["absolute", "relative"])
+@pytest.mark.parametrize("fps", [15, 30, 60])
+def test_off_center_hold_then_fine_move(mode, fps):
+    p = Pointer(mode)
+    arm(p)
+    points = []
+    for i in range(4 * fps):
+        t = .5 + i / fps
+        noise = .35 * (-1)**i
+        ramp = min(1., i / fps)
+        points.append(p.update(pose(t, 7 * ramp + noise, -3 * ramp - noise), t))
+    x, y = points[-1]
+    assert x > .6 and y < .4
+    assert max(dist(pt, points[-1]) for pt in points[-fps:]) < .002
+    for i in range(fps):
+        t = 4.5 + i / fps
+        p.update(pose(t, 7 + 1.5 * i / fps, -3), t)
+    assert p.xy[0] > x + .015
+    assert abs(p.xy[1] - y) < .002
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_vertical_reach_and_neutral_return(sign):
+    p = Pointer()
+    arm(p)
+    for i in range(60):
+        t = .5 + i / 30
+        x, y = p.update(pose(t, sign * 8, sign * 8), t)
+    assert .45 < sign * (y - .5) <= .5
+    assert .18 < sign * (x - .5) < .23
+    for i in range(60):
+        t = 2.5 + i / 30
+        p.update(pose(t, sign * max(0, 8-i), sign * max(0, 8-i)), t)
+    assert dist(p.xy, (.5, .5)) < .001
+
+
+def test_noisy_off_center_jitter_at_default_vertical_gain():
+    import numpy as np
+
+    rng = np.random.default_rng(82)
+    p = Pointer()
+    test = preview.JitterTest(2.)
+    for i in range(360):
+        t = i / 30
+        ramp = min(1., max(0., t - .5))
+        yaw, pitch = np.array([7., -3.]) * ramp + rng.normal(0, .35, 2)
+        xy = p.update(pose(t, yaw, pitch), t)
+        if t >= 2:
+            test.sample(t, xy if p.state == "tracking" else None)
+    report = test.summary()
+    assert report["valid_frames"] == 300
+    assert report["rms_jitter_px"] < 3
