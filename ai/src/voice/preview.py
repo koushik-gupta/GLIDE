@@ -1,0 +1,134 @@
+"""Preview-only microphone pipeline and scoring. No input backend."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from queue import Full
+from statistics import median
+
+import numpy as np
+
+from .audio.capture import AudioCapture, AudioCaptureConfig
+from .audio.utterance_manager import UtteranceConfig, UtteranceManager
+from .audio.vad import SileroVadDetector
+from .commands import COMMANDS, CommandFilter, Decision
+from .recognition import FasterWhisperSttProvider, SttConfig
+from .recognition.vosk_stt import VoskProvider
+
+PROMPTS = COMMANDS + ("Stay silent", "Say 'I am reading a book'", "Say 'please do not click'")
+SLOT = 3500
+GRACE = 4500
+
+
+class Trial:
+    def __init__(self, start, engines):
+        self.start = start
+        self.end = start + SLOT * len(PROMPTS)
+        self.rows = {engine: [[] for _ in PROMPTS] for engine in engines}
+
+    def record(self, engine, onset, decision):
+        if self.start <= onset < self.end:
+            self.rows[engine][(onset - self.start) // SLOT].append(decision)
+
+    def summary(self):
+        report = {}
+        for engine, slots in self.rows.items():
+            accepted = [[d.command for d in slot if d.command] for slot in slots]
+            hits = sum(got == [expected] for got, expected in zip(accepted, COMMANDS))
+            latencies = [d.latency_ms for slot in slots for d in slot if d.command]
+            inference = [d.inference_ms for slot in slots for d in slot if d.inference_ms >= 0]
+            report[engine] = dict(
+                correct=hits, prompts=len(COMMANDS), accuracy_pct=round(100*hits/len(COMMANDS), 1),
+                negative_prompts=len(slots)-len(COMMANDS),
+                false_activations=sum(map(len, accepted[len(COMMANDS):])),
+                accepted_by_prompt=dict(zip(PROMPTS, accepted)),
+                rejected=[d.reason for slot in slots for d in slot if d.reason],
+                median_latency_ms=median(latencies) if latencies else None,
+                p95_latency_ms=round(float(np.percentile(latencies, 95)), 1) if latencies else None,
+                median_inference_ms=median(inference) if inference else None)
+        return report
+
+
+def listen(args, stop, events):
+    """Capture and segment on a worker. At most one pending decode per engine."""
+
+    def send(*event):
+        events.put(event, timeout=.25)
+
+    def decode(name, provider, utterance):
+        result = provider.transcribe(utterance.audio_samples, utterance.audio_duration_ms)
+        start = utterance.t_speech_start_monotonic_ms
+        decision = filters[name].check(result, start, utterance.t_speech_end_monotonic_ms)
+        send("result", name, start, result.transcript_raw, decision)
+
+    try:
+        with ExitStack() as stack:
+            vad = SileroVadDetector()
+            if not vad.using_onnx:
+                raise RuntimeError(vad.backend_error)
+            providers = {}
+            for name in args.engines:
+                if name == "vosk":
+                    provider = VoskProvider(args.vosk_model)
+                else:
+                    provider = FasterWhisperSttProvider(SttConfig(
+                        model_name=args.model, cpu_threads=2, initial_prompt=""))
+                providers[name] = provider
+                stack.callback(provider.close)
+            filters = {name: CommandFilter(name) for name in providers}
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(providers)))
+            pending = {}
+            capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6),
+                                   start_stream=False)
+            stack.callback(capture.stop)
+            if stop.is_set():
+                return
+            if not capture.start():
+                raise RuntimeError(capture.last_error[1])
+            send("ready", capture.device_name)
+            segmenter = UtteranceManager(UtteranceConfig(
+                min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=4))
+            last = None
+            blocked = False
+            quiet = 0
+            while not stop.is_set():
+                for name, future in list(pending.items()):
+                    if future.done():
+                        future.result()
+                        del pending[name]
+                ok, error = capture.check_callback_health()
+                if not ok:
+                    raise RuntimeError(error)
+                frame = capture.pop_frame()
+                if frame is None:
+                    continue
+                if last and (frame.frame_index != last.frame_index + 1 or
+                             frame.captured_monotonic_ms - last.captured_monotonic_ms > 200):
+                    segmenter.reset()
+                    vad.reset_states()
+                    blocked, quiet = True, 0
+                    send("notice", "Audio gap - waiting for quiet")
+                last = frame
+                assessment = vad.evaluate_frame(frame)
+                if frame.frame_index % 4 == 0:
+                    send("level", assessment.speech_probability)
+                if blocked:
+                    quiet = 0 if assessment.is_speech_continuing else quiet + 1
+                    blocked = quiet < 7
+                    continue
+                _, utterance = segmenter.process_frame(frame, assessment)
+                if utterance is None:
+                    continue
+                start = utterance.t_speech_start_monotonic_ms
+                end = utterance.t_speech_end_monotonic_ms
+                if end - start > 2500:
+                    blocked, quiet = True, 0
+                for name, provider in providers.items():
+                    if blocked or name in pending:
+                        reason = "too long" if blocked else "busy"
+                        send("result", name, start, "", Decision("", reason, 0, -1))
+                    else:
+                        pending[name] = pool.submit(decode, name, provider, utterance)
+    except Exception as exc:
+        try:
+            send("error", str(exc) or type(exc).__name__)
+        except Full:
+            stop.set()

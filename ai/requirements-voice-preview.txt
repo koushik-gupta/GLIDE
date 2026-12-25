@@ -1,0 +1,5 @@
+numpy==1.26.4
+psutil>=6.0
+sounddevice>=0.5.1
+onnxruntime>=1.19.2
+faster-whisper>=1.2.1,<2

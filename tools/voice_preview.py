@@ -1,0 +1,164 @@
+"""GLIDE local voice lab. Microphone only, no desktop actions."""
+import argparse
+import json
+from pathlib import Path
+from queue import Empty, Queue
+from statistics import mean
+import sys
+from threading import Event, Thread
+import time
+
+import psutil
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ai/src"))
+from voice.commands import COMMANDS
+from voice.preview import GRACE, PROMPTS, SLOT, Trial, listen
+from voice.schemas import now_monotonic_ms as clock
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=("whisper", "vosk", "compare"), default="whisper")
+    parser.add_argument("--model", default="base.en", help="Whisper model name or local directory")
+    parser.add_argument("--vosk-model", type=Path)
+    parser.add_argument("--device", type=int, help="PortAudio input index")
+    parser.add_argument("--list-devices", action="store_true")
+    args = parser.parse_args()
+    if args.list_devices:
+        import sounddevice
+        print(sounddevice.query_devices())
+        return
+    args.engines = ("vosk", "whisper") if args.engine == "compare" else (args.engine,)
+    if "vosk" in args.engines and not args.vosk_model:
+        parser.error("Vosk requires --vosk-model PATH")
+
+    import tkinter as tk
+    root = tk.Tk()
+    root.title("GLIDE   /   Voice lab")
+    root.configure(bg="#101923", padx=26, pady=20)
+
+    def label(text="", size=12, color="#ccd8e3"):
+        widget = tk.Label(root, text=text, font=("Segoe UI", size), fg=color,
+                          bg="#101923", anchor="w", justify="left", wraplength=660)
+        widget.pack(fill="x", pady=4)
+        return widget
+
+    label("GLIDE     /     VOICE PREVIEW     •     NO DESKTOP ACTIONS", 13, "#6ae9bd")
+    status = label("Loading models… First launch may download Whisper.")
+    meter = label()
+    prompt = label("Waiting for microphone", 19, "#ffd88a")
+    outputs = {name: label(name.upper() + "   /   —", 13) for name in args.engines}
+    label("   ·   ".join(COMMANDS), 11, "#93acc0")
+    summary = label()
+    label("T    Guided trial       /       Q or Esc    Close microphone and exit", 11)
+    root.minsize(710, 400)
+
+    process = psutil.Process()
+    process.cpu_percent()
+    stop = Event()
+    events = Queue(maxsize=64)
+    worker = Thread(target=listen, args=(args, stop, events), daemon=True)
+    ready = False
+    trial = None
+    samples = []
+    sampled = 0
+    speech = 0.
+
+    def begin(event):
+        nonlocal trial
+        if ready and trial is None:
+            trial = Trial(clock() + 2000, args.engines)
+            samples.clear()
+            summary.configure(text="Speak once per prompt, then wait for the next one.")
+
+    def finish():
+        scores = trial.summary()
+        report = dict(engines=scores, whisper_model=Path(args.model).name,
+                      vosk_model=args.vosk_model.name if args.vosk_model else None,
+                      mean_process_cpu_pct=round(mean(x for x, _ in samples), 1) if samples else None,
+                      peak_sampled_rss_mb=max((y for _, y in samples), default=None))
+        print(json.dumps(report), flush=True)
+        lines = [f"{name}   {r['correct']}/{len(COMMANDS)} correct    "
+                 f"{r['false_activations']} false activations    "
+                 f"median {r['median_latency_ms'] if r['median_latency_ms'] is not None else '—'} ms"
+                 for name, r in scores.items()]
+        try:
+            folder = ROOT / "results/voice"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"voice_{time.time_ns()}.json"
+            path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            print("Saved", path)
+            lines.append(f"Saved in results/voice/{path.name}")
+        except OSError as exc:
+            lines.append(f"Save failed. See terminal. {exc}")
+        summary.configure(text="\n".join(lines))
+
+    def poll():
+        nonlocal ready, trial, sampled, speech
+        while True:
+            try:
+                kind, *data = events.get_nowait()
+            except Empty:
+                break
+            if kind == "ready":
+                ready = True
+                status.configure(text=f"Listening   /   {data[0]}")
+                prompt.configure(text="Try a command or press T")
+            elif kind == "level":
+                speech = data[0]
+            elif kind == "result":
+                name, onset, raw, decision = data
+                if trial:
+                    trial.record(name, onset, decision)
+                verdict = decision.command.upper() or "Ignored • " + decision.reason
+                detail = (f"{decision.latency_ms} ms   {decision.evidence}"
+                          if decision.inference_ms >= 0 else "")
+                outputs[name].configure(text=f"{name.upper()}    {raw[:65]}\n{verdict}    {detail}",
+                                        fg="#6ae9bd" if decision.command else "#ffb997")
+            elif kind == "notice":
+                summary.configure(text=data[0])
+            elif kind == "error":
+                ready, trial = False, None
+                status.configure(text=data[0][:350], fg="#ffaf9a")
+                prompt.configure(text="Voice unavailable • close and retry")
+                print(data[0], file=sys.stderr)
+        now = clock()
+        if now - sampled >= 500:
+            cpu, rss = process.cpu_percent(), round(process.memory_info().rss / 2**20, 1)
+            sampled = now
+            if trial and trial.start <= now < trial.end:
+                samples.append((cpu, rss))
+            meter.configure(text=f"Speech probability {speech:.0%}     CPU {cpu:.1f}%     RAM {rss} MiB")
+        if trial:
+            if now < trial.start:
+                prompt.configure(text="Get ready…")
+            elif now < trial.end:
+                i = (now - trial.start) // SLOT
+                prompt.configure(text=f"{i+1} / {len(PROMPTS)}     {PROMPTS[i]}")
+            elif now < trial.end + GRACE:
+                prompt.configure(text="Scoring…")
+            else:
+                finish()
+                trial = None
+                prompt.configure(text="Trial complete • T to repeat")
+        if stop.is_set():
+            root.quit()
+        else:
+            root.after(40, poll)
+
+    root.bind("<Key>", lambda e: begin(e) if e.keysym.lower() == "t" else
+              root.quit() if e.keysym.lower() in ("q", "escape") else None)
+    root.protocol("WM_DELETE_WINDOW", root.quit)
+    worker.start()
+    try:
+        poll()
+        root.mainloop()
+    finally:
+        stop.set()
+        worker.join(timeout=2)
+        root.destroy()
+
+
+if __name__ == "__main__":
+    main()

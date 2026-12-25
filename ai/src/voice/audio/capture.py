@@ -76,10 +76,8 @@ class AudioCapture:
             if self._stream_active: return True
         try:
             import sounddevice as sd
-            extra = None
-            if sys.platform == "win32" and hasattr(sd, "WasapiSettings"):
-                try: extra = sd.WasapiSettings(exclusive=False)
-                except Exception: pass
+            # Use PortAudio's shared defaults. WASAPI-only settings can
+            # prevent opening the default Windows MME device.
             # Resolve the host API's default input to a concrete PortAudio index.
             # Some backends (notably WSLg/PulseAudio) report device=-1 for the
             # implicit default even though query_devices(kind="input") resolves it.
@@ -96,8 +94,7 @@ class AudioCapture:
                 device_name = ""
             stream = sd.InputStream(samplerate=self._cfg.sample_rate_hz,
                 blocksize=self._cfg.block_size_samples, device=device,
-                channels=1, dtype="float32", callback=self._sounddevice_callback,
-                extra_settings=extra)
+                channels=1, dtype="float32", callback=self._sounddevice_callback)
             with self._lock:
                 if self._stopped or self._software_muted:
                     stream.close()
