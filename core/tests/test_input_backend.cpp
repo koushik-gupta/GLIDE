@@ -1326,6 +1326,19 @@ void test_d4_native_emergency_hotkey_and_stop_lifecycle() {
     ASSERT_EQ(router.session_state(), SessionState::SESSION_ACTIVE,
               "D4: second toggle hotkey resumes session");
 
+    router.set_pause_hotkey_registered(true);
+    router.pause_session();
+    backend->trigger_fake_hotkey(EmergencyHotkeyAction::TogglePause);
+    ASSERT_EQ(router.poll_emergency_hotkey(), EmergencyHotkeyAction::None,
+              "D4: do not process a registered pause twice");
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_READY_PAUSED,
+              "D4: a duplicate poll cannot undo a pause");
+    router.set_pause_hotkey_registered(false);
+    backend->trigger_fake_hotkey(EmergencyHotkeyAction::TogglePause);
+    router.poll_emergency_hotkey();
+    ASSERT_EQ(router.session_state(), SessionState::SESSION_ACTIVE,
+              "D4: polling works when registration is unavailable");
+    router.set_pause_hotkey_registered(true);
     ASSERT_TRUE(router.route_button(MouseButton::Left, true, "sess-d4").is_ok(),
                 "D4: hold button before emergency stop");
     backend->trigger_fake_hotkey(EmergencyHotkeyAction::EmergencyStop);

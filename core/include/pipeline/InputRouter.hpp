@@ -113,6 +113,9 @@ public:
     platform::Result<void> emergency_stop(const std::string& reason = "Emergency stop triggered");
     std::string emergency_stop_reason() const;
 
+    /// A registered window hotkey owns pause. Polling remains the fallback.
+    void set_pause_hotkey_registered(bool registered);
+
     /// Poll backend for native hardware emergency hotkey (Ctrl+Shift+Q / Ctrl+Shift+G) (D4).
     platform::EmergencyHotkeyAction poll_emergency_hotkey();
 
@@ -200,6 +203,7 @@ private:
     std::function<void(const gesture::GestureEvent&)> m_custom_handler;
 
     float        m_sensitivity       = 1.0f;
+    bool         m_pause_hotkey_registered = false;
     bool         m_enabled           = false;  // Starts paused/disabled (§3)
     bool         m_emergency_stopped = false;
     std::string  m_emergency_stop_reason;

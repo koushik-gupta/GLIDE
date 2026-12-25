@@ -1,12 +1,8 @@
 # GestureFlow — Python AI Layer Dependencies
 # Install with: pip install -r requirements.txt
 
-# ── Core Computer Vision ─────────────────────────────────────────
-mediapipe==0.10.14          # Hand landmark detection (Google)
-opencv-python==4.10.0.84    # Camera capture + image processing
-
-# ── Numerical Computing ──────────────────────────────────────────
-numpy>=1.26.0               # Array operations on landmarks
+# Shared camera stack exercised by the Phase 0 vision smoke test.
+-r requirements-vision.txt
 
 # ── ML / ONNX Inference (Phase 2 — gesture classifier) ──────────
 # onnxruntime==1.19.2       # Uncomment when ML classifier is ready

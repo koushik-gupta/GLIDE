@@ -272,12 +272,22 @@ std::string InputRouter::emergency_stop_reason() const {
     return m_emergency_stop_reason;
 }
 
+void InputRouter::set_pause_hotkey_registered(bool registered) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_pause_hotkey_registered = registered;
+}
+
 EmergencyHotkeyAction InputRouter::poll_emergency_hotkey() {
     EmergencyHotkeyAction act = EmergencyHotkeyAction::None;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_backend) return EmergencyHotkeyAction::None;
         act = m_backend->poll_emergency_hotkey();
+        // Both the IPC thread and the main loop poll. A single physical
+        // chord must never pause here and immediately resume via WM_HOTKEY.
+        if (m_pause_hotkey_registered && act == EmergencyHotkeyAction::TogglePause) {
+            return EmergencyHotkeyAction::None;
+        }
     }
     if (act == EmergencyHotkeyAction::EmergencyStop) {
         emergency_stop("Native hardware emergency hotkey (Ctrl+Shift+Q)");

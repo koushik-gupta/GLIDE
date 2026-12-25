@@ -95,6 +95,7 @@ int main(int argc, char* argv[]) {
     if (router.backend_ready()) {
         pause_hotkey_registered =
             RegisterHotKey(nullptr, HOTKEY_PAUSE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'G') != 0;
+        router.set_pause_hotkey_registered(pause_hotkey_registered);
         stop_hotkey_registered =
             RegisterHotKey(nullptr, HOTKEY_STOP,  MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'Q') != 0;
     }

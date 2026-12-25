@@ -1,0 +1,7 @@
+# Use one cv2 package. MediaPipe requires the contrib build.
+numpy==1.26.4
+mediapipe==0.10.21
+opencv-contrib-python==4.10.0.84
+jax==0.4.35
+jaxlib==0.4.35
+protobuf==4.25.8
