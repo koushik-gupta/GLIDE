@@ -1,0 +1,62 @@
+# GLIDE Phase 1 · Head tracking preview
+
+The preview draws a virtual pointer inside a 960 × 540 window. The application cursor stays under your control. Run this tool separately from the desktop worker to avoid opening the webcam twice. It has no IPC connection, mouse injection, click gesture or cloud requirement. Live handoff to the native input engine belongs to Phase 2.
+
+## Run on Windows
+
+From the repository root with Python 3.11 x64 and an interactive desktop, use the existing environment or create a new one with the first command.
+
+~~~powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r ai/requirements-profile.txt
+.\.venv\Scripts\python.exe tools/head_preview.py --compare-gaze --trace session-01.csv
+~~~
+
+Omit both options for head-only preview with no trace. Choose a different camera with `--camera 1`. Keep the preview focused and sit in a comfortable position. Hold still until the dot turns green. Turn right, then tilt your face up and check both directions. The preview mirrors its camera feed once.
+
+| Key | Operation |
+| --- | --- |
+| M | Cycle absolute, relative and optional gaze. Starts the new mode at centre and cancels the trial. |
+| R | Relearn head neutral at the current pointer. In gaze mode reset the percentile calibration. |
+| Space | Toggle clutch. Move the head back to neutral while frozen, then press again and hold still. |
+| + / − | Change head sensitivity in 0.1 increments and restart calibration. |
+| T | Start or restart a nine-target trial once tracking is active. |
+| Q or Escape | Close and release the camera. |
+
+Calibrate gaze by looking around the window for a few seconds. Gaze uses the existing adaptive iris mapper with blink suppression. Head-only mode disables hand and iris inference. In comparison mode the extra iris processing can affect timings.
+
+## Motion contract
+
+The estimator accepts a timestamped TrackerFrame. Eight FaceMesh landmarks and an approximate rigid reference determine pose using SQPnP and iterative refinement. Model coordinates increase right, down and away from the camera. Positive yaw moves right and positive pitch moves down. Roll is diagnostic. Normalized landmark centre measures translation independently. The estimated focal length defaults to the larger image dimension. Supply a measured value using `--focal-px` for the current resolution. The camera model assumes centred principal point and negligible lens distortion.
+
+Reject failed frames, clipped or degenerate geometry, eye span below 32 px, excessive rotation and poor projection fit. Quality is 1 minus RMS reprojection error divided by 20% of the eye span, floored at zero. The 0.4 cutoff is a heuristic. Facial proportions, motion blur and expressions can affect it.
+
+The controller waits for 200 ms within a two-degree radius. Samples older than 150 ms, out-of-order timestamps, gaps over 200 ms, implausible angular steps, loss and clutch invalidate motion history. Reacquisition anchors at the held position. Smoothing uses elapsed time. Movement is limited to 9% of normalized travel per sample and 2.5 normalized units per second.
+
+- **Absolute** maps filtered angles around the calibrated neutral to a fixed pointer anchor. An 18° horizontal or 12° vertical change beyond the dead zone corresponds to half the canvas at unit gain.
+- **Relative** accumulates angular changes outside a moving dead zone. Faster changes increase gain up to the acceleration limit. Use clutch to return to neutral without reversing the cursor.
+
+Tune with `--sensitivity 1.0 --dead-zone 0.45 --smoothing-ms 65 --acceleration 0.65`. These are session settings. The preview never changes the production profile.
+
+## Evidence and choice of default
+
+Run `python tools/head_benchmark.py` inside the environment. An independent pinhole projection uses the same reference shape as the solver, 0.2 px Gaussian noise and a fixed seed. The ten-second path contains rest, a 12° turn, return, horizontal translation, occlusion and reappearance at a different angle.
+
+| Simulated FPS | Mean absolute yaw error | Relative return error | Absolute return error | First recovery step, both |
+| --- | ---: | ---: | ---: | ---: |
+| 15 | 0.175° | 0.005371 | 0 | 0 |
+| 30 | 0.177° | 0.010827 | 0 | 0 |
+| 60 | 0.183° | 0.001787 | 0 | 0 |
+
+Distances use coordinates normalized by each canvas dimension. Return error compares the six-second position to the start. Absolute is the provisional default because it returned to centre consistently in this test. The benchmark tests projection and filtering. Matching reference shapes omit individual facial variation. These numbers cannot establish user pointing accuracy.
+
+Run `python -m pytest ai/tests/test_head.py -q` for motion, pose, scoring and lifecycle regression tests. The vision CI jobs additionally load the astronaut fixture from the scikit-image 0.25.2 wheel and run `python tools/head_smoke.py`. All eight scale, brightness and mesh combinations returned poses locally. This fixture checks the landmark interface on a still photo.
+
+## Live acceptance still pending
+
+1. Run the three modes under the same camera position and resolution. Use normal and dim lighting at two measured distances. Vary the order across sessions. Use a new trace name for each condition.
+2. Press T and aim at each ring for three seconds. The final second per ring contributes to the score. The console reports hits within 35 px, valid frames, total scored frames and median error among valid frames. Missing frames sampled during the scoring window count as misses. These are frame-level metrics. Record any camera stalls separately.
+3. Between trials, repeat the neutral hold, recenter, clutch and hand-over-camera tests. Check for drift, freezes, reacquisition jumps, fatigue and the need to reposition. Compare lost frames and accuracy together.
+4. Record the hardware, distance, light, sensitivity, mode, trial scores and observed issues. Review the default before enabling native output.
+
+The optional CSV contains timestamps, orientation, quality, face centre, pointer position, target index, state and sensitivity. No images or audio are written. Treat motion traces as private and keep them out of source control. Existing files are protected from overwrite.

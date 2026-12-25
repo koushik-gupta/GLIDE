@@ -162,6 +162,13 @@ jobs:
           cache-dependency-path: ai/requirements*.txt
       - run: python -m pip install -r ai/requirements-profile.txt
       - run: python -m pip check
+      - name: Load face meshes with and without iris refinement
+        run: |
+          python -m pip install --no-deps scikit-image==0.25.2
+          python tools/head_smoke.py
+      - name: Compare head mappings at 15, 30 and 60 FPS
+        run: python tools/head_benchmark.py | tee head.json
+        shell: bash
       - run: python tools/phase0_profile.py --mode synthetic --frames 10000 | tee synthetic.json
         shell: bash
       - run: python tools/phase0_profile.py --mode blank --frames 100 | tee blank.json
@@ -172,4 +179,5 @@ jobs:
           path: |
             synthetic.json
             blank.json
+            head.json
           if-no-files-found: error

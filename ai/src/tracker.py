@@ -89,6 +89,7 @@ class HybridTracker:
         min_face_tracking_confidence: float = 0.6,
         enable_face: bool = True,
         enable_hands: bool = True,
+        refine_landmarks: bool = True,
     ) -> None:
         # Lazy imports — only needed when camera tracking is actually used
         import cv2 as _cv2
@@ -124,7 +125,7 @@ class HybridTracker:
             self._mp_face.FaceMesh(
                 static_image_mode=False,
                 max_num_faces=1,
-                refine_landmarks=True,  # Required for iris landmarks 468..477
+                refine_landmarks=refine_landmarks,  # Required for iris landmarks 468..477
                 min_detection_confidence=min_face_detection_confidence,
                 min_tracking_confidence=min_face_tracking_confidence,
             )

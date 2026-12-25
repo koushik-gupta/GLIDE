@@ -1,0 +1,98 @@
+"""Deterministic, normalized preview motion. No desktop or input dependencies."""
+from dataclasses import dataclass
+import math
+from typing import Optional
+
+from .pose import Pose
+
+
+@dataclass(frozen=True)
+class Settings:
+    sensitivity: float = 1.0
+    dead_zone: float = .45  # degrees
+    smoothing_ms: float = 65
+    acceleration: float = .65
+    max_gap: float = .20
+    max_age: float = .15
+    stable_s: float = .20
+
+    def __post_init__(self):
+        if not all(math.isfinite(x) for x in vars(self).values()) or not (
+            .1 <= self.sensitivity <= 5 and 0 <= self.dead_zone <= 5
+            and 0 <= self.smoothing_ms <= 500 and 0 <= self.acceleration <= 3
+            and 0 < self.max_gap <= 1 and 0 < self.max_age <= 1
+            and 0 < self.stable_s <= 2
+        ):
+            raise ValueError("invalid head tracking settings")
+
+
+class Pointer:
+    """Hold through gaps, clutch and recalibration. Rebase at the current pixel."""
+
+    def __init__(self, mode="absolute", settings=Settings()):
+        if mode not in ("relative", "absolute"):
+            raise ValueError("unknown mapping")
+        self.mode = mode
+        self.cfg = settings
+        self.xy = (.5, .5)
+        self.last_t = None
+        self.recenter()
+
+    def recenter(self, state="calibrating"):
+        self.state = state
+        self.anchor = self.xy
+        self.reference = None
+        self.seed = None
+        self.previous = None
+
+    def update(self, pose: Optional[Pose], now: float, clutch=False):
+        cfg = self.cfg
+        if clutch:
+            self.recenter("clutch")
+            return self.xy
+        if (pose is None or not math.isfinite(now)
+                or not all(map(math.isfinite, vars(pose).values()))
+                or not .4 <= pose.confidence <= 1
+                or not 0 <= now - pose.t <= cfg.max_age
+                or (self.last_t is not None and pose.t <= self.last_t)):
+            self.recenter("lost")
+            return self.xy
+        dt = 0 if self.last_t is None else pose.t - self.last_t
+        self.last_t = pose.t
+        angles = (pose.yaw, pose.pitch)
+        if dt > cfg.max_gap or (self.previous is not None and
+                                math.dist(angles, self.previous) > max(6., 320 * dt)):
+            self.recenter()
+        self.previous = angles
+        if self.reference is None:
+            self.state = "calibrating"
+            if self.seed is None or math.dist(angles, self.seed[1]) > 2:
+                self.seed = (pose.t, angles)
+            if pose.t - self.seed[0] >= cfg.stable_s:
+                self.reference = self.filtered = self.accepted = angles
+                self.state = "tracking"
+            return self.xy
+
+        # An exponential filter keeps the time constant independent of camera FPS.
+        tau = cfg.smoothing_ms / 1000
+        alpha = -math.expm1(-dt / tau) if tau else 1.
+        self.filtered = tuple(a + alpha * (b - a) for a, b in zip(self.filtered, angles))
+        origin = self.reference if self.mode == "absolute" else self.accepted
+        delta = tuple(a - b for a, b in zip(self.filtered, origin))
+        radius = math.hypot(*delta)
+        scale = max(0., 1 - cfg.dead_zone / radius) if radius else 0.
+        step = tuple(d * scale for d in delta)
+        gain = cfg.sensitivity
+        base = self.anchor
+        if self.mode == "relative":
+            self.accepted = tuple(a + d for a, d in zip(self.accepted, step))
+            gain *= 1 + cfg.acceleration * min(1., math.hypot(*step) / dt / 60)
+            base = self.xy
+        # Default half-screen travel takes 18 degrees horizontally or 12 vertically.
+        target = tuple(min(1., max(0., a + gain * d / width))
+                       for a, d, width in zip(base, step, (36., 24.)))
+        length = math.dist(target, self.xy)
+        limit = min(.09, 2.5 * dt)
+        fraction = min(1., limit / length) if length else 1.
+        self.xy = tuple(a + fraction * (b - a) for a, b in zip(self.xy, target))
+        return self.xy
