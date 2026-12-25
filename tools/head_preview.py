@@ -550,7 +550,7 @@ def run(args):
         if trace_path is not None:
             log = csv.writer(stack.enter_context(open(trace_path, "x", newline="", encoding="utf8")))
             log.writerow(
-                "seconds,mode,state,yaw,pitch,roll,quality,center_x,center_y,x,y,target,sensitivity,gain_x,gain_y,"
+                "seconds,mode,state,yaw,pitch,roll,quality,center_x,center_y,x,y,target,sensitivity,gain_x,gain_y,quality_cutoff,"
                 "read_ms,facemesh_ms,pose_ms,cursor_ms,age_ms".split(",")
             )
         tracker = HybridTracker(camera_index=args.camera, enable_hands=False,
@@ -566,7 +566,9 @@ def run(args):
                 t_read0 = time.perf_counter()
                 frame = tracker.read_with_status(flip_horizontal=True)
                 t_read1 = time.perf_counter()
-                pose = estimate(frame, args.focal_px)
+                # Retain low scores for diagnostics. Pointer owns the live gate.
+                pose = estimate(frame, args.focal_px, min_confidence=0.)
+                cutoff = pointer.quality_cutoff if mode != "gaze" else ""
                 t_pose1 = time.perf_counter()
                 now = t_pose1
                 if mode == "gaze":
@@ -620,7 +622,7 @@ def run(args):
                               pose.center_x, pose.center_y) if pose else ("",) * 6
                     log.writerow([
                         now - start, mode, state, *values, *(xy or ("", "")),
-                        trial.index if trial else "", settings.sensitivity, settings.gain_x, settings.gain_y,
+                        trial.index if trial else "", settings.sensitivity, settings.gain_x, settings.gain_y, cutoff,
                         round(read_ms, 3), round(facemesh_ms, 3),
                         round(pose_ms, 3), round(cursor_ms, 3), round(age_ms, 3),
                     ])

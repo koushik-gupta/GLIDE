@@ -64,9 +64,13 @@ def test_hold_and_rearm_without_jump(mode, kind):
     if kind == "recenter":
         pointer.recenter()
     assert pointer.update(sample, now, kind == "clutch") == old
-    assert pointer.state != "tracking"
+    if kind == "gap" and mode == "absolute":
+        assert pointer.state == "tracking" and pointer.reference == (0., 0.)
+    else:
+        assert pointer.state != "tracking"
+    # A prolonged absence requires a fresh calibration.
     for i in range(10):
-        t = 1 + i / 20
+        t = 2 + i / 20
         assert pointer.update(pose(t, -14), t) == old
     assert pointer.state == "tracking"
 
@@ -293,3 +297,40 @@ def test_noisy_off_center_jitter_at_default_vertical_gain():
     report = test.summary()
     assert report["valid_frames"] == 300
     assert report["rms_jitter_px"] < 3
+
+
+def test_short_loss_preserves_absolute_neutral_at_15fps():
+    p = Pointer()
+    arm(p)
+    for i in range(15):
+        t = .5 + i / 15
+        p.update(pose(t, 6), t)
+    held = p.xy
+    for i in range(1, 10):
+        assert p.update(None, t + i / 15) == held
+    t += 10 / 15
+    assert p.update(pose(t, 12), t) == held
+    assert p.reference == (0., 0.)
+    for i in range(1, 31):
+        now = t + i / 15
+        old = p.xy
+        p.update(pose(now, max(0, 12 - i)), now)
+        assert dist(old, p.xy) <= .090001
+    assert dist(p.xy, (.5, .5)) < .001
+
+
+def test_quality_gate_has_hysteresis_and_lower_cutoff_works():
+    frame = project(0)
+    frame.face_landmarks[1].x += 55 / 640
+    assert estimate(frame) is None
+    sample = estimate(frame, min_confidence=.3)
+    assert .3 < sample.confidence < .4
+    p = Pointer(settings=Settings(min_confidence=.3))
+    p.update(sample, 0.)
+    assert p.state == "calibrating"
+    p = Pointer()
+    arm(p)
+    for t, quality, expected in [(.5, .37, "tracking"), (.6, .34, "lost"),
+                                 (.7, .37, "lost"), (.8, .41, "tracking")]:
+        p.update(replace(pose(t), confidence=quality), t)
+        assert p.state == expected

@@ -50,6 +50,14 @@ class Pointer:
         self.seed = None
         self.previous = None
 
+    @property
+    def quality_cutoff(self):
+        # A small dip should not repeatedly disarm an already tracked face.
+        threshold = self.cfg.min_confidence
+        if self.state == "tracking":
+            return round(threshold - min(.05, .125 * threshold), 12)
+        return threshold
+
     def update(self, pose: Optional[Pose], now: float, clutch=False):
         cfg = self.cfg
         if clutch:
@@ -57,14 +65,28 @@ class Pointer:
             return self.xy
         if (pose is None or not math.isfinite(now)
                 or not all(map(math.isfinite, vars(pose).values()))
-                or not cfg.min_confidence <= pose.confidence <= 1
+                or not self.quality_cutoff <= pose.confidence <= 1
+                or pose.confidence == 0
                 or not 0 <= now - pose.t <= cfg.max_age
                 or (self.last_t is not None and pose.t <= self.last_t)):
-            self.recenter("lost")
+            if self.mode == "absolute" and self.reference is not None:
+                self.state = "lost"
+                self.previous = None
+            else:
+                self.recenter("lost")
             return self.xy
         dt = 0 if self.last_t is None else pose.t - self.last_t
         self.last_t = pose.t
         angles = (pose.yaw, pose.pitch)
+        if (self.mode == "absolute" and self.reference is not None
+                and (self.state == "lost" or dt > cfg.max_gap)):
+            if dt <= 1.0:
+                # Hold the first frame, then ease from the pre-loss filter
+                # toward the new pose using the original calibration.
+                self.previous = angles
+                self.state = "tracking"
+                return self.xy
+            self.recenter()
         if dt > cfg.max_gap or (self.previous is not None and
                                 math.dist(angles, self.previous) > max(6., 320 * dt)):
             self.recenter()

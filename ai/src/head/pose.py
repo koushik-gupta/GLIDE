@@ -26,8 +26,10 @@ class Pose:
     center_y: float
 
 
-def estimate(frame, focal_px=None):
+def estimate(frame, focal_px=None, *, min_confidence=.4):
     """Return None for missing, degenerate or inconsistent face geometry."""
+    if not 0 <= min_confidence <= 1:
+        raise ValueError("invalid minimum confidence")
     points = frame.face_landmarks
     w, h = frame.frame_w, frame.frame_h
     if (not frame.is_usable or points is None or len(points) <= max(INDICES)
@@ -63,6 +65,6 @@ def estimate(frame, focal_px=None):
     yaw = degrees(atan2(rotation[2, 0], hypot(rotation[0, 0], rotation[1, 0])))
     pitch = degrees(atan2(rotation[2, 1], rotation[2, 2]))
     roll = degrees(atan2(rotation[1, 0], rotation[0, 0]))
-    if abs(yaw) > 60 or abs(pitch) > 50 or abs(roll) > 50 or quality < .4:
+    if abs(yaw) > 60 or abs(pitch) > 50 or abs(roll) > 50 or quality < min_confidence:
         return None
     return Pose(frame.capture_t, yaw, pitch, roll, quality, *map(float, center))
