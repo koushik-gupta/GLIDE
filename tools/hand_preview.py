@@ -93,23 +93,86 @@ class PinchTrial:
                     unprompted=self.unprompted, valid_frames=self.valid, total_frames=self.frames)
 
 
-def draw(frame, p, trial, hint, fps, elapsed_ms):
+class DragBoard:
+    """Virtual targets. A cancelled drag restores the original tile position."""
+    def __init__(self):
+        self.centers = [(W//2, H//2), (185, 170), (185, 370)]
+        self.selected = None
+        self.colors = [0, 1, 2]
+        self.message = "Pinch a card to select. Hold and move to drag. D resets."
+        self.grab = None
+
+    def cancel(self):
+        if self.grab is not None:
+            self.centers[self.grab] = self.original
+            self.grab = None
+            self.message = "Cancelled. Open your fingers to rearm."
+
+    def update(self, pointer):
+        x, y = pixel(pointer.xy)
+        event = pointer.action
+        if event in ("press", "right_press"):
+            self.grab = next((i for i in reversed(self.order())
+                              if abs(x-self.centers[i][0]) <= 67 and abs(y-self.centers[i][1]) <= 39), None)
+            if self.grab is not None:
+                self.original = self.centers[self.grab]
+                self.offset = self.original[0]-x, self.original[1]-y
+        if event in ("drop", "left_click", "right_click"):
+            if self.grab is not None:
+                self.selected = self.grab
+                if event == "right_click":
+                    self.colors[self.grab] = (self.colors[self.grab]+1) % 3
+            self.message = event.replace("_", " ").title()
+            if event == "drop" and self.grab is not None:
+                cx, cy = self.centers[self.grab]
+                if abs(cx-768) <= 54 and abs(cy-270) <= 51:
+                    self.message = "Delivered to target!"
+            self.grab = None
+        elif pointer.button is None:
+            self.cancel()
+        elif pointer.dragging and self.grab is not None:
+            self.centers[self.grab] = (max(68, min(W-68, x+self.offset[0])),
+                                       max(110, min(H-110, y+self.offset[1])))
+
+    def order(self):
+        top = self.grab if self.grab is not None else self.selected
+        return [i for i in range(3) if i != top] + ([] if top is None else [top])
+
+    def paint(self, panel):
+        cv2.rectangle(panel, (646, 179), (890, 361), (62, 76, 46), -1)
+        cv2.rectangle(panel, (646, 179), (890, 361), (112, 205, 142), 2)
+        cv2.putText(panel, "DROP HERE", (713, 164), 0, .6, (112, 205, 142), 1, cv2.LINE_AA)
+        for i in self.order():
+            x, y = self.centers[i]
+            color = [(204, 111, 69), (169, 86, 153), (45, 120, 195)][self.colors[i]]
+            cv2.rectangle(panel, (x-67, y-39), (x+67, y+39), color, -1)
+            if i == self.grab or i == self.selected:
+                cv2.rectangle(panel, (x-67, y-39), (x+67, y+39), (225, 245, 255), 3)
+            cv2.putText(panel, f"CARD  {i+1}", (x-43, y+8), 0, .65, (255, 255, 255), 2, cv2.LINE_AA)
+
+
+def draw(frame, p, trial, hint, fps, elapsed_ms, board=None):
     panel = np.full((H, W, 3), (32, 24, 18), np.uint8)
+    if board is not None and trial is None:
+        board.paint(panel)
+        if p.state == "tracking" and p.button:
+            hint = "Dragging - open to drop" if p.dragging else f"Holding {p.button} - open to click"
     if isinstance(trial, Trial):
         cv2.circle(panel, pixel(TARGETS[trial.index]), trial.hit_radius_px, (50, 190, 255), 2)
     if isinstance(trial, (PinchTrial, PinchCalibration)) and p.state == "tracking":
         hint = trial.prompt
     color = (115, 236, 153) if p.state == "tracking" else (160, 160, 160)
     cv2.circle(panel, pixel(p.xy), 9, color, -1)
-    if p.pinch.state == "held":
+    if p.button:
         cv2.circle(panel, pixel(p.xy), 21, (80, 185, 255), 3)
     if isinstance(trial, (PinchTrial, PinchCalibration)) and p.blocker and p.distance is not None:
         hint += "   Check " + p.blocker
+    gesture = "dragging" if p.dragging else (p.button or p.pinch.state)
     speed = "Fine" if p.precision else "Normal"
     labels = [(26, f"{p.mode.upper()}   {p.state.upper()}    {fps:.1f} FPS   Camera + tracking {elapsed_ms:.1f} ms"),
-              (51, f"Pinch {p.pinch.state}  Ratio {p.distance or 0:.2f}/{p.cfg.pinch_ratio:.2f}   Dead zone {p.radius or 0:.3f}   Gain {p.cfg.sensitivity:.1f}  {speed}"),
+              (51, f"Pinch {gesture}  Ratio {p.distance or 0:.2f}/{p.cfg.pinch_ratio:.2f}   Dead zone {p.radius or 0:.3f}   Gain {p.cfg.sensitivity:.1f}  {speed}"),
               (H-54, hint), (H-30, "1 Tip   2 PIP   3 MCP   4 Palm   5 Weighted   M Cycle   +/- Gain   C Center   R Neutral"),
-              (H-9, "J Jitter    T Targets    K Calibrate pinch   P Pinch    Space Clutch   F Precision   Q Quit    |    Virtual only")]
+              (H-9, "D Reset cards   J Jitter   T Targets    K Calibrate pinch   P Pinch    Space Clutch   F Precision   Q Quit    |    Virtual only")]
     for y, label in labels:
         cv2.putText(panel, label, (15, y), cv2.FONT_HERSHEY_SIMPLEX, .53, (230, 235, 240), 1, cv2.LINE_AA)
     cam = np.zeros((H, 480, 3), np.uint8)
@@ -137,12 +200,13 @@ def run(args):
     summary = unique_path(args.results_dir, "hand_" + stamp, ".json")
     tracker = HybridTracker(camera_index=args.camera, enable_face=False, enable_hands=True, max_hands=1,
                             hand_edge_padding=not getattr(args, "no_edge_padding", False))
+    board = DragBoard()
     reports = []
     stats = {}
     trial = None
     clutch = False
     fps = 0.
-    hint = "Press J, T or P to start a test."
+    hint = board.message
     opened = False
     try:
         if not tracker.start():
@@ -152,7 +216,7 @@ def run(args):
         cv2.resizeWindow(TITLE, 1200, 450)
         with trace.open("x", newline="", encoding="utf8") as fh:
             writer = csv.writer(fh)
-            writer.writerow("seconds,mode,state,hand,raw_x,raw_y,filtered_x,filtered_y,x,y,palm_px,dead_zone,pinch_ratio,pinch_state,event,fps,processing_ms,gain,precision,test,threshold,depth_gap,blocker,prompt,loss_reason".split(","))
+            writer.writerow("seconds,mode,state,hand,raw_x,raw_y,filtered_x,filtered_y,x,y,palm_px,dead_zone,pinch_ratio,pinch_state,event,fps,processing_ms,gain,precision,test,threshold,depth_gap,blocker,prompt,loss_reason,button,dragging,action".split(","))
             start = prev = time.perf_counter()
             while True:
                 before = time.perf_counter()
@@ -173,6 +237,13 @@ def run(args):
                 totals["pinches"] += int(p.clicked)
                 totals["seconds"] += now - prev
                 prev = now
+                if trial is None:
+                    board.update(p)
+                    if p.action or p.state == "lost":
+                        hint = board.message
+                    if p.action:
+                        actions = totals.setdefault("actions", {})
+                        actions[p.action] = actions.get(p.action, 0) + 1
                 point = p.xy if active else None
                 name = type(trial).__name__ if trial else ""
                 writer.writerow([now-start, p.mode, p.state, p.side,
@@ -180,7 +251,7 @@ def run(args):
                                  *(p.filtered if p.filtered is not None else ("", "")),
                                  *p.xy, p.scale, p.radius, p.distance, p.pinch.state, int(p.clicked),
                                  fps, ms, p.cfg.sensitivity, p.precision, name, p.cfg.pinch_ratio, p.depth_gap, p.blocker,
-                                 getattr(trial, "prompt", ""), p.loss_reason])
+                                 getattr(trial, "prompt", ""), p.loss_reason, p.button, p.dragging, p.action])
                 if trial:
                     if isinstance(trial, PinchCalibration):
                         done = trial.sample(now, p)
@@ -211,19 +282,28 @@ def run(args):
                         trial = None
                 message = {"calibrating": "Hold your hand still to calibrate.", "lost": f"Tracking lost - {p.loss_reason}",
                            "clutch": "Frozen. Press Space to recalibrate."}.get(p.state, hint)
-                cv2.imshow(TITLE, draw(frame, p, trial, message, fps, ms))
+                cv2.imshow(TITLE, draw(frame, p, trial, message, fps, ms, board))
                 key = cv2.waitKey(1) & 255
                 if key == 27 or cv2.getWindowProperty(TITLE, cv2.WND_PROP_VISIBLE) < 1:
                     break
                 k = chr(key).lower()
                 if k == "q":
                     break
-                if k in ("j", "t", "p", "k") and active:
+                if k in "jtpk12345mrcf +-=d":
+                    board.cancel()
+                    p.cancel_gesture()
+                    if active:
+                        p.anchor = p.filtered.copy()
+                if k == "d":
+                    trial = None
+                    board = DragBoard()
+                    hint = board.message
+                elif k in ("j", "t", "p", "k") and active:
                     trial = {"j": JitterTest, "t": Trial, "p": PinchTrial, "k": PinchCalibration}[k](now)
                     hint = {"j": "Hold still for 10 seconds", "t": "Aim inside each ring", "p": "Follow the prompts", "k": "Calibrating pinch"}[k]
                 elif k in "12345mrcf +-=":
                     trial = None
-                    hint = "Press J, T or P to start a test."
+                    hint = board.message
                     clutch = not clutch if k == " " else False
                     if k == "f":
                         p.precision = not p.precision
@@ -237,6 +317,8 @@ def run(args):
                             p.cfg = replace(p.cfg, sensitivity=min(4., max(.1, gain)))
                         p.reset(center=k == "c")
     finally:
+        board.cancel()
+        p.cancel_gesture()
         tracker.stop()
         if opened:
             cv2.destroyAllWindows()

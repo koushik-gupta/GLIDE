@@ -1,4 +1,4 @@
-# Phase 2.5 · Hand tracking preview
+# Phase 2.6 · Hand tracking and virtual drag preview
 
 Close other camera sessions. In PowerShell from the repository root, use the Python 3.11 environment from the Bridge preview.
 
@@ -7,6 +7,17 @@ Close other camera sessions. In PowerShell from the repository root, use the Pyt
 ~~~
 
 For a new environment install dependencies with `python -m pip install -r ai/requirements-profile.txt`. This tool uses one mirrored webcam and one hand. No native engine, desktop cursor, real click or face inference is needed.
+
+## Virtual cards
+
+The preview starts with the pointer over card 1. Hold your hand still to calibrate, then open thumb, index and middle fingers until the panel shows ready.
+
+- Touch thumb to index and reopen to select a card. A confirmed pinch grabs the card at the current pointer offset.
+- Keep the pinch closed for at least 250 ms after confirmation. Move your hand about one fifth of a palm length to begin dragging. When the status shows dragging, move the card into the green area. Reopen to drop. Holding in place and releasing counts as one click.
+- Touch thumb to middle finger with the index extended and separate. Reopen to change the card colour. This simulates a right click.
+- Press D to reset the cards. Space, mode changes, clipped pinch landmarks or tracking loss cancel the grab and restore the original card position. Open your fingers before grabbing again.
+
+Pointing uses the selected landmark. During a drag, the reference switches to the filtered wrist, index base and middle finger base with weights 20%, 35% and 45%. The switch rebases movement so the cursor stays in place. The CSV records button, dragging and action. Session summaries count actions outside guided trials. P counts index pinch confirmations, including holds, separately from completed clicks. None of these gestures reach Windows.
 
 ## First session
 
@@ -37,7 +48,7 @@ Run `--help` for camera, gain, sensitivity, acceleration, smoothing and pinch se
 
 The adaptive One Euro filters smooth each landmark in image space. The speed estimate and cursor deltas use smoothed palm size. Neutral calibration estimates the 85th percentile of reference movement in palm units. The adaptive contribution is capped at 0.06. The controller limits travel per update and freezes on invalid geometry, stale frames or loss. A short interruption reanchors the next sample. A gap above 350 ms requires fresh calibration. Handedness and motion checks reduce swaps, but cannot uniquely identify two hands of the same side.
 
-The pinch detector uses approximate landmark depth, palm scale, index joint geometry and middle finger separation. It requires visible opening, at least two close samples spanning 60 ms and reopening before repeating. The distance uses half weight on estimated depth and separately rejects large depth gaps. The cursor freezes through closing and release to reduce movement during a pinch. Loss cancels pending events. The JSON pinch report includes minimum distance ratios, blocked frame counts and closing frames per prompt. Block counts can overlap natural movement before contact. They do not establish the cause of a miss by themselves. The trial does not send mouse commands.
+The pinch detector uses approximate landmark depth, palm scale, index joint geometry and middle finger separation. It requires visible opening, at least two close samples spanning 60 ms and reopening before repeating. The distance uses half weight on estimated depth and separately rejects large depth gaps. The cursor freezes during closing and release. A sustained left pinch with deliberate palm travel enables dragging. Loss cancels pending events. The JSON pinch report includes minimum distance ratios, blocked frame counts and closing frames per prompt. Block counts can overlap natural movement before contact. They do not establish the cause of a miss by themselves. The trial does not send mouse commands.
 
 Local CSV telemetry and JSON summaries are stored under `results/hand_tracking/`. The CSV logs camera pixel references, normalized cursor coordinates, state, scale, pinch and timings. Camera plus processing time includes image acquisition. No photos or video are saved. Run `python -m pytest ai/tests/test_hand_tracking.py -q` for synthetic tests.
 

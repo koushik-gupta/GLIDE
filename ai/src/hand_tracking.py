@@ -97,6 +97,13 @@ class HandPointer:
         self.last = None
         self.reset()
 
+    def cancel_gesture(self):
+        self.pinch = Pinch()
+        self.right = Pinch()
+        self.action = ""
+        self.button = None
+        self.dragging = False
+
     def reset(self, center=False):
         if center:
             self.xy = (.5, .5)
@@ -104,7 +111,7 @@ class HandPointer:
         self.samples = []
         self.filters = [OneEuroFilter2D(fc_min=1000 / (2 * math.pi * self.cfg.smoothing_ms))
                         for _ in range(21)]
-        self.pinch = Pinch()
+        self.cancel_gesture()
         self.points = self.raw = self.filtered = self.scale = self.side = None
         self.radius = self.distance = None
         self.clicked = False
@@ -112,12 +119,13 @@ class HandPointer:
     def lose(self, reason):
         self.loss_reason = reason
         self.state = "lost"
-        self.pinch = Pinch()
+        self.cancel_gesture()
         self.raw = self.filtered = self.points = self.distance = None
         self.samples.clear()
 
     def update(self, frame, now, clutch=False):
         self.clicked = False
+        self.action = ""
         self.loss_reason = ""
         self.blocker = "unavailable"
         self.depth_gap = None
@@ -150,7 +158,7 @@ class HandPointer:
         alpha = -math.expm1(-dt / .25)
         self.scale = scale if self.scale is None else self.scale + alpha * (scale - self.scale)
         if recovery:
-            self.pinch = Pinch()
+            self.cancel_gesture()
             self.samples.clear()
             for f in self.filters:
                 f.reset()
@@ -198,21 +206,72 @@ class HandPointer:
             self.blocker = "middle finger"
         else:
             self.blocker = ""
-        previous = self.pinch.state
-        if pinch_visible:
-            self.clicked = self.pinch.update(t, self.distance, not self.blocker, self.cfg.pinch_ratio)
-        else:
-            self.pinch = Pinch()
-        # Discard motion from curling and unfolding instead of replaying it.
-        if self.pinch.state in ("closing", "held") or previous in ("closing", "held"):
+        if not pinch_visible:
+            busy = self.button is not None
+            self.cancel_gesture()
+            if busy:
+                self.anchor = self.filtered.copy()
+                return
+        elif self._gesture(t, filtered, dt):
+            # Always rebase pointing while a gesture owns the cursor.
             self.anchor = self.filtered.copy()
             return
-        delta = (self.filtered - self.anchor) / self.scale
+        self._move(self.filtered, dt)
+
+    def _gesture(self, t, points, dt):
+        threshold = self.cfg.pinch_ratio
+        middle = (points[4] - points[12]) / self.scale
+        middle_gap = math.hypot(*middle[:2], .5 * middle[2])
+        # Only use anchors guaranteed visible by geometry(), including at the edge.
+        palm = np.average(points[[0, 5, 9], :2], axis=0, weights=[.2, .35, .45])
+        if self.button is None:
+            left = self.pinch.update(t, self.distance, not self.blocker, threshold)
+            clear = (self.distance > max(.60, 1.6 * threshold)
+                     and abs(middle[2]) <= .45 and middle_gap < .85 * self.distance)
+            right = self.right.update(t, middle_gap, clear, threshold)
+            if not (left or right):
+                return "closing" in (self.pinch.state, self.right.state)
+            self.button = "left" if left else "right"
+            self.clicked = left  # Keep the guided pinch trial counting closures.
+            self.pressed_at = t
+            self.grip_origin = palm
+            self.action = "press" if left else "right_press"
+            return True
+
+        # Lock the selected finger until a debounced open. No side switching.
+        left = self.button == "left"
+        detector = self.pinch if left else self.right
+        distance = self.distance if left else middle_gap
+        detector.update(t, distance, True, threshold)
+        if detector.state != "held":
+            result = "right_click"
+            if left:
+                result = "drop" if self.dragging else "left_click"
+            self.cancel_gesture()
+            if left:
+                self.pinch = detector  # Already observed a full opening.
+            self.action = result
+            return True
+        if not left or detector.since is not None or t - self.pressed_at < .25:
+            return True
+        if not self.dragging:
+            if math.dist(palm, self.grip_origin) < .18 * self.scale:
+                return True
+            self.dragging = True
+            self.drag_anchor = palm.copy()
+            self.action = "drag_start"
+        else:
+            self._move(palm, dt, drag=True)
+        return True
+
+    def _move(self, point, dt, drag=False):
+        anchor = self.drag_anchor if drag else self.anchor
+        delta = (point - anchor) / self.scale
         length = np.linalg.norm(delta)
         if length <= self.radius:
             return
         step = delta * (1 - self.radius / length)
-        self.anchor += step * self.scale
+        anchor += step * self.scale
         speed = np.linalg.norm(step) / dt
         gain = self.cfg.sensitivity * (1 + self.cfg.acceleration * min(1., speed / 3))
         if self.precision:

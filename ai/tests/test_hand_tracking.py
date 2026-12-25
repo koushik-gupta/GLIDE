@@ -1,5 +1,5 @@
 """Synthetic landmarks and a mocked webcam exercise the virtual hand lab."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -236,3 +236,71 @@ def test_padded_hand_coordinates():
     assert result.frame_w == 640
     assert result.hand_landmarks[6].x == pytest.approx((.9*742-51)/640)
     assert result.hand_landmarks[6].z == pytest.approx(-.1*742/640)
+
+
+def interact(p, board, i, gesture="open", dx=0, fps=15):
+    f = frame(i/fps, dx=dx, pinch=gesture=="left")
+    if gesture == "right":
+        f.hand_landmarks[4] = replace(f.hand_landmarks[12])
+        f.hand_landmarks[8].x -= .05
+    if gesture == "lost":
+        f.hand_landmarks = None
+    p.update(f, f.capture_t, clutch=gesture=="clutch")
+    board.update(p)
+    return p.action
+
+
+@pytest.mark.parametrize("fps", [15, 30, 60])
+def test_drag_card_then_release_once(fps):
+    p, board = HandPointer(), lab.DragBoard()
+    actions = []
+    for i in range(4*fps):
+        t = i/fps
+        before = p.xy
+        event = interact(p, board, i, "left" if 1 <= t < 3 else "open",
+                         min(90, max(0, (t-1.5)*90)), fps)
+        if event:
+            actions.append(event)
+        if event in ("press", "drag_start", "drop"):
+            assert p.xy == before
+    assert actions == ["press", "drag_start", "drop"]
+    assert board.centers[0][0] > 650
+    assert board.grab is None and p.button is None
+
+
+@pytest.mark.parametrize("gesture", ["lost", "clutch"])
+def test_drag_cancel_and_closed_reentry(gesture):
+    p, board = HandPointer(), lab.DragBoard()
+    original = board.centers[0]
+    for i in range(40):
+        interact(p, board, i, "open" if i < 15 else "left", max(0, i-21)*5)
+    assert p.dragging and board.centers[0] != original
+    assert not interact(p, board, 40, gesture)
+    assert board.centers[0] == original and board.grab is None and p.button is None
+    for i in range(41, 70):
+        assert not interact(p, board, i, "left", 90)
+
+
+@pytest.mark.parametrize("gesture,expected", [("left", "left_click"), ("right", "right_click")])
+def test_single_click_and_no_repeat(gesture, expected):
+    p, board = HandPointer(), lab.DragBoard()
+    actions = [interact(p, board, i, gesture if 15 <= i < 35 else "open")
+               for i in range(50)]
+    assert [a for a in actions if a] == ["press" if gesture == "left" else "right_press", expected]
+    assert board.selected == 0
+    assert board.colors[0] == int(gesture == "right")
+
+
+def test_short_left_click_and_clipped_drag_cancellation():
+    p, board = HandPointer(), lab.DragBoard()
+    events = [interact(p, board, i, "left" if 15 <= i < 18 else "open") for i in range(28)]
+    assert [event for event in events if event] == ["press", "left_click"]
+    for i in range(28, 52):
+        interact(p, board, i, "left", max(0, i-34)*5)
+    assert p.dragging
+    f = frame(52/15, dx=85, pinch=True)
+    f.hand_landmarks[4].x = 1.02
+    p.update(f, f.capture_t)
+    board.update(p)
+    assert p.state == "tracking" and not p.action and p.button is None
+    assert board.grab is None and board.centers[0] == (480, 270)
