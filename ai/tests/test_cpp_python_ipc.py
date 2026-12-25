@@ -765,7 +765,7 @@ def test_real_cpp_protocol_hardening_and_second_client_rejection():
 def test_real_cpp_safety_stress_burst_and_process_termination_during_drag():
     """
     Safety stress test:
-      - Sends 250 rapid pointer movements across concurrent threads
+      - Sends 240 rapid pointer movements across concurrent threads
       - Triggers pause mid-burst while a button is held
       - Verifies process termination during drag releases all held inputs
     """
@@ -776,6 +776,10 @@ def test_real_cpp_safety_stress_burst_and_process_termination_during_drag():
         assert client.connect(timeout=3.0) is True
         assert client.resume(wait=True) is True
         assert client.set_button(MouseButton.LEFT, True, wait=True) is True
+
+        # Establish a real drag before the burst. Pause may legitimately
+        # cancel every unacknowledged move regardless of producer scheduling.
+        assert client.move(.25, .5, display_id="primary", wait=True)
 
         def burst_writer(tid: int) -> None:
             for i in range(80):
@@ -802,16 +806,19 @@ def test_real_cpp_safety_stress_burst_and_process_termination_during_drag():
         assert client.set_button(MouseButton.LEFT, True, wait=True) is True
         assert host.dump_state()["buttons_down_count"] == 1
 
-        host.stop()
-        with open(host.state_file, "r", encoding="utf-8") as f:
-            pass
-        except_ok = True
-    except FileNotFoundError:
-        except_ok = True
+        # Read the final snapshot before stop() removes the state file.
+        # QUIT has no reply. Process exit is the shutdown acknowledgement.
+        assert host.proc is not None and host.proc.stdin is not None
+        host.proc.stdin.write("QUIT\n")
+        host.proc.stdin.flush()
+        assert host.proc.wait(timeout=5) == 0
+        final = host.dump_state()
+        assert final["buttons_down_count"] == 0
+        assert final["keys_down_count"] == 0
+        assert final["router_enabled"] is False
     finally:
         client.disconnect()
         host.stop()
-    assert except_ok
 
 
 
