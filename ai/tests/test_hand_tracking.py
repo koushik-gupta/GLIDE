@@ -80,7 +80,7 @@ def test_freeze_and_reacquisition(fault):
     elif fault == "tiny":
         bad.hand_landmarks = [bad.hand_landmarks[0]]*21
     elif fault == "border":
-        bad.hand_landmarks[8].x = 1.01
+        bad.hand_landmarks[6].x = 1.01
     p.update(bad, 1.2 if fault == "stale" else 1)
     assert p.state == "lost"
     drive(p, 19, dx=70)
@@ -136,7 +136,7 @@ def test_preview_lifecycle(tmp_path, monkeypatch):
     keys = iter([-1]*9 + [ord("j")] + [-1]*102 + list(map(ord, "m12345c+r  q")))
     monkeypatch.setattr(lab.cv2, "waitKey", lambda _: next(keys))
     lab.run(SimpleNamespace(mode="weighted", camera=0, results_dir=tmp_path, **asdict(Settings())))
-    factory.assert_called_once_with(camera_index=0, enable_face=False, enable_hands=True, max_hands=1)
+    factory.assert_called_once_with(camera_index=0, enable_face=False, enable_hands=True, max_hands=1, hand_edge_padding=True)
     tracker.stop.assert_called_once()
     report = json.loads(next(tmp_path.glob("*.json")).read_text())
     assert report["reports"][0]["rms_jitter_px"] == 0
@@ -195,3 +195,44 @@ def test_diagnostics_per_prompt():
     assert report[0]["blocked"] == {"depth": 1}
     assert report[0]["min_ratio"] == .22
     assert not report[1]["blocked"]
+
+
+@pytest.mark.parametrize("dx", [310, -247])
+def test_pip_keeps_moving_with_clipped_peripheral_fingers(dx):
+    p = HandPointer()
+    for i in range(20):
+        drive(p, i, dx=dx)
+    assert p.state == "tracking"
+    for i in range(20, 30):
+        drive(p, i, dx=dx, dy=-(i-20)*3)
+        assert p.state == "tracking"
+    assert p.xy[1] < .42
+
+
+def test_clipped_tip_cancels_pinch_but_pip_remains_valid():
+    p = HandPointer()
+    for i in range(20):
+        drive(p, i)
+    for i in range(20, 30):
+        f = frame(i/15, pinch=True)
+        f.hand_landmarks[8].x = 1.01
+        p.update(f, f.capture_t)
+        assert p.state == "tracking" and not p.clicked
+        assert p.pinch.state == "open to arm"
+    assert not any(drive(p, i, pinch=True) for i in range(30, 40))
+
+
+def test_padded_hand_coordinates():
+    from tracker import HybridTracker
+    tracker = HybridTracker.__new__(HybridTracker)
+    tracker.hand_edge_padding = True
+    tracker.face_mesh = None
+    tracker.hands = Mock()
+    lm = LandmarkPoint(.9, .4, -.1)
+    tracker.hands.process.return_value = SimpleNamespace(
+        multi_hand_landmarks=[SimpleNamespace(landmark=[lm]*21)], multi_handedness=None)
+    result = tracker.process_image(np.zeros((480, 640, 3), np.uint8))
+    assert tracker.hands.process.call_args.args[0].shape == (480, 742, 3)
+    assert result.frame_w == 640
+    assert result.hand_landmarks[6].x == pytest.approx((.9*742-51)/640)
+    assert result.hand_landmarks[6].z == pytest.approx(-.1*742/640)

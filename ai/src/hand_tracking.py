@@ -5,7 +5,7 @@ import math
 import numpy as np
 
 from gaze_mouse import OneEuroFilter2D, PALM_CENTROID_LM
-from gestures import hand_ok
+
 
 MODES = ("tip", "pip", "mcp", "palm", "weighted")
 
@@ -36,21 +36,31 @@ def reference(points, mode):
     return points[{"tip": 8, "pip": 6, "mcp": 5}[mode], :2]
 
 
-def geometry(frame):
+def geometry(frame, mode):
+    """Use visible control anchors even when peripheral fingers leave the frame."""
     lm = frame.hand_landmarks
-    if not frame.is_usable or not lm or len(lm) != 21:
-        return None
+    if not frame.is_usable:
+        return None, "camera frame unavailable"
+    if not lm or len(lm) != 21:
+        return None, "no hand detected"
     w, h = frame.frame_w, frame.frame_h
     pts = np.array([(p.x, p.y, p.z) for p in lm], dtype=float)
-    if not np.isfinite(pts).all() or np.any((pts[:, :2] < 0) | (pts[:, :2] > 1)):
-        return None
+    if not np.isfinite(pts).all() or np.any((pts[:, :2] < -.15) | (pts[:, :2] > 1.15)):
+        return None, "invalid landmarks"
+    visible = ((pts[:, :2] >= 0) & (pts[:, :2] <= 1)).all(axis=1)
+    required = {"tip": [8], "pip": [6], "mcp": [5], "weighted": [6, 7, 8],
+                "palm": list(PALM_CENTROID_LM)}[mode]
+    if not visible[required].all():
+        return None, "pointer landmark outside frame"
+    if not visible[[0, 5, 9]].all() or visible.sum() < 12:
+        return None, "insufficient palm visibility"
     pts *= (w, h, w)
     axial = math.dist(pts[0, :2], pts[9, :2])
     width = math.dist(pts[5, :2], pts[17, :2])
-    scale = .65 * axial + .35 * width
-    if min(axial, width) < 12 or not hand_ok(*reference(pts, "palm"), scale, w, h):
-        return None
-    return pts, scale
+    scale = .65 * axial + .35 * width if visible[17] else axial
+    if axial < 12 or (visible[17] and width < 12) or not .04*w <= scale <= .45*w:
+        return None, "invalid palm size"
+    return (pts, scale, bool(visible[[4, 5, 6, 8, 12]].all())), ""
 
 
 class Pinch:
@@ -99,7 +109,8 @@ class HandPointer:
         self.radius = self.distance = None
         self.clicked = False
 
-    def lose(self):
+    def lose(self, reason):
+        self.loss_reason = reason
         self.state = "lost"
         self.pinch = Pinch()
         self.raw = self.filtered = self.points = self.distance = None
@@ -107,6 +118,7 @@ class HandPointer:
 
     def update(self, frame, now, clutch=False):
         self.clicked = False
+        self.loss_reason = ""
         self.blocker = "unavailable"
         self.depth_gap = None
         if clutch:
@@ -116,22 +128,22 @@ class HandPointer:
             return
         t = frame.capture_t
         dt = 0 if self.last is None else t - self.last
-        data = geometry(frame)
+        data, reason = geometry(frame, self.mode)
         if data is None or not 0 <= now - t <= .15 or (self.last is not None and dt <= 0):
-            self.lose()
+            self.lose(reason or "stale or repeated frame")
             return
-        pts, scale = data
+        pts, scale, pinch_visible = data
         if self.side is not None and self.side != frame.hand_ness and dt <= .35:
-            self.lose()
+            self.lose("hand identity changed")
             return
         if dt > .35:
             self.reset()
         if self.scale is not None and not .6 < scale / self.scale < 1.6:
-            self.lose()
+            self.lose("palm scale jump")
             return
         raw = reference(pts, self.mode)
         if self.raw is not None and math.dist(raw, self.raw) > scale * max(.45, 8 * dt):
-            self.lose()
+            self.lose("pointer jump")
             return
         recovery = self.state == "lost" or dt > .16
         self.side, self.last, self.raw = frame.hand_ness, t, raw
@@ -176,7 +188,9 @@ class HandPointer:
         # with a visible segment on either side of its middle joint.
         a, b = filtered[5] - filtered[6], filtered[8] - filtered[6]
         lengths = np.linalg.norm(a), np.linalg.norm(b)
-        if self.depth_gap > .45:
+        if not pinch_visible:
+            self.blocker = "pinch landmarks outside frame"
+        elif self.depth_gap > .45:
             self.blocker = "depth"
         elif min(lengths) <= .07 * self.scale or a @ b >= .5 * math.prod(lengths):
             self.blocker = "index angle"
@@ -185,7 +199,10 @@ class HandPointer:
         else:
             self.blocker = ""
         previous = self.pinch.state
-        self.clicked = self.pinch.update(t, self.distance, not self.blocker, self.cfg.pinch_ratio)
+        if pinch_visible:
+            self.clicked = self.pinch.update(t, self.distance, not self.blocker, self.cfg.pinch_ratio)
+        else:
+            self.pinch = Pinch()
         # Discard motion from curling and unfolding instead of replaying it.
         if self.pinch.state in ("closing", "held") or previous in ("closing", "held"):
             self.anchor = self.filtered.copy()

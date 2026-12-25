@@ -90,6 +90,7 @@ class HybridTracker:
         enable_face: bool = True,
         enable_hands: bool = True,
         refine_landmarks: bool = True,
+        hand_edge_padding: bool = False,
     ) -> None:
         # Lazy imports — only needed when camera tracking is actually used
         import cv2 as _cv2
@@ -104,6 +105,7 @@ class HybridTracker:
         self.fps = int(fps)
         self.enable_face = bool(enable_face)
         self.enable_hands = bool(enable_hands)
+        self.hand_edge_padding = hand_edge_padding
 
         self.cap: Optional[Any] = None   # cv2.VideoCapture
         self._mp_hands = _mp.solutions.hands
@@ -179,14 +181,22 @@ class HybridTracker:
         hand_res = None
 
         if self.hands is not None:
-            hand_res = self.hands.process(frame_rgb)
+            # Give the hand model context around a crop near either side.
+            # Restore landmarks to the original mirrored frame below.
+            pad = round(.08 * w) if getattr(self, "hand_edge_padding", False) else 0
+            hand_image = frame_rgb
+            if pad:
+                hand_image = _cv2.copyMakeBorder(frame_rgb, 0, 0, pad, pad, _cv2.BORDER_REPLICATE)
+                hand_image.flags.writeable = False
+            hand_res = self.hands.process(hand_image)
+            factor = (w + 2 * pad) / w
             if hand_res.multi_hand_landmarks:
                 raw_hand = hand_res.multi_hand_landmarks[0]
                 hand_lms = [
                     LandmarkPoint(
-                        x=float(lm.x),
+                        x=float(lm.x) * factor - pad / w,
                         y=float(lm.y),
-                        z=float(getattr(lm, "z", 0.0)),
+                        z=float(getattr(lm, "z", 0.0)) * factor,
                         visibility=float(getattr(lm, "visibility", 1.0)),
                     )
                     for lm in raw_hand.landmark

@@ -34,6 +34,8 @@ class PinchCalibration:
         if elapsed >= 2:
             self.prompt = "PINCH thumb and index and hold. Keep middle finger away."
         if elapsed % 2 >= 1 and p.state == "tracking":
+            if p.blocker == "pinch landmarks outside frame":
+                return False
             if elapsed < 2:
                 self.opened.append(p.distance)
             elif not p.blocker:
@@ -133,7 +135,8 @@ def run(args):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     trace = unique_path(args.results_dir, "hand_" + stamp, ".csv")
     summary = unique_path(args.results_dir, "hand_" + stamp, ".json")
-    tracker = HybridTracker(camera_index=args.camera, enable_face=False, enable_hands=True, max_hands=1)
+    tracker = HybridTracker(camera_index=args.camera, enable_face=False, enable_hands=True, max_hands=1,
+                            hand_edge_padding=not getattr(args, "no_edge_padding", False))
     reports = []
     stats = {}
     trial = None
@@ -149,7 +152,7 @@ def run(args):
         cv2.resizeWindow(TITLE, 1200, 450)
         with trace.open("x", newline="", encoding="utf8") as fh:
             writer = csv.writer(fh)
-            writer.writerow("seconds,mode,state,hand,raw_x,raw_y,filtered_x,filtered_y,x,y,palm_px,dead_zone,pinch_ratio,pinch_state,event,fps,processing_ms,gain,precision,test,threshold,depth_gap,blocker,prompt".split(","))
+            writer.writerow("seconds,mode,state,hand,raw_x,raw_y,filtered_x,filtered_y,x,y,palm_px,dead_zone,pinch_ratio,pinch_state,event,fps,processing_ms,gain,precision,test,threshold,depth_gap,blocker,prompt,loss_reason".split(","))
             start = prev = time.perf_counter()
             while True:
                 before = time.perf_counter()
@@ -164,6 +167,9 @@ def run(args):
                 totals["frames"] += 1
                 totals["tracked"] += int(active)
                 totals["lost"] += int(p.state == "lost")
+                if p.loss_reason:
+                    reasons = totals.setdefault("loss_reasons", {})
+                    reasons[p.loss_reason] = reasons.get(p.loss_reason, 0) + 1
                 totals["pinches"] += int(p.clicked)
                 totals["seconds"] += now - prev
                 prev = now
@@ -174,7 +180,7 @@ def run(args):
                                  *(p.filtered if p.filtered is not None else ("", "")),
                                  *p.xy, p.scale, p.radius, p.distance, p.pinch.state, int(p.clicked),
                                  fps, ms, p.cfg.sensitivity, p.precision, name, p.cfg.pinch_ratio, p.depth_gap, p.blocker,
-                                 getattr(trial, "prompt", "")])
+                                 getattr(trial, "prompt", ""), p.loss_reason])
                 if trial:
                     if isinstance(trial, PinchCalibration):
                         done = trial.sample(now, p)
@@ -203,7 +209,7 @@ def run(args):
                         else:
                             hint = f"Exactly once {result['exactly_once_pct']}%   Unprompted {result['unprompted']}"
                         trial = None
-                message = {"calibrating": "Hold your hand still to calibrate.", "lost": "Tracking lost. Show your full hand.",
+                message = {"calibrating": "Hold your hand still to calibrate.", "lost": f"Tracking lost - {p.loss_reason}",
                            "clutch": "Frozen. Press Space to recalibrate."}.get(p.state, hint)
                 cv2.imshow(TITLE, draw(frame, p, trial, message, fps, ms))
                 key = cv2.waitKey(1) & 255
@@ -245,6 +251,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=MODES, default="pip")
+    parser.add_argument("--no-edge-padding", action="store_true", help="Compare with original camera crop")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--results-dir", type=Path, default=Path(__file__).resolve().parents[1] / "results/hand_tracking")
     for key, default in asdict(Settings()).items():
