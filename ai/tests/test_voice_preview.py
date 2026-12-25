@@ -144,3 +144,55 @@ def test_compare_same_audio_and_cleanup(monkeypatch):
     assert found == {"vosk": "click", "whisper": "click"}
     assert waveforms[0] is waveforms[1]
     assert closed == ["mic", "stt", "stt"]
+
+
+def test_report_distinguishes_slow_weak_incorrect_and_missing():
+    trial = preview.Trial(0, ["whisper"])
+    policy = CommandFilter("whisper")
+    for i, (text, delay, prob) in enumerate([
+            ("click", 1600, -.3), ("double click", 480, -1.2),
+            ("hold", 400, -.1), ("private conversation", 300, -.3)]):
+        start = i * preview.SLOT
+        end = start + 400
+        event = result(text, end + delay, avg_logprob=prob)
+        trial.record("whisper", start, policy.check(event, start, end))
+    report = trial.summary()["whisper"]
+    assert report["correct"] == 0
+    assert report["matched_before_filters"] == 2
+    assert report["median_decode_end_to_end_ms"] == 440
+    assert report["rejection_counts"] == {"stale": 1, "weak speech evidence": 1, "unknown": 1}
+    assert report["diagnostics"]["right click"][0]["candidate"] == "hold"
+    assert report["no_event"] == list(COMMANDS[4:])
+    assert "private conversation" not in json.dumps(report)
+
+
+def test_preview_uses_single_pass_without_changing_general_stt():
+    seen = []
+
+    class Model:
+        def transcribe(self, wave, **options):
+            seen.append(options)
+            return [], None
+
+    for short in (True, False):
+        provider = preview.FasterWhisperSttProvider(
+            preview.SttConfig(short_commands=short), model_instance=Model())
+        provider.transcribe(np.ones(512), 32)
+    assert seen[0]["temperature"] == 0.0
+    assert seen[0]["without_timestamps"]
+    assert not seen[0]["condition_on_previous_text"]
+    assert "temperature" not in seen[1]
+
+
+def test_vosk_default_cached_model_and_failure(monkeypatch):
+    from ai.src.voice.recognition.vosk_stt import DEFAULT_MODEL
+    module = SimpleNamespace(Model=lambda model_name: model_name, KaldiRecognizer=object)
+    monkeypatch.setitem(__import__("sys").modules, "vosk", module)
+    assert VoskProvider(None).model == DEFAULT_MODEL
+
+    def unavailable(model_name):
+        raise SystemExit(1)
+
+    module.Model = unavailable
+    with pytest.raises(RuntimeError, match="Vosk model unavailable"):
+        VoskProvider(None)

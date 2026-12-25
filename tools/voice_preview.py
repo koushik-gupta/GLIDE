@@ -13,6 +13,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ai/src"))
 from voice.commands import COMMANDS
+from voice.recognition.vosk_stt import DEFAULT_MODEL
 from voice.preview import GRACE, PROMPTS, SLOT, Trial, listen
 from voice.schemas import now_monotonic_ms as clock
 
@@ -20,8 +21,8 @@ from voice.schemas import now_monotonic_ms as clock
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("whisper", "vosk", "compare"), default="whisper")
-    parser.add_argument("--model", default="base.en", help="Whisper model name or local directory")
-    parser.add_argument("--vosk-model", type=Path)
+    parser.add_argument("--model", default="tiny.en", help="Whisper model name or local directory")
+    parser.add_argument("--vosk-model", type=Path, help="Local directory. Vosk downloads its small English model when omitted.")
     parser.add_argument("--device", type=int, help="PortAudio input index")
     parser.add_argument("--list-devices", action="store_true")
     args = parser.parse_args()
@@ -30,8 +31,6 @@ def main():
         print(sounddevice.query_devices())
         return
     args.engines = ("vosk", "whisper") if args.engine == "compare" else (args.engine,)
-    if "vosk" in args.engines and not args.vosk_model:
-        parser.error("Vosk requires --vosk-model PATH")
 
     import tkinter as tk
     root = tk.Tk()
@@ -45,7 +44,7 @@ def main():
         return widget
 
     label("GLIDE     /     VOICE PREVIEW     •     NO DESKTOP ACTIONS", 13, "#6ae9bd")
-    status = label("Loading models… First launch may download Whisper.")
+    status = label("Loading models… First launch may download selected models.")
     meter = label()
     prompt = label("Waiting for microphone", 19, "#ffd88a")
     outputs = {name: label(name.upper() + "   /   —", 13) for name in args.engines}
@@ -59,6 +58,7 @@ def main():
     stop = Event()
     events = Queue(maxsize=64)
     worker = Thread(target=listen, args=(args, stop, events), daemon=True)
+    microphone = ""
     ready = False
     trial = None
     samples = []
@@ -74,12 +74,18 @@ def main():
 
     def finish():
         scores = trial.summary()
-        report = dict(engines=scores, whisper_model=Path(args.model).name,
-                      vosk_model=args.vosk_model.name if args.vosk_model else None,
+        report = dict(engines=scores, input_device=microphone, device_index=args.device,
+                      whisper_model=Path(args.model).name if "whisper" in args.engines else None,
+                      vosk_model=(args.vosk_model.name if args.vosk_model else DEFAULT_MODEL)
+                      if "vosk" in args.engines else None,
                       mean_process_cpu_pct=round(mean(x for x, _ in samples), 1) if samples else None,
                       peak_sampled_rss_mb=max((y for _, y in samples), default=None))
-        print(json.dumps(report), flush=True)
-        lines = [f"{name}   {r['correct']}/{len(COMMANDS)} correct    "
+        # Keep terminal output shareable. Full per-prompt timing is in the file.
+        compact = {name: {k: v for k, v in score.items() if k not in
+                          ("diagnostics", "rejected", "accepted_by_prompt")}
+                   for name, score in scores.items()}
+        print(json.dumps({**report, "engines": compact}), flush=True)
+        lines = [f"{name}   {r['correct']}/{len(COMMANDS)} correct    {r['matched_before_filters']} matched before filters\n"
                  f"{r['false_activations']} false activations    "
                  f"median {r['median_latency_ms'] if r['median_latency_ms'] is not None else '—'} ms"
                  for name, r in scores.items()]
@@ -95,13 +101,14 @@ def main():
         summary.configure(text="\n".join(lines))
 
     def poll():
-        nonlocal ready, trial, sampled, speech
+        nonlocal ready, trial, sampled, speech, microphone
         while True:
             try:
                 kind, *data = events.get_nowait()
             except Empty:
                 break
             if kind == "ready":
+                microphone = data[0]
                 ready = True
                 status.configure(text=f"Listening   /   {data[0]}")
                 prompt.configure(text="Try a command or press T")

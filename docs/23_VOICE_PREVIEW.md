@@ -11,7 +11,7 @@ From the repository root with the existing Python 3.11 environment, run
 .\.venv\Scripts\python.exe tools/voice_preview.py
 ~~~
 
-The first launch downloads Faster-Whisper base.en. No key is required. For a fully offline launch pass --model with the path to a previously downloaded CTranslate2 Whisper model directory. Try --model tiny.en for lower processing cost. If the microphone fails, check Windows microphone access for desktop apps. Run with --list-devices then select an input with --device INDEX. Capture requires mono 16 kHz. The preview uses Tk from the standard Windows Python installer.
+The first launch downloads Faster-Whisper tiny.en. No key is required. For a fully offline launch pass --model with the path to a previously downloaded CTranslate2 Whisper model directory. Try --model base.en to retest the previous model. The preview now uses a single deterministic decoding pass, a fixed prompt listing all commands and no timestamp tokens. The prompt is independent of the trial target. If the microphone fails, check Windows microphone access for desktop apps. Run with --list-devices then select an input with --device INDEX. Capture requires mono 16 kHz. The preview uses Tk from the standard Windows Python installer.
 
 ## Try the commands
 
@@ -21,7 +21,16 @@ Press T to start a one-minute trial. Speak each command once near the start of i
 
 ## Optional Vosk comparison
 
-Install the optional provider and extract a small English model from [Vosk models](https://alphacephei.com/vosk/models) outside the repository. Supply the folder containing am/final.mdl. For example, if the extracted folder is named vosk-model-small-en-us-0.15 in Downloads, run
+For a quick comparison use the following commands. The Vosk package fetches and caches its small English model on first use. No API key is needed.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install vosk==0.3.45
+.\.venv\Scripts\python.exe tools/voice_preview.py --engine compare
+~~~
+
+Verify the displayed microphone before pressing T. The terminal includes the device name, rejection counts, slots without a result and matches before filtering. A pre-filter match means exactly one recognized command candidate in the slot matching the prompt, even if rejected for timing or confidence. Only accepted predictions count towards accuracy. The JSON diagnostics show command candidates, confidence evidence and timings by prompt without storing arbitrary speech. The median across decoded results includes rejections. Busy and overlong events skipped before decoding have no latency. A grammar or prompt can bias results toward commands, so always run the negative prompts.
+
+For manual setup, install the optional provider and extract a small English model from [Vosk models](https://alphacephei.com/vosk/models) outside the repository. Supply the folder containing am/final.mdl. For example, if the extracted folder is named vosk-model-small-en-us-0.15 in Downloads, run
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install vosk==0.3.45

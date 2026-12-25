@@ -10,14 +10,20 @@ from ..schemas import SttMetrics, now_monotonic_ms
 from .base import SttProvider, SttResult, normalize_transcript
 
 
+DEFAULT_MODEL = "vosk-model-small-en-us-0.15"
+
+
 class VoskProvider(SttProvider):
     def __init__(self, directory):
-        if not directory or not (Path(directory) / "am/final.mdl").is_file():
+        if directory is not None and not (Path(directory) / "am/final.mdl").is_file():
             raise ValueError("Pass --vosk-model pointing to the extracted small English model folder")
         from vosk import KaldiRecognizer, Model
-        self.model = Model(str(directory))
+        try:
+            self.model = Model(str(directory)) if directory else Model(model_name=DEFAULT_MODEL)
+        except SystemExit as exc:
+            raise RuntimeError("Vosk model unavailable. Supply --vosk-model PATH.") from exc
         self.decoder = KaldiRecognizer
-        self.grammar = json.dumps([*VOCABULARY, "[unk]"])
+        self.grammar = json.dumps([*VOCABULARY, "no", "not", "do not", "never", "[unk]"])
 
     def transcribe(self, audio_samples_16k, audio_duration_ms):
         start = time.perf_counter()

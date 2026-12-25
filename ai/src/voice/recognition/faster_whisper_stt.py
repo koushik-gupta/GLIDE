@@ -25,8 +25,14 @@ class FasterWhisperSttProvider(SttProvider):
         wave=np.asarray(audio_samples_16k,dtype=np.float32).reshape(-1)
         if wave.size==0: raise ValueError("audio waveform is empty")
         started=time.perf_counter()
+        # The general transcription fallback retries uncertain clips at multiple
+        # temperatures. Give each preview command a single deterministic pass.
+        options = {}
+        if self._cfg.short_commands:
+            options = dict(temperature=0.0, without_timestamps=True,
+                           condition_on_previous_text=False, max_new_tokens=32)
         segments,info=self._model.transcribe(wave,language=self._cfg.language,beam_size=max(1,self._cfg.beam_size),
-            initial_prompt=self._cfg.initial_prompt,vad_filter=False)
+            initial_prompt=self._cfg.initial_prompt,vad_filter=False, **options)
         segs=list(segments); raw=" ".join(str(s.text).strip() for s in segs).strip()
         probs=[float(getattr(s,"avg_logprob",0.0)) for s in segs]
         no_speech=[float(getattr(s,"no_speech_prob",0.0)) for s in segs]

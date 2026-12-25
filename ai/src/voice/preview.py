@@ -1,4 +1,5 @@
 """Preview-only microphone pipeline and scoring. No input backend."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from queue import Full
@@ -35,7 +36,19 @@ class Trial:
             hits = sum(got == [expected] for got, expected in zip(accepted, COMMANDS))
             latencies = [d.latency_ms for slot in slots for d in slot if d.command]
             inference = [d.inference_ms for slot in slots for d in slot if d.inference_ms >= 0]
+            decoded = [d.latency_ms for slot in slots for d in slot if d.inference_ms >= 0]
+            candidates = [[d.candidate for d in slot if d.candidate] for slot in slots]
             report[engine] = dict(
+                matched_before_filters=sum(got == [expected] for got, expected
+                                           in zip(candidates, COMMANDS)),
+                no_event=[key for key, slot in zip(COMMANDS, slots) if not slot],
+                rejection_counts=dict(Counter(d.reason for slot in slots for d in slot if d.reason)),
+                median_decode_end_to_end_ms=median(decoded) if decoded else None,
+                diagnostics={key: [dict(candidate=d.candidate, reason=d.reason,
+                                        latency_ms=d.latency_ms if d.inference_ms >= 0 else None,
+                                        inference_ms=d.inference_ms if d.inference_ms >= 0 else None,
+                                        evidence=d.evidence, speech_ms=d.speech_ms)
+                                   for d in slot] for key, slot in zip(PROMPTS, slots)},
                 correct=hits, prompts=len(COMMANDS), accuracy_pct=round(100*hits/len(COMMANDS), 1),
                 negative_prompts=len(slots)-len(COMMANDS),
                 false_activations=sum(map(len, accepted[len(COMMANDS):])),
@@ -70,7 +83,8 @@ def listen(args, stop, events):
                     provider = VoskProvider(args.vosk_model)
                 else:
                     provider = FasterWhisperSttProvider(SttConfig(
-                        model_name=args.model, cpu_threads=2, initial_prompt=""))
+                        model_name=args.model, cpu_threads=2, short_commands=True,
+                        initial_prompt="Computer voice commands. " + ". ".join(COMMANDS) + "."))
                 providers[name] = provider
                 stack.callback(provider.close)
             filters = {name: CommandFilter(name) for name in providers}
@@ -124,7 +138,7 @@ def listen(args, stop, events):
                 for name, provider in providers.items():
                     if blocked or name in pending:
                         reason = "too long" if blocked else "busy"
-                        send("result", name, start, "", Decision("", reason, 0, -1))
+                        send("result", name, start, "", Decision("", reason, 0, -1, speech_ms=end-start))
                     else:
                         pending[name] = pool.submit(decode, name, provider, utterance)
     except Exception as exc:

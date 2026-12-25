@@ -16,6 +16,8 @@ class Decision:
     latency_ms: int
     inference_ms: float
     evidence: str = ""
+    candidate: str = ""
+    speech_ms: int = 0
 
 
 class CommandFilter:
@@ -50,4 +52,5 @@ class CommandFilter:
         self.last_end = max(self.last_end, end)
         evidence = (f"min word {m.min_token_prob:.2f}" if self.engine == "vosk" else
                     f"logP {m.avg_logprob:.2f}   silence {m.no_speech_prob:.2f}")
-        return Decision("" if reason else command, reason, latency, round(m.inference_latency_ms, 2), evidence)
+        return Decision("" if reason else command, reason, latency, round(m.inference_latency_ms, 2),
+                        evidence, command or "", end - start)

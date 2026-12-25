@@ -20,6 +20,7 @@ class SttConfig:
     beam_size:int=1
     language:str="en"
     model_dir:Optional[str]=None
+    short_commands:bool=False
     initial_prompt:str="GLIDE voice commands: click, pause, resume, scroll, stop, cancel"
 
 @dataclass(frozen=True)
