@@ -102,7 +102,7 @@ def test_muted_capture_is_healthy_even_without_callback_activity():
 def test_callback_health_uses_stream_start_until_first_frame(monkeypatch):
     import ai.src.voice.audio.capture as module
     monkeypatch.setattr(module, "now_monotonic_ms", lambda: 1000)
-    capture = _capture(callback_stall_ms=100)
+    capture = _capture(callback_startup_timeout_ms=100)
     class FakeStream:
         device = "fake"
         def start(self): pass
@@ -111,13 +111,19 @@ def test_callback_health_uses_stream_start_until_first_frame(monkeypatch):
     class FakeSoundDevice:
         @staticmethod
         def InputStream(**kwargs):
+            assert kwargs["device"] == 3
             return FakeStream()
         @staticmethod
-        def query_devices(*_args):
+        def query_devices(device=None, kind=None):
+            assert kind == "input"
+            if device is None:
+                return {"index": 3}
+            assert device == 3
             return {"name": "Fake input"}
     import sys
     monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice)
     assert capture.start()
+    assert capture.check_callback_health(now_ms=1100) == (True, "")
     healthy, message = capture.check_callback_health(now_ms=1101)
     assert not healthy and "101 ms" in message
     capture.stop()

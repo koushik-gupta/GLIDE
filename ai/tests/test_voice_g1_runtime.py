@@ -144,7 +144,12 @@ def test_callback_health_detects_stream_with_no_first_frame(monkeypatch):
 
     class FakeSoundDevice:
         @staticmethod
+        def query_devices(device=None, kind=None):
+            return {"index": 4, "name": "Fake input"}
+
+        @staticmethod
         def InputStream(**_kwargs):
+            assert _kwargs["device"] == 4
             return FakeStream()
 
     monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice)
@@ -152,12 +157,13 @@ def test_callback_health_detects_stream_with_no_first_frame(monkeypatch):
     monkeypatch.setattr(capture_module, "now_monotonic_ms", lambda: clock["now"])
     capture = AudioCapture(AudioCaptureConfig(callback_stall_ms=500), start_stream=False)
     assert capture.start()
-    clock["now"] = 1601
+    assert capture.check_callback_health(now_ms=6000) == (True, "")
+    clock["now"] = 6001
 
     healthy, message = capture.check_callback_health()
 
     assert healthy is False
-    assert message == "Audio callback stalled for 601 ms"
+    assert message == "Audio callback did not start within 5001 ms"
     capture.stop()
 
 
@@ -265,7 +271,12 @@ def test_stalled_stream_can_be_closed_and_reopened_without_changing_mute_prefere
 
     class FakeSoundDevice:
         @staticmethod
+        def query_devices(device=None, kind=None):
+            return {"index": 4, "name": "Fake input"}
+
+        @staticmethod
         def InputStream(**_kwargs):
+            assert _kwargs["device"] == 4
             stream = FakeStream()
             streams.append(stream)
             return stream
