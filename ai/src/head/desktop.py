@@ -6,6 +6,8 @@ from .motion import Pointer, Settings
 
 
 class DesktopBridge:
+    source = "bridge"
+
     def __init__(self, client, settings=Settings(smoothing_ms=110, dead_zone=.65)):
         self.client = client
         self.pointer = Pointer("bridge", settings)
@@ -34,15 +36,16 @@ class DesktopBridge:
         self.status = "paused"
 
     def _move(self, xy):
-        if not self.client.move(*xy, display_id="primary", source=f"bridge-{self.epoch}",
+        if not self.client.move(*xy, display_id="primary", source=f"{self.source}-{self.epoch}",
                                 wait=True, timeout=.35):
             self._rejected()
             return False
         self.sent = xy
         return True
 
-    def step(self, pose, *, center=False):
-        info = self.health()
+    def _prepare(self, center, info=None):
+        if info is None:
+            info = self.health()
         changed = info["bridge_epoch"] != self.epoch
         self.epoch = info["bridge_epoch"]
         if not info["bridge_active"]:
@@ -70,6 +73,11 @@ class DesktopBridge:
                 self._anchor((.5, .5))
             return
 
+        return True
+
+    def step(self, pose, *, center=False):
+        if not self._prepare(center):
+            return
         point = self.pointer.update(pose, time.perf_counter())
         self.status = self.pointer.state
         if self.status == "tracking" and point != self.sent:

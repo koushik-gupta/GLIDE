@@ -18,7 +18,12 @@ class BridgeGate {
         while (!state.compare_exchange_weak(old, ((old | 3ULL) + 1) | flags)) {}
     }
 
+    bool hand = false, buttons = false;
+
 public:
+    void enable_hand_mode(bool allow_buttons) noexcept { hand = true; buttons = allow_buttons; }
+    bool hand_mode() const noexcept { return hand; }
+    uint64_t epoch() const noexcept { return state.load(); }
     void pause() noexcept { transition(0); }
     void toggle() noexcept { transition(enabled() ? 0 : active); }
     bool enabled() const noexcept { return (state.load() & active) != 0; }
@@ -29,6 +34,8 @@ public:
     std::string health_fields() const {
         const auto snapshot = state.load();
         return ",\"bridge_epoch\":" + std::to_string(snapshot)
+            + ",\"hand_buttons\":" + (buttons ? "true" : "false")
+            + ",\"hand_mode\":" + (hand ? "true" : "false")
             + ",\"bridge_active\":" + ((snapshot & active) ? "true" : "false")
             + ",\"bridge_center\":" + ((snapshot & center) ? "true" : "false");
     }
@@ -39,7 +46,13 @@ public:
             case Type::PointerMove: {
                 const auto snapshot = state.load();
                 return (snapshot & active) && env.pointer_move.display_id == "primary"
-                    && env.pointer_move.source == "bridge-" + std::to_string(snapshot);
+                    && env.pointer_move.source == (hand ? "hand-" : "bridge-") + std::to_string(snapshot);
+            }
+            case Type::ButtonSet: {
+                const auto snapshot = state.load();
+                return buttons && (snapshot & active)
+                    && (env.button_set.button == "left" || env.button_set.button == "right")
+                    && env.button_set.source == "hand-" + std::to_string(snapshot);
             }
             case Type::Heartbeat:
             case Type::HealthStatus:

@@ -1902,9 +1902,10 @@ class InputClient:
         *,
         wait: bool = True,
         timeout: Optional[float] = None,
+        source: Optional[str] = None,
     ) -> bool:
         """Press or release a mouse button. Never dropped by pointer coalescing."""
-        return self._send_button(button.value, bool(down), wait=wait, timeout=timeout)
+        return self._send_button(button.value, bool(down), wait=wait, timeout=timeout, source=source)
 
     def click(self, button: MouseButton = MouseButton.LEFT) -> bool:
         """Atomic click: press then release."""
@@ -2311,6 +2312,7 @@ class InputClient:
         *,
         wait: bool = True,
         timeout: Optional[float] = None,
+        source: Optional[str] = None,
     ) -> bool:
         """
         Requirement §2 Problem C:
@@ -2328,9 +2330,12 @@ class InputClient:
                     else:
                         self._buttons_down.discard(button_str)
 
+        payload = {"button": button_str, "down": is_down}
+        if source is not None:
+            payload["source"] = source
         rec = self.send_command(
             "button.set",
-            {"button": button_str, "down": is_down},
+            payload,
             critical=True,
             emergency_release=(not is_down),
             wait=wait,

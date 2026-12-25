@@ -141,6 +141,10 @@ private:
     static int64_t now_ms() noexcept;
 
     IpcServerCallbacks   m_callbacks;
+    // Accessed only by the IPC thread. Heartbeats do not renew camera liveness.
+    void check_hand_hold();
+    uint64_t m_hand_epoch = 0;
+    int64_t m_last_frame_ms = 0;
     BridgeGate*          m_bridge = nullptr;
     InputRouter*         m_bound_router = nullptr;
     std::string          m_endpoint;

@@ -70,12 +70,18 @@ int main(int argc, char* argv[]) {
     std::string custom_endpoint;
     bool allow_xwayland = false;
     bool bridge_only = false;
+    bool hand_only = false;
+    bool hand_buttons = false;
     unsigned long parent_pid = 0;
     int64_t watchdog_ms = gestureflow::pipeline::IpcServer::DEFAULT_WATCHDOG_MS;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
             custom_endpoint = argv[++i];
+        } else if (std::strcmp(argv[i], "--enable-hand-buttons") == 0) {
+            hand_buttons = true;
+        } else if (std::strcmp(argv[i], "--hand-only") == 0) {
+            bridge_only = hand_only = true;
         } else if (std::strcmp(argv[i], "--bridge-only") == 0) {
             bridge_only = true;
         } else if (std::strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) {
@@ -138,6 +144,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "Bridge startup refused. Check engine, global shortcuts and mouse hook.\n";
             return 1;
         }
+        if (hand_only) bridge_gate.enable_hand_mode(hand_buttons);
         ipc_server.restrict_to_bridge(bridge_gate);
     }
 #else
@@ -200,7 +207,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
         }
-        if (bridge_only && bridge_gate.enabled() &&
+        if (bridge_only && !hand_only && bridge_gate.enabled() &&
             ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
               GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1) |
               GetAsyncKeyState(VK_XBUTTON2)) & 0x8000)) bridge_gate.pause();

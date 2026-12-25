@@ -141,6 +141,8 @@ int main(int argc, char* argv[]) {
     FakeBackend::Config cfg;
     bool multi_display = false;
     bool bridge_only = false;
+    bool hand_only = false;
+    bool hand_buttons = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
@@ -159,6 +161,10 @@ int main(int argc, char* argv[]) {
             cfg.fail_scroll = true;
         } else if (std::strcmp(argv[i], "--fail-key") == 0) {
             cfg.fail_key_action = true;
+        } else if (std::strcmp(argv[i], "--enable-hand-buttons") == 0) {
+            hand_buttons = true;
+        } else if (std::strcmp(argv[i], "--hand-only") == 0) {
+            bridge_only = hand_only = true;
         } else if (std::strcmp(argv[i], "--bridge-only") == 0) {
             bridge_only = true;
         } else if (std::strcmp(argv[i], "--multi-display") == 0) {
@@ -188,6 +194,7 @@ int main(int argc, char* argv[]) {
     IpcServer server(router, custom_endpoint, []() {
         g_host_running.store(false);
     });
+    if (hand_only) gate.enable_hand_mode(hand_buttons);
     if (bridge_only) server.restrict_to_bridge(gate);
     server.set_watchdog_timeout_ms(watchdog_ms);
 

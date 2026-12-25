@@ -304,3 +304,44 @@ def test_short_left_click_and_clipped_drag_cancellation():
     board.update(p)
     assert p.state == "tracking" and not p.action and p.button is None
     assert board.grab is None and board.centers[0] == (480, 270)
+
+
+@pytest.mark.parametrize("gesture,end,expected", [
+    ("left", "open", "left"), ("right", "open", "right"),
+    ("left", "lost", "left"), ("left", "center", "left"),
+    ("left", "pause", "left"), ("tap", "open", "left"),
+    ("disabled", "open", None)])
+def test_desktop_gesture_sequence(monkeypatch, gesture, end, expected):
+    import hand_desktop_controller as native
+    from input_client import CursorInfo
+    client = Mock()
+    client.paused = False
+    client.query_cursor.return_value = CursorInfo(ok=True, fresh=True)
+    client.query_health.return_value = dict(backend_ready=True, bridge_epoch=5,
+        bridge_active=True, bridge_center=False, hand_mode=True, hand_buttons=bool(expected))
+    controller = native.DesktopHand(client, clicks=bool(expected))
+    clock = [0.]
+    monkeypatch.setattr(native, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    for i in range(54):
+        clock[0] = i/15
+        closed = 15 <= i < (18 if gesture == "tap" else 40)
+        dx = min(90, max(0, i-21)*5) if gesture in ("left", "disabled") else 0
+        f = frame(clock[0], dx=dx, pinch=closed and gesture != "right")
+        if gesture == "right" and closed:
+            f.hand_landmarks[4] = replace(f.hand_landmarks[12])
+            f.hand_landmarks[8].x -= .05
+        if i == 39 and gesture == "left":
+            assert controller.down and controller.status == "dragging"
+            assert client.move.called
+        if i >= 40 and end == "lost":
+            f.hand_landmarks = None
+        if i == 40 and end == "pause":
+            client.query_health.return_value.update(bridge_epoch=8, bridge_active=False)
+        controller.step(f, center=i == 40 and end == "center")
+    assert not controller.down
+    if expected:
+        client.set_button.assert_called_once_with(native.MouseButton(expected), True,
+                                                  source="hand-5", timeout=.35)
+        client.release_all.assert_called_once()
+    else:
+        client.set_button.assert_not_called()

@@ -841,6 +841,7 @@ void IpcServer::listen_loop() {
         bool watchdog_fired = false;
 
         while (m_running.load()) {
+            check_hand_hold();
             DWORD avail = 0;
             if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
                 break; // Client disconnected or broken pipe
@@ -938,6 +939,7 @@ void IpcServer::listen_loop() {
         bool watchdog_fired = false;
 
         while (m_running.load()) {
+            check_hand_hold();
             if (m_bound_router) {
                 const auto hk = m_bound_router->poll_emergency_hotkey();
                 if (hk == platform::EmergencyHotkeyAction::EmergencyStop && handshake_done) {
@@ -1083,6 +1085,19 @@ bool IpcServer::handle_client_data(
     return true;
 }
 
+void IpcServer::check_hand_hold() {
+    if (!m_bridge || !m_bridge->hand_mode() || !m_bound_router || !m_hand_epoch) return;
+    if (m_bridge->epoch() == m_hand_epoch) {
+        if (now_ms() - m_last_frame_ms <= 450) return;
+        m_bridge->pause();
+    }
+    if (m_bound_router->route_release_all("").is_error()) {
+        m_bridge->pause();
+        m_bound_router->emergency_stop("Hand release failed");
+    }
+    m_hand_epoch = 0;
+}
+
 bool IpcServer::process_single_line(
     const std::string& line,
     bool&              handshake_done,
@@ -1209,12 +1224,24 @@ bool IpcServer::process_single_line(
 
     // 5. Dispatch message and propagate structured outcome
     DispatchOutcome outcome;
+    check_hand_hold();
+    const auto epoch = m_bridge ? m_bridge->epoch() : 0;
     if (m_bridge && !m_bridge->allows(env)) {
         outcome.status = platform::ResultStatus::PERMISSION_DENIED;
         outcome.message = "Bridge control paused, stale or unsupported command";
     } else if (m_callbacks.on_message) {
         try {
             outcome = m_callbacks.on_message(env);
+            if (m_bridge && m_bridge->hand_mode() && outcome.status == platform::ResultStatus::SUCCESS) {
+                using Type = protocol::MessageType;
+                if (env.type == Type::HealthStatus) m_last_frame_ms = now_ms();
+                if (env.type == Type::ButtonSet && env.button_set.down) {
+                    m_hand_epoch = epoch;
+                    m_last_frame_ms = now_ms();
+                }
+                if (!m_bound_router->held_buttons_count()) m_hand_epoch = 0;
+                check_hand_hold();
+            }
             if (m_bridge && env.type == protocol::MessageType::HealthStatus
                     && !outcome.custom_payload_json.empty()) {
                 outcome.custom_payload_json.insert(outcome.custom_payload_json.size() - 1,

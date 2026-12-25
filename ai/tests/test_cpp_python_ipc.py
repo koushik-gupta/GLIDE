@@ -1047,3 +1047,42 @@ def test_bridge_only_native_gate_and_controller():
     finally:
         client.disconnect()
         host.stop()
+
+
+@pytest.mark.parametrize("buttons", [False, True])
+def test_hand_gate_button_permissions_override_and_camera_stall(buttons):
+    args = ["--hand-only"] + (["--enable-hand-buttons"] if buttons else [])
+    host = CppTestHostProcess(extra_args=args)
+    client = InputClient(endpoint=host.start(), heartbeat_interval=.1)
+    try:
+        assert client.connect(timeout=3)
+        host.command("BRIDGE_TOGGLE")
+        health = client.query_health()
+        assert health["hand_mode"] and health["hand_buttons"] is buttons
+        source = f"hand-{health['bridge_epoch']}"
+        assert client.resume()
+        assert client.move(.4, .6, source=source)
+        assert not client.set_button(MouseButton.MIDDLE, True, source=source)
+        assert not client.set_button(MouseButton.LEFT, True, source="hand-0")
+        assert not client.scroll(0., 1.)
+        if not buttons:
+            assert not client.set_button(MouseButton.LEFT, True, source=source)
+            return
+        assert client.set_button(MouseButton.RIGHT, True, source=source)
+        assert client.release_all()
+        assert client.set_button(MouseButton.LEFT, True, source=source)
+        assert client.move(.6, .7, source=source)
+        assert host.dump_state()["buttons_down_count"] == 1
+        host.command("BRIDGE_MOUSE")
+        time.sleep(.2)
+        assert host.dump_state()["buttons_down_count"] == 0
+        assert not client.set_button(MouseButton.LEFT, True, source=source)
+        host.command("BRIDGE_TOGGLE")
+        source = "hand-" + str(client.query_health()["bridge_epoch"])
+        assert client.set_button(MouseButton.LEFT, True, source=source)
+        time.sleep(.8)  # IPC heartbeats continue without camera frames.
+        assert host.dump_state()["buttons_down_count"] == 0
+        assert not client.query_health()["bridge_active"]
+    finally:
+        client.disconnect()
+        host.stop()

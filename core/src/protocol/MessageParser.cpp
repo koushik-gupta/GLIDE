@@ -796,6 +796,10 @@ ParseResult parse_message(const std::string& json) {
                     return result;
                 }
 
+                if (p_obj.count("source") && !get_strict_string(p_obj, "source", env.button_set.source)) {
+                    result.error = "button.set: invalid source";
+                    return result;
+                }
                 if (!get_strict_bool(p_obj, "down", env.button_set.down)) {
                     result.error = "button.set: missing or non-boolean 'down' field";
                     return result;

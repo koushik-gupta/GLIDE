@@ -75,6 +75,7 @@ struct ButtonSetPayload {
     std::string           button;   // "left", "right", "middle"
     platform::MouseButton parsed_button = platform::MouseButton::Left;
     bool                  down          = false;
+    std::string           source;
 };
 
 struct ScrollPayload {
