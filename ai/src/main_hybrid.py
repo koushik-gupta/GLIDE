@@ -321,7 +321,19 @@ class IpcMouseAdapter:
 
     def press_at(self, button: str, x_px: float, y_px: float) -> Tuple[int, int]:
         """Move to (x_px, y_px) and press button down; records truthful outcome in last_button_ok (D5)."""
-        pos = self.move_to(x_px, y_px)
+        # Continuous moves can coalesce. A click must wait for its own
+        # position acknowledgement or it could land on the previous target.
+        self.last_button_ok = False
+        if not (math.isfinite(x_px) and math.isfinite(y_px)):
+            return (self._cur_x_px, self._cur_y_px)
+        resolved = self._resolve_display_and_normalized(x_px, y_px)
+        if resolved is None:
+            return (self._cur_x_px, self._cur_y_px)
+        display, nx, ny, ix, iy = resolved
+        if not self._client.move(nx, ny, display_id=display, wait=True):
+            return (self._cur_x_px, self._cur_y_px)
+        self._cur_x_px, self._cur_y_px = pos = (ix, iy)
+        self._last_automated_move_t = time.monotonic()
         ok = self._client.set_button(self._map_button(button), True, wait=True)
         self.last_button_ok = bool(ok)
         return pos

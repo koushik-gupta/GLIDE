@@ -95,8 +95,7 @@ static CGEventFlags modifier_to_cg_flag(SemanticKey mod) {
 }
 
 QuartzBackend::QuartzBackend() {
-    m_accessibility_ok = has_accessibility_permission();
-    if (!m_accessibility_ok) {
+    if (!has_accessibility_permission()) {
         std::cerr << "[QuartzBackend] Accessibility permission is NOT granted. "
                      "Open System Settings -> Privacy & Security -> Accessibility "
                      "and enable this application.\n";

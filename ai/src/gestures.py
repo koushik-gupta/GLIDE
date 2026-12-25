@@ -146,7 +146,7 @@ class PinchFSM:
     Stateful pinch detector that:
       • requires the finger to have been open (>= APPROACH) within the last OPEN_MEM_S
       • confirms on TIME (>= CLOSE_S of closed state), not frame count
-      • decides L vs R on the MEAN over the confirm window (not a single-frame argmin)
+      • requires the same unambiguous side throughout the confirm window
       • locks the button until the release is confirmed (>= RELEASE_S open)
       • right-click only when middle is clearly closer AND index is clearly not pinching
 
@@ -169,8 +169,8 @@ class PinchFSM:
         self.reset()
 
     def reset(self) -> None:
-        self._hist: list = []
-        self._win: list = []
+        self._last_open = {"left": -math.inf, "right": -math.inf}
+        self._candidate: Optional[str] = None
         self._close_since: Optional[float] = None
         self._rel_since: Optional[float] = None
 
@@ -187,9 +187,6 @@ class PinchFSM:
           'left_up'   | 'right_up'   – button just released
           None                        – no event this frame
         """
-        # Maintain open-memory history (trim expired entries)
-        self._hist = [h for h in self._hist if (t - h[0]) <= self.OPEN_MEM_S] + [(t, d_i, d_m)]
-
         if self.button:
             # === ENGAGED: lock the active button until release ===
             d = d_i if self.button == "left" else d_m
@@ -201,43 +198,38 @@ class PinchFSM:
                 b = self.button
                 self.button = None
                 self.reset()
+                # A fully open release sample can arm a quick repeat click.
+                self._remember_open(t, d_i, d_m)
                 return b + "_up"
             return None
 
-        # === IDLE: wait for a clean closing motion ===
-        if not can_click or min(d_i, d_m) > self.enter:
-            self._win = []
+        self._remember_open(t, d_i, d_m)
+        side = None
+        if can_click and d_i <= self.enter and d_m > self.enter:
+            side = "left"
+        elif (can_click and d_m <= self.enter and d_i > max(self.enter, self.RIGHT_IDX_MIN)
+              and d_m < self.RIGHT_RATIO * d_i):
+            side = "right"
+
+        # Ambiguity and side changes break continuity. Keep constant state
+        # even if a finger stays curled for the entire session.
+        if side is None or t - self._last_open[side] > self.OPEN_MEM_S:
+            self._candidate = None
             self._close_since = None
             return None
-
-        self._close_since = self._close_since if self._close_since is not None else t
-        self._win.append((d_i, d_m))
-
-        if (t - self._close_since) < self.CLOSE_S:
+        if self._candidate != side or self._close_since is None:
+            self._candidate = side
+            self._close_since = t
+        if t - self._close_since < self.CLOSE_S:
             return None
-
-        # Decide side on the MEAN over the confirm window
-        mi = sum(w[0] for w in self._win) / len(self._win)
-        mm = sum(w[1] for w in self._win) / len(self._win)
-
-        if (
-            mm <= self.enter
-            and mm < self.RIGHT_RATIO * mi
-            and mi > self.RIGHT_IDX_MIN
-        ):
-            side = "right"
-        elif mi <= self.enter:
-            side = "left"
-        else:
-            return None
-
-        # Open-before-close gate: must have been >= APPROACH at some point in history
-        col = 1 if side == "left" else 2
-        if max(h[col] for h in self._hist) < self.APPROACH:
-            return None   # started near-closed; must open fully first (re-arm)
-
         self.button = side
         return side + "_down"
+
+    def _remember_open(self, t: float, d_i: float, d_m: float) -> None:
+        if d_i >= self.APPROACH:
+            self._last_open["left"] = t
+        if d_m >= self.APPROACH:
+            self._last_open["right"] = t
 
 
 # ---------------------------------------------------------------------------

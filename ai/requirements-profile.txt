@@ -1,0 +1,7 @@
+# Python 3.11 x64. Install a single OpenCV distribution for MediaPipe.
+-r requirements-ci.txt
+mediapipe==0.10.14
+opencv-contrib-python==4.10.0.84
+jax==0.4.35
+jaxlib==0.4.35
+protobuf==4.25.8

@@ -862,18 +862,19 @@ class HandController:
         ma_y = sum(p[2] for p in self._ma_hist) / len(self._ma_hist)
         hp_disp = math.hypot(ax - ma_x, ay - ma_y) / stable_palm
 
+        approaching = min(d_index, d_middle) < self.approach_start and can_click
         # Mode arbitration: HAND vs GAZE
         if just_appeared:
             self.mode = "HAND"
             self._idle_since_t = t
             self._idle_ref_palm = (ax, ay)
         elif self.mode == "GAZE":
-            if hp_disp > self.ACT_R or self.active_button is not None:
+            if hp_disp > self.ACT_R or self.active_button is not None or approaching:
                 self.mode = "HAND"
                 self._idle_since_t = t
                 self._idle_ref_palm = (ax, ay)
         else:
-            if self.active_button is not None or d_index < self.approach_start:
+            if self.active_button is not None or approaching:
                 self._idle_since_t = t
                 self._idle_ref_palm = (ax, ay)
             else:

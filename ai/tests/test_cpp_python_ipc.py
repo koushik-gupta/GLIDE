@@ -969,3 +969,33 @@ def test_real_cpp_d5_pause_state_reconciliation_drag_queued_late_ack_and_rejecte
     finally:
         client.disconnect()
         host.stop()
+
+
+def test_acknowledged_right_click_and_pause_release(record_property):
+    """Measure round trips to the real parser/router with the fake OS backend."""
+    host = CppTestHostProcess(watchdog_ms=3000)
+    client = InputClient(endpoint=host.start(), heartbeat_interval=0.25)
+    try:
+        assert client.connect(timeout=3.0)
+        assert client.resume(wait=True)
+        mouse = IpcMouseAdapter(ipc_client=client)
+        samples = []
+        for i in range(50):
+            start = time.perf_counter_ns()
+            assert client.move(.25 + i / 100, .5, display_id="primary", wait=True)
+            samples.append((time.perf_counter_ns() - start) / 1e6)
+        samples.sort()
+        record_property("ipc_move_p95_ms", samples[47])
+        print(f"Fake-backend IPC move p95 = {samples[47]:.3f} ms (50 requests)")
+        mouse.press_at("right", 320, 240)
+        assert mouse.last_button_ok
+        assert host.dump_state()["buttons_down_count"] == 1
+        assert mouse.mouse_up("right")
+        assert host.dump_state()["buttons_down_count"] == 0
+        mouse.press_at("right", 320, 240)
+        assert mouse.last_button_ok
+        assert client.pause(wait=True)
+        assert host.dump_state()["buttons_down_count"] == 0
+    finally:
+        client.disconnect()
+        host.stop()
