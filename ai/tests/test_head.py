@@ -390,3 +390,39 @@ def test_motion_range_uses_tracked_frames_only():
     trial.sample(1.5, None, replace(sample, yaw=55))
     assert trial.detailed_summary()["motion_range_p05_p95"] == {
         "yaw_deg": 9., "pitch_deg": 18., "bridge_x_px": 9., "bridge_y_px": 0.}
+
+
+@pytest.mark.parametrize("key", ["c", "C"])
+def test_center_key_returns_bridge_pointer_from_corner(monkeypatch, tmp_path, key):
+    import csv
+
+    tracker = Mock()
+    clock = [0.]
+
+    def read(**kwargs):
+        t = clock[0] = clock[0] + .066
+        sample = project(t)
+        offset = min(1., max(0., t - .5))
+        for lm in sample.face_landmarks:
+            lm.x += .05 * offset
+            lm.y -= .04 * offset
+        return sample
+
+    tracker.read_with_status.side_effect = read
+    monkeypatch.setattr(preview, "HybridTracker", Mock(return_value=tracker))
+    monkeypatch.setattr(preview, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    for name in ("namedWindow", "imshow", "destroyWindow", "getWindowProperty"):
+        monkeypatch.setattr(preview.cv2, name, Mock(return_value=1))
+    keys = iter([-1] * 39 + [ord(key)] + [-1] * 10 + [ord("q")])
+    monkeypatch.setattr(preview.cv2, "waitKey", lambda _: next(keys))
+    trace = tmp_path / "center.csv"
+    preview.run(SimpleNamespace(camera=0, mode="bridge", compare_gaze=False, sensitivity=1.2,
+                                smoothing_ms=65., dead_zone=.45, acceleration=.65,
+                                focal_px=None, trace=trace))
+    with trace.open() as fh:
+        rows = list(csv.DictReader(fh))
+    assert (float(rows[39]["x"]), float(rows[39]["y"])) == (1., 0.)
+    for row in rows[40:]:
+        assert row["mode"] == "bridge" and float(row["sensitivity"]) == 1.2
+        assert (float(row["x"]), float(row["y"])) == (.5, .5)
+    assert rows[-1]["state"] == "tracking"

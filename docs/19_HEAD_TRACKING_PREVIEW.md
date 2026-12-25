@@ -18,6 +18,7 @@ Omit both options for head-only preview with no trace. Choose a different camera
 | --- | --- |
 | B | Switch directly between bridge and absolute. Hold still for a new neutral. |
 | M | Cycle absolute, relative, bridge and optional gaze. Starts the new mode at centre and cancels the trial. |
+| C | Centre the pointer in bridge, absolute or relative mode. Hold still briefly to set neutral. This ends any active test and releases clutch. |
 | R | Relearn head neutral at the current pointer. In gaze mode reset the percentile calibration. |
 | Space | Toggle clutch. Move the head back to neutral while frozen, then press again and hold still. |
 | + / − | Change head sensitivity in 0.1 increments and restart calibration. |

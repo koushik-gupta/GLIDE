@@ -432,7 +432,7 @@ def draw(mode, state, pose, xy, trial, message):
         cv2.circle(canvas, pixel(xy), 15, color, 1, cv2.LINE_AA)
     labels = [(28, f"GLIDE   /   {mode.upper()}   /   {state.upper()}   /   PREVIEW ONLY"),
               (H - 38, message),
-              (H - 12, "B bridge/abs  M mode  R reset  SPACE clutch  +/- sens  [ ] vert  T trial  J jitter  Q quit")]
+              (H - 12, "B bridge  M mode  C center  R neutral  SPACE clutch  +/- sens  [] vert  T trial  J jitter  Q quit")]
     if pose:
         labels.append((54, f"Yaw {pose.yaw:+5.1f}    Pitch {pose.pitch:+5.1f}    "
                        f"Roll {pose.roll:+5.1f}    Quality {pose.confidence:.2f}"))
@@ -683,6 +683,12 @@ def run(args):
                     pointer.cfg = settings
                     pointer.recenter()
                     message = f"Sensitivity {settings.sensitivity:.2f}   Vertical {settings.gain_y:.2f}"
+                    continue
+                elif key in (ord("c"), ord("C")) and mode != "gaze":
+                    # Start a fresh calibration at the centre, keeping the current settings.
+                    pointer = Pointer(mode, settings)
+                    trial, jitter, clutch = None, None, False
+                    message = "Pointer centered."
                     continue
                 elif key != ord("r"):
                     continue
