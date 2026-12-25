@@ -1,0 +1,152 @@
+"""Synthetic landmarks and a mocked webcam exercise the virtual hand lab."""
+from dataclasses import asdict
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+import hand_preview as lab
+from hand_tracking import HandPointer, MODES, Settings, reference
+from tracker import LandmarkPoint, TrackerFrame
+
+
+def frame(t, dx=0, dy=0, side="Right", pinch=False, depth=0.):
+    pts = [(300, 340), (260, 310), (240, 280), (230, 250), (220, 220),
+           (260, 250), (260, 215), (260, 185), (260, 155),
+           (300, 240), (300, 200), (300, 170), (300, 130),
+           (330, 250), (330, 210), (330, 180), (330, 155),
+           (360, 260), (360, 235), (360, 212), (360, 190)]
+    if pinch:
+        pts[4] = (255, 160)
+    lm = [LandmarkPoint((x+dx)/640, (y+dy)/480) for x, y in pts]
+    lm[4].z = depth
+    return TrackerFrame(None, 640, 480, t, lm, side)
+
+
+def drive(p, i, fps=15, **kwargs):
+    f = frame(i/fps, **kwargs)
+    p.update(f, f.capture_t)
+    return p.clicked
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("fps", [15, 30, 60])
+def test_still_diagonal_and_clutch(mode, fps):
+    p = HandPointer(mode)
+    for i in range(2*fps):
+        drive(p, i, fps, dx=(-1)**i)
+    assert p.state == "tracking"
+    assert p.xy == pytest.approx((.5, .5), abs=.008)
+    for i in range(2*fps, 3*fps):
+        prev = np.array(p.xy)
+        offset = (i/fps-2)*80
+        drive(p, i, fps, dx=offset, dy=-offset)
+        assert np.linalg.norm(prev-p.xy) <= .100001
+    assert p.xy[0] > .72 and p.xy[1] < .24
+    held = p.xy
+    p.update(frame(3), 3, clutch=True)
+    assert p.state == "clutch"
+    for i in range(3*fps+1, 4*fps):
+        drive(p, i, fps)
+    assert p.xy == held
+    p.reset(center=True)
+    assert p.xy == (.5, .5)
+
+
+def test_weighted_and_palm():
+    pts = np.arange(63).reshape(21, 3)
+    assert reference(pts, "weighted") == pytest.approx([21.9, 22.9])
+    assert reference(pts, "palm") == pytest.approx([26.4, 27.4])
+
+
+@pytest.mark.parametrize("fault", ["side", "missing", "jump", "stale", "repeat", "nan", "tiny", "border"])
+def test_freeze_and_reacquisition(fault):
+    p = HandPointer()
+    for i in range(15):
+        drive(p, i)
+    bad = frame(1)
+    if fault == "side":
+        bad.hand_ness = "Left"
+    elif fault == "missing":
+        bad.hand_landmarks = None
+    elif fault == "jump":
+        bad = frame(1, dx=190)
+    elif fault == "repeat":
+        bad.capture_t = 14/15
+    elif fault == "nan":
+        bad.hand_landmarks[8].x = float("nan")
+    elif fault == "tiny":
+        bad.hand_landmarks = [bad.hand_landmarks[0]]*21
+    elif fault == "border":
+        bad.hand_landmarks[8].x = 1.01
+    p.update(bad, 1.2 if fault == "stale" else 1)
+    assert p.state == "lost"
+    drive(p, 19, dx=70)
+    assert p.xy == (.5, .5)
+    p.update(frame(2, side="Left"), 2)
+    assert p.state == "calibrating" and p.xy == (.5, .5)
+
+
+def test_pinch_depth_hold_release_and_loss():
+    p = HandPointer()
+    for i in range(20):
+        drive(p, i)
+    assert not any([drive(p, i, pinch=True, depth=.1) for i in range(20, 30)])
+    assert sum(drive(p, i, pinch=True) for i in range(30, 50)) == 1
+    p.update(TrackerFrame(None, 640, 480, 50/15), 50/15)
+    assert not any([drive(p, i, pinch=True) for i in range(51, 61)])
+    for i in range(61, 71):
+        drive(p, i)
+    assert sum(drive(p, i, pinch=True) for i in range(71, 85)) == 1
+
+
+def test_guided_pinch_counts():
+    trial = lab.PinchTrial(0.)
+    for t in [1, 2, 2.5, 5, 8, 14]:
+        assert not trial.sample(t, True, True)
+    assert trial.sample(15, True, False)
+    result = trial.summary()
+    assert result["extras"] == result["unprompted"] == result["missed"] == 1
+    assert result["exactly_once_pct"] == 60
+
+
+@pytest.mark.parametrize("kwargs", [dict(sensitivity=0), dict(dead_zone=-1),
+                                    dict(smoothing_ms=float("nan")), dict(pinch_ratio=1)])
+def test_settings(kwargs):
+    with pytest.raises(ValueError):
+        Settings(**kwargs)
+
+
+def test_preview_lifecycle(tmp_path, monkeypatch):
+    tracker = Mock()
+    clock = [0.]
+    def read(**kwargs):
+        clock[0] += .1
+        f = frame(clock[0])
+        f.frame_bgr = np.zeros((480, 640, 3), dtype=np.uint8)
+        return f
+    tracker.read_with_status.side_effect = read
+    factory = Mock(return_value=tracker)
+    monkeypatch.setattr(lab, "HybridTracker", factory)
+    monkeypatch.setattr(lab, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    for attr in ("namedWindow", "resizeWindow", "imshow", "getWindowProperty", "destroyAllWindows"):
+        monkeypatch.setattr(lab.cv2, attr, Mock(return_value=1))
+    keys = iter([-1]*9 + [ord("j")] + [-1]*102 + list(map(ord, "m12345c+r  q")))
+    monkeypatch.setattr(lab.cv2, "waitKey", lambda _: next(keys))
+    lab.run(SimpleNamespace(mode="weighted", camera=0, results_dir=tmp_path, **asdict(Settings())))
+    factory.assert_called_once_with(camera_index=0, enable_face=False, enable_hands=True, max_hands=1)
+    tracker.stop.assert_called_once()
+    report = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert report["reports"][0]["rms_jitter_px"] == 0
+    assert (tmp_path / report["trace"]).exists()
+
+
+def test_precision_reduces_movement():
+    normal, fine = HandPointer(), HandPointer()
+    fine.precision = True
+    for i in range(30):
+        for p in (normal, fine):
+            drive(p, i, dx=max(0, i-14)*3)
+    assert .5 < fine.xy[0] < normal.xy[0]
