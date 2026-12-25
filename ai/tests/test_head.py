@@ -135,3 +135,103 @@ def test_head_only_preview_lifecycle(monkeypatch, tmp_path):
     assert len(trace.read_text().splitlines()) == 7
     with pytest.raises(FileExistsError):
         preview.run(args)
+
+
+@pytest.mark.parametrize("kwargs", [dict(gain_x=0), dict(gain_x=6), dict(gain_y=-1),
+                                    dict(min_confidence=-.1), dict(min_confidence=1.1)])
+def test_extended_settings_validation(kwargs):
+    with pytest.raises(ValueError):
+        Settings(**kwargs)
+
+
+def test_gain_xy_and_min_confidence():
+    p_low_conf = Pointer("absolute", Settings(min_confidence=0.8))
+    arm_pose = Pose(0., 0., 0., 0., .7, .5, .5)
+    assert p_low_conf.update(arm_pose, 0.) == (.5, .5)
+    assert p_low_conf.state == "lost"
+
+    p_gain = Pointer("absolute", Settings(gain_x=2.0, gain_y=0.5, dead_zone=0., smoothing_ms=0.))
+    arm(p_gain)
+    xy = p_gain.update(pose(.5, 1.8, 1.2), .5)
+    assert xy[0] > .5 and xy[1] > .5
+    assert (xy[0] - .5) > (xy[1] - .5)
+
+
+def test_trial_target_vs_frame_hit_rate():
+    trial = preview.Trial(0)
+    # Target 0: hit perfectly during scoring window
+    for t_off, pt in [(0.5, (0., 0.)), (2.2, preview.TARGETS[0]), (2.7, preview.TARGETS[0]), (3.0, preview.TARGETS[0])]:
+        trial.sample(t_off, pt)
+    # Remaining targets: miss completely
+    for i in range(1, len(preview.TARGETS)):
+        assert not trial.sample(3 * i + 2.2, (0., 0.))
+        done = trial.sample(3 * i + 3.0, (0., 0.))
+    assert done
+    rep = trial.detailed_summary()
+    assert rep["total_targets"] == 9
+    assert rep["target_hits"] == 1
+    assert rep["target_hit_rate_pct"] == pytest.approx(11.1, abs=0.1)
+    assert rep["frame_hit_rate_pct"] == pytest.approx(20.0, abs=0.1)
+    assert rep["target_hit_rate_pct"] != rep["frame_hit_rate_pct"]
+    assert rep["targets"][0]["hit"] is True
+    assert rep["targets"][1]["hit"] is False
+    assert rep["targets"][0]["distance_error_px"] == 0.0
+
+
+def test_jitter_test_metrics():
+    jt = preview.JitterTest(0., duration_s=1.0)
+    assert not jt.sample(0.2, (.5, .5), pose(0.2, 0.0, 0.0))
+    assert not jt.sample(0.5, None, None)
+    assert jt.sample(1.0, (.5, .5), pose(1.0, 0.2, -0.1))
+    rep = jt.summary()
+    assert rep["total_frames"] == 3
+    assert rep["valid_frames"] == 2
+    assert rep["lost_frames"] == 1
+    assert rep["tracking_availability_pct"] == pytest.approx(66.7, abs=0.1)
+    assert rep["rms_jitter_px"] == 0.0
+    assert rep["yaw_std_deg"] is not None
+
+
+def test_unique_path_no_overwrite(tmp_path):
+    p1 = preview.unique_path(tmp_path, "session", ".json")
+    p1.write_text("{}")
+    p2 = preview.unique_path(tmp_path, "session", ".json")
+    assert p1 != p2
+    assert not p2.exists()
+
+
+def test_debug_mode_lifecycle_and_outputs(monkeypatch, tmp_path):
+    import json
+    import numpy as np
+
+    frame = project(0)
+    frame = replace(frame, frame_bgr=np.zeros((480, 640, 3), dtype=np.uint8))
+    tracker = Mock()
+    tracker.read_with_status.return_value = frame
+    factory = Mock(return_value=tracker)
+    monkeypatch.setattr(preview, "HybridTracker", factory)
+    shown = []
+    monkeypatch.setattr(preview.cv2, "namedWindow", Mock())
+    monkeypatch.setattr(preview.cv2, "destroyWindow", Mock())
+    monkeypatch.setattr(preview.cv2, "getWindowProperty", Mock(return_value=1))
+    monkeypatch.setattr(preview.cv2, "imshow", lambda _t, img: shown.append(img.shape))
+    keys = iter(map(ord, "q"))
+    monkeypatch.setattr(preview.cv2, "waitKey", lambda _: next(keys))
+
+    args = SimpleNamespace(
+        camera=0, mode="absolute", compare_gaze=False, debug=True,
+        sensitivity=1., gain_x=1., gain_y=1., dead_zone=.45,
+        smoothing_ms=65., acceleration=.65, calibration_s=.20,
+        min_confidence=.40, focal_px=None, trace=None,
+        results_dir=str(tmp_path),
+    )
+    preview.run(args)
+    tracker.stop.assert_called_once()
+    assert len(shown) == 1
+    assert shown[0][0] == preview.H and shown[0][1] > preview.W
+    summaries = list(tmp_path.glob("head_summary_*.json"))
+    traces = list(tmp_path.glob("head_session_*.csv"))
+    assert len(summaries) == 1 and len(traces) == 1
+    data = json.loads(summaries[0].read_text())
+    assert "performance" in data and "settings" in data
+    assert data["canvas_px"] == [preview.W, preview.H]

@@ -15,6 +15,9 @@ class Settings:
     max_gap: float = .20
     max_age: float = .15
     stable_s: float = .20
+    gain_x: float = 1.0
+    gain_y: float = 1.0
+    min_confidence: float = .4
 
     def __post_init__(self):
         if not all(math.isfinite(x) for x in vars(self).values()) or not (
@@ -22,6 +25,8 @@ class Settings:
             and 0 <= self.smoothing_ms <= 500 and 0 <= self.acceleration <= 3
             and 0 < self.max_gap <= 1 and 0 < self.max_age <= 1
             and 0 < self.stable_s <= 2
+            and .1 <= self.gain_x <= 5 and .1 <= self.gain_y <= 5
+            and 0 <= self.min_confidence <= 1
         ):
             raise ValueError("invalid head tracking settings")
 
@@ -52,7 +57,7 @@ class Pointer:
             return self.xy
         if (pose is None or not math.isfinite(now)
                 or not all(map(math.isfinite, vars(pose).values()))
-                or not .4 <= pose.confidence <= 1
+                or not cfg.min_confidence <= pose.confidence <= 1
                 or not 0 <= now - pose.t <= cfg.max_age
                 or (self.last_t is not None and pose.t <= self.last_t)):
             self.recenter("lost")
@@ -88,9 +93,10 @@ class Pointer:
             self.accepted = tuple(a + d for a, d in zip(self.accepted, step))
             gain *= 1 + cfg.acceleration * min(1., math.hypot(*step) / dt / 60)
             base = self.xy
+        gains = (gain * cfg.gain_x, gain * cfg.gain_y)
         # Default half-screen travel takes 18 degrees horizontally or 12 vertically.
-        target = tuple(min(1., max(0., a + gain * d / width))
-                       for a, d, width in zip(base, step, (36., 24.)))
+        target = tuple(min(1., max(0., a + g * d / width))
+                       for a, g, d, width in zip(base, gains, step, (36., 24.)))
         length = math.dist(target, self.xy)
         limit = min(.09, 2.5 * dt)
         fraction = min(1., limit / length) if length else 1.

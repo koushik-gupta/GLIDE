@@ -60,6 +60,7 @@ third_party/onnxruntime/
 # ── Logs ──────────────────────────────────────────────────────────
 *.log
 logs/
+results/
 
 # ── ML Datasets (too large for Git) ─────────────────────────────
 ai/training/datasets/
