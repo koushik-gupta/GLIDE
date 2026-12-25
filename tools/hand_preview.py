@@ -19,14 +19,47 @@ CHAINS = ((0, 1, 2, 3, 4), (0, 5, 6, 7, 8), (5, 9, 10, 11, 12),
           (9, 13, 14, 15, 16), (13, 17, 18, 19, 20), (17, 0))
 
 
+class PinchCalibration:
+    """Use the settled second of each pose to estimate a session threshold."""
+    def __init__(self, now):
+        self.start = now
+        self.prompt = "OPEN thumb and index"
+        self.opened = []
+        self.closed = []
+
+    def sample(self, now, p):
+        elapsed = now - self.start
+        if elapsed >= 4:
+            return True
+        if elapsed >= 2:
+            self.prompt = "PINCH thumb and index and hold. Keep middle finger away."
+        if elapsed % 2 >= 1 and p.state == "tracking":
+            if elapsed < 2:
+                self.opened.append(p.distance)
+            elif not p.blocker:
+                self.closed.append(p.distance)
+        return False
+
+    def summary(self):
+        if min(len(self.opened), len(self.closed)) < 5:
+            return dict(threshold=None, reason="Too few clear samples. Repeat K with fingers visible.")
+        low = float(np.percentile(self.closed, 85))
+        high = float(np.percentile(self.opened, 15))
+        threshold = min(.4, high / 1.7, max(.16, low + .06))
+        if threshold < low + .025 or threshold < .16:
+            return dict(threshold=None, reason="Open and closed readings overlap. Repeat K.")
+        return dict(threshold=round(threshold, 3), closed_p85=low, open_p15=high)
+
+
 class PinchTrial:
     def __init__(self, now):
         self.start = now
         self.counts = [0] * 5
         self.unprompted = self.frames = self.valid = 0
         self.prompt = "OPEN"
+        self.diagnostics = [dict(min_ratio=None, blocked={}, closing_frames=0) for _ in range(5)]
 
-    def sample(self, now, valid, clicked):
+    def sample(self, now, valid, clicked, pointer=None):
         elapsed = now - self.start
         if elapsed >= 15:
             return True
@@ -35,6 +68,15 @@ class PinchTrial:
         self.prompt = f"{i+1}/5   " + ("PINCH ONCE" if close else "OPEN")
         self.frames += 1
         self.valid += int(valid)
+        if close and valid and pointer is not None:
+            diag = self.diagnostics[i]
+            if diag["min_ratio"] is None or pointer.distance < diag["min_ratio"]:
+                diag["min_ratio"] = round(pointer.distance, 4)
+            if pointer.blocker:
+                counts = diag["blocked"]
+                counts[pointer.blocker] = counts.get(pointer.blocker, 0) + 1
+            if pointer.pinch.state == "closing":
+                diag["closing_frames"] += 1
         if clicked:
             if close:
                 self.counts[i] += 1
@@ -43,7 +85,7 @@ class PinchTrial:
         return False
 
     def summary(self):
-        return dict(prompt_counts=self.counts, missed=self.counts.count(0),
+        return dict(diagnostics=self.diagnostics, prompt_counts=self.counts, missed=self.counts.count(0),
                     exactly_once_pct=20 * self.counts.count(1),
                     extras=sum(max(0, n-1) for n in self.counts),
                     unprompted=self.unprompted, valid_frames=self.valid, total_frames=self.frames)
@@ -53,17 +95,19 @@ def draw(frame, p, trial, hint, fps, elapsed_ms):
     panel = np.full((H, W, 3), (32, 24, 18), np.uint8)
     if isinstance(trial, Trial):
         cv2.circle(panel, pixel(TARGETS[trial.index]), trial.hit_radius_px, (50, 190, 255), 2)
-    if isinstance(trial, PinchTrial) and p.state == "tracking":
+    if isinstance(trial, (PinchTrial, PinchCalibration)) and p.state == "tracking":
         hint = trial.prompt
     color = (115, 236, 153) if p.state == "tracking" else (160, 160, 160)
     cv2.circle(panel, pixel(p.xy), 9, color, -1)
     if p.pinch.state == "held":
         cv2.circle(panel, pixel(p.xy), 21, (80, 185, 255), 3)
+    if isinstance(trial, (PinchTrial, PinchCalibration)) and p.blocker and p.distance is not None:
+        hint += "   Check " + p.blocker
     speed = "Fine" if p.precision else "Normal"
     labels = [(26, f"{p.mode.upper()}   {p.state.upper()}    {fps:.1f} FPS   Camera + tracking {elapsed_ms:.1f} ms"),
-              (51, f"Pinch {p.pinch.state}  Ratio {p.distance or 0:.2f}   Dead zone {p.radius or 0:.3f}   Gain {p.cfg.sensitivity:.1f}  {speed}"),
+              (51, f"Pinch {p.pinch.state}  Ratio {p.distance or 0:.2f}/{p.cfg.pinch_ratio:.2f}   Dead zone {p.radius or 0:.3f}   Gain {p.cfg.sensitivity:.1f}  {speed}"),
               (H-54, hint), (H-30, "1 Tip   2 PIP   3 MCP   4 Palm   5 Weighted   M Cycle   +/- Gain   C Center   R Neutral"),
-              (H-9, "J Jitter    T Targets    P Pinch    Space Clutch   F Precision   Q Quit    |    Virtual only")]
+              (H-9, "J Jitter    T Targets    K Calibrate pinch   P Pinch    Space Clutch   F Precision   Q Quit    |    Virtual only")]
     for y, label in labels:
         cv2.putText(panel, label, (15, y), cv2.FONT_HERSHEY_SIMPLEX, .53, (230, 235, 240), 1, cv2.LINE_AA)
     cam = np.zeros((H, 480, 3), np.uint8)
@@ -105,7 +149,7 @@ def run(args):
         cv2.resizeWindow(TITLE, 1200, 450)
         with trace.open("x", newline="", encoding="utf8") as fh:
             writer = csv.writer(fh)
-            writer.writerow("seconds,mode,state,hand,raw_x,raw_y,filtered_x,filtered_y,x,y,palm_px,dead_zone,pinch_ratio,pinch_state,event,fps,processing_ms,gain,precision,test".split(","))
+            writer.writerow("seconds,mode,state,hand,raw_x,raw_y,filtered_x,filtered_y,x,y,palm_px,dead_zone,pinch_ratio,pinch_state,event,fps,processing_ms,gain,precision,test,threshold,depth_gap,blocker,prompt".split(","))
             start = prev = time.perf_counter()
             while True:
                 before = time.perf_counter()
@@ -129,10 +173,13 @@ def run(args):
                                  *(p.raw if p.raw is not None else ("", "")),
                                  *(p.filtered if p.filtered is not None else ("", "")),
                                  *p.xy, p.scale, p.radius, p.distance, p.pinch.state, int(p.clicked),
-                                 fps, ms, p.cfg.sensitivity, p.precision, name])
+                                 fps, ms, p.cfg.sensitivity, p.precision, name, p.cfg.pinch_ratio, p.depth_gap, p.blocker,
+                                 getattr(trial, "prompt", "")])
                 if trial:
-                    if isinstance(trial, PinchTrial):
-                        done = trial.sample(now, active, p.clicked)
+                    if isinstance(trial, PinchCalibration):
+                        done = trial.sample(now, p)
+                    elif isinstance(trial, PinchTrial):
+                        done = trial.sample(now, active, p.clicked, p)
                     else:
                         done = trial.sample(now, point)
                     if done:
@@ -142,7 +189,14 @@ def run(args):
                         report = dict(test=name, mode=p.mode, precision=p.precision, settings=asdict(p.cfg), **result)
                         reports.append(report)
                         print(json.dumps(report), flush=True)
-                        if isinstance(trial, Trial):
+                        if isinstance(trial, PinchCalibration):
+                            if result["threshold"] is None:
+                                hint = result["reason"]
+                            else:
+                                p.cfg = replace(p.cfg, pinch_ratio=result["threshold"])
+                                hint = f"Pinch threshold {p.cfg.pinch_ratio:.3f}. Open fingers and press P."
+                            p.reset()
+                        elif isinstance(trial, Trial):
                             hint = f"Targets {result['target_hits']}/9   Median error {result['median_error_px']} px"
                         elif isinstance(trial, JitterTest):
                             hint = f"RMS jitter {result['rms_jitter_px']} px   Availability {result['tracking_availability_pct']}%"
@@ -158,9 +212,9 @@ def run(args):
                 k = chr(key).lower()
                 if k == "q":
                     break
-                if k in ("j", "t", "p") and active:
-                    trial = {"j": JitterTest, "t": Trial, "p": PinchTrial}[k](now)
-                    hint = {"j": "Hold still for 10 seconds", "t": "Aim inside each ring", "p": "Follow the prompts"}[k]
+                if k in ("j", "t", "p", "k") and active:
+                    trial = {"j": JitterTest, "t": Trial, "p": PinchTrial, "k": PinchCalibration}[k](now)
+                    hint = {"j": "Hold still for 10 seconds", "t": "Aim inside each ring", "p": "Follow the prompts", "k": "Calibrating pinch"}[k]
                 elif k in "12345mrcf +-=":
                     trial = None
                     hint = "Press J, T or P to start a test."
@@ -190,7 +244,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=MODES, default="weighted")
+    parser.add_argument("--mode", choices=MODES, default="pip")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--results-dir", type=Path, default=Path(__file__).resolve().parents[1] / "results/hand_tracking")
     for key, default in asdict(Settings()).items():

@@ -67,18 +67,18 @@ class Pinch:
                 self.since = t
             elif t - self.since >= .10:
                 self.state, self.since = "ready", None
-        elif not clear or distance > threshold:
+        elif not clear or distance > threshold * (1.12 if self.state == "closing" else 1.):
             self.state, self.since = "ready", None
         elif self.since is None:
             self.state, self.since = "closing", t
-        elif t - self.since >= .12:
+        elif t - self.since >= .06:
             self.state, self.since = "held", None
             return True
         return False
 
 
 class HandPointer:
-    def __init__(self, mode="weighted", settings=Settings()):
+    def __init__(self, mode="pip", settings=Settings()):
         if mode not in MODES:
             raise ValueError("Unknown hand mode")
         self.mode, self.cfg = mode, settings
@@ -107,6 +107,8 @@ class HandPointer:
 
     def update(self, frame, now, clutch=False):
         self.clicked = False
+        self.blocker = "unavailable"
+        self.depth_gap = None
         if clutch:
             if self.state != "clutch":
                 self.reset()
@@ -148,7 +150,11 @@ class HandPointer:
                 pts[:, 2] - self.points[:, 2])
         self.points = filtered
         self.filtered = reference(filtered, self.mode)
-        self.distance = math.dist(filtered[4], filtered[8]) / self.scale
+        # Depth is estimated from a single image. Limit its effect on contact
+        # distance and reject clear depth separation independently.
+        dx, dy, dz = (filtered[4] - filtered[8]) / self.scale
+        self.depth_gap = abs(float(dz))
+        self.distance = math.hypot(dx, dy, .5 * dz)
         if self.radius is None:
             self.state = "calibrating"
             if self.samples and math.dist(raw, self.samples[0][1]) > .14 * self.scale:
@@ -170,9 +176,20 @@ class HandPointer:
         # with a visible segment on either side of its middle joint.
         a, b = filtered[5] - filtered[6], filtered[8] - filtered[6]
         lengths = np.linalg.norm(a), np.linalg.norm(b)
-        clear = (min(lengths) > .07 * self.scale and a @ b < .5 * math.prod(lengths)
-                 and math.dist(filtered[4], filtered[12]) > .4 * self.scale)
-        self.clicked = self.pinch.update(t, self.distance, clear, self.cfg.pinch_ratio)
+        if self.depth_gap > .45:
+            self.blocker = "depth"
+        elif min(lengths) <= .07 * self.scale or a @ b >= .5 * math.prod(lengths):
+            self.blocker = "index angle"
+        elif math.dist(filtered[4], filtered[12]) <= .4 * self.scale:
+            self.blocker = "middle finger"
+        else:
+            self.blocker = ""
+        previous = self.pinch.state
+        self.clicked = self.pinch.update(t, self.distance, not self.blocker, self.cfg.pinch_ratio)
+        # Discard motion from curling and unfolding instead of replaying it.
+        if self.pinch.state in ("closing", "held") or previous in ("closing", "held"):
+            self.anchor = self.filtered.copy()
+            return
         delta = (self.filtered - self.anchor) / self.scale
         length = np.linalg.norm(delta)
         if length <= self.radius:

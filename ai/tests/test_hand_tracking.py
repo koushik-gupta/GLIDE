@@ -150,3 +150,48 @@ def test_precision_reduces_movement():
         for p in (normal, fine):
             drive(p, i, dx=max(0, i-14)*3)
     assert .5 < fine.xy[0] < normal.xy[0]
+
+
+def test_pip_default_and_hold_stays_anchored():
+    p = HandPointer()
+    assert p.mode == "pip"
+    for i in range(20):
+        drive(p, i)
+    assert sum(drive(p, i, pinch=True) for i in range(20, 30)) == 1
+    held = p.xy
+    for i in range(30, 40):
+        assert not drive(p, i, pinch=True, dx=(i-30)*2)
+        assert p.xy == held
+    for i in range(40, 50):
+        drive(p, i, dx=18)
+    assert p.pinch.state == "ready"
+    assert p.xy == pytest.approx(held, abs=.005)
+
+
+def test_pinch_at_15fps_and_single_frame_noise():
+    from hand_tracking import Pinch
+    detector = Pinch()
+    ratios = [.7, .7, .7, .2, .7, .26, .29, .2, .2]
+    events = [detector.update(i/15, r, True, .28) for i, r in enumerate(ratios)]
+    assert [i for i, v in enumerate(events) if v] == [6]
+
+
+@pytest.mark.parametrize("closed,blocked,expected", [(.24, "", .30), (.5, "", None),
+                                                       (.2, "depth", None)])
+def test_personal_threshold(closed, blocked, expected):
+    trial = lab.PinchCalibration(0.)
+    for i in range(60):
+        p = SimpleNamespace(state="tracking", distance=.8 if i < 30 else closed, blocker=blocked)
+        assert not trial.sample(i/15, p)
+    assert trial.sample(4., p)
+    assert trial.summary()["threshold"] == expected
+
+
+def test_diagnostics_per_prompt():
+    trial = lab.PinchTrial(0.)
+    p = SimpleNamespace(distance=.22, blocker="depth", pinch=SimpleNamespace(state="ready"))
+    trial.sample(2., True, False, p)
+    report = trial.summary()["diagnostics"]
+    assert report[0]["blocked"] == {"depth": 1}
+    assert report[0]["min_ratio"] == .22
+    assert not report[1]["blocked"]

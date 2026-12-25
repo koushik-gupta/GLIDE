@@ -3,7 +3,7 @@
 Close other camera sessions. In PowerShell from the repository root, use the Python 3.11 environment from the Bridge preview.
 
 ~~~powershell
-.\.venv\Scripts\python.exe tools/hand_preview.py --mode weighted
+.\.venv\Scripts\python.exe tools/hand_preview.py --mode pip
 ~~~
 
 For a new environment install dependencies with `python -m pip install -r ai/requirements-profile.txt`. This tool uses one mirrored webcam and one hand. No native engine, desktop cursor, real click or face inference is needed.
@@ -23,10 +23,11 @@ Keep the full hand visible, extend the index finger and hold still for about 0.6
 | + / - | Change sensitivity by 0.1 |
 | J | Hold still away from centre for 10 seconds |
 | T | Follow nine targets, three seconds each |
+| K | Calibrate pinch distance for this session. Hold open for two seconds, then pinch and hold for two seconds. Keep the middle finger separate. |
 | P | Follow five OPEN and PINCH ONCE prompts over 15 seconds |
 | Q / Escape | Close camera and save summary |
 
-Switching modes, changing settings, clutching or recalibrating cancels the current trial. Finish one test before starting the next. Run J and T for each mode in the same lighting and at the same distance. Repeat in reverse order to check for practice effects. Compare RMS jitter alongside availability, median error, target completion, frame hit rate and FPS. The weighted mode is a starting hypothesis.
+Switching modes, changing settings, clutching or recalibrating cancels the current trial. Finish one test before starting the next. Run J and T for each mode in the same lighting and at the same distance. Repeat in reverse order to check for practice effects. Compare RMS jitter alongside availability, median error, target completion, frame hit rate and FPS. PIP is the default following the live pointing comparison. Press K before P to tune pinch contact. After calibration, reopen your hand and wait for tracking to resume. A rejected calibration keeps your prior threshold.
 
 T uses the Bridge preview's 960 × 540 canvas and 35 px radius. The final second per target is scored. A hit requires median valid error within the radius. Missing samples count against frame hits. A target with no valid samples misses. P counts simulated events inside each 1.5 second pinch window and unexpected events during open windows. Fully separate thumb and index between prompts. A missed cue can reflect user timing. This is a prompted exercise, not independently labelled gesture accuracy.
 
@@ -36,6 +37,6 @@ Run `--help` for camera, gain, sensitivity, acceleration, smoothing and pinch se
 
 The adaptive One Euro filters smooth each landmark in image space. The speed estimate and cursor deltas use smoothed palm size. Neutral calibration estimates the 85th percentile of reference movement in palm units. The adaptive contribution is capped at 0.06. The controller limits travel per update and freezes on invalid geometry, stale frames or loss. A short interruption reanchors the next sample. A gap above 350 ms requires fresh calibration. Handedness and motion checks reduce swaps, but cannot uniquely identify two hands of the same side.
 
-The pinch detector uses approximate landmark depth, palm scale, index joint geometry and middle finger separation. It requires visible opening, 120 ms closure and reopening before repeating. Loss cancels pending events. The trial does not send mouse commands.
+The pinch detector uses approximate landmark depth, palm scale, index joint geometry and middle finger separation. It requires visible opening, at least two close samples spanning 60 ms and reopening before repeating. The distance uses half weight on estimated depth and separately rejects large depth gaps. The cursor freezes through closing and release to reduce movement during a pinch. Loss cancels pending events. The JSON pinch report includes minimum distance ratios, blocked frame counts and closing frames per prompt. Block counts can overlap natural movement before contact. They do not establish the cause of a miss by themselves. The trial does not send mouse commands.
 
 Local CSV telemetry and JSON summaries are stored under `results/hand_tracking/`. The CSV logs camera pixel references, normalized cursor coordinates, state, scale, pinch and timings. Camera plus processing time includes image acquisition. No photos or video are saved. Run `python -m pytest ai/tests/test_hand_tracking.py -q` for synthetic tests.
