@@ -125,7 +125,7 @@ def test_head_only_preview_lifecycle(monkeypatch, tmp_path):
     tracker.read_with_status.return_value = project(0)
     factory = Mock(return_value=tracker)
     monkeypatch.setattr(preview, "HybridTracker", factory)
-    keys = iter(map(ord, "m+r  q"))
+    keys = iter(map(ord, "bbm+r  q"))
     for name in ("namedWindow", "imshow", "destroyWindow", "getWindowProperty"):
         monkeypatch.setattr(preview.cv2, name, Mock(return_value=1))
     monkeypatch.setattr(preview.cv2, "waitKey", lambda _: next(keys))
@@ -136,7 +136,12 @@ def test_head_only_preview_lifecycle(monkeypatch, tmp_path):
     preview.run(args)
     factory.assert_called_once_with(camera_index=0, enable_hands=False, refine_landmarks=False)
     tracker.stop.assert_called_once()
-    assert len(trace.read_text().splitlines()) == 7
+    import csv
+    with trace.open() as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 8
+    assert [r["mode"] for r in rows[:4]] == ["absolute", "bridge", "absolute", "relative"]
+    assert float(rows[1]["eye_span_px"]) > 32 and None not in rows[1]
     with pytest.raises(FileExistsError):
         preview.run(args)
 
@@ -334,3 +339,54 @@ def test_quality_gate_has_hysteresis_and_lower_cutoff_works():
                                  (.7, .37, "lost"), (.8, .41, "tracking")]:
         p.update(replace(pose(t), confidence=quality), t)
         assert p.state == expected
+
+
+@pytest.mark.parametrize("size", [(640, 480), (1280, 960)])
+def test_bridge_translation_without_rotation(size):
+    bridge, absolute = Pointer("bridge"), Pointer()
+    for i in range(45):
+        t = i / 15
+        frame = project(t, shift=min(12, max(0, i - 8)), size=size)
+        sample = estimate(frame)
+        assert sample.bridge_x_px == pytest.approx(frame.face_landmarks[168].x * size[0])
+        assert sample.bridge_y_px == pytest.approx(frame.face_landmarks[168].y * size[1])
+        bridge.update(sample, t)
+        absolute.update(sample, t)
+    assert .80 < bridge.xy[0] < .85
+    assert bridge.xy[1] == pytest.approx(.5)
+    assert absolute.xy == pytest.approx((.5, .5))
+
+
+def test_bridge_uses_fixed_scale_and_recovers():
+    p = Pointer("bridge")
+    def point(t, y=200., span=100.):
+        return replace(pose(t, yaw=10*t), bridge_x_px=300., bridge_y_px=y, eye_span_px=span)
+
+    for i in range(10):
+        t = i / 15
+        p.update(point(t), t)
+    for i in range(10, 30):
+        t = i / 15
+        p.update(point(t, 206., 80.), t)
+    held = p.xy
+    assert held[0] == .5 and .72 < held[1] < .76
+    assert p.update(pose(2.), 2.) == held and p.state == "lost"
+    assert p.update(point(2.3), 2.3) == held
+    for i in range(36, 55):
+        t = i / 15
+        p.update(point(t), t)
+    assert p.xy == pytest.approx((.5, .5), abs=.001)
+    before = p.xy
+    assert p.update(point(3.7), 3.7, clutch=True) == before
+    assert p.reference is None
+
+
+def test_motion_range_uses_tracked_frames_only():
+    trial = preview.Trial(0.)
+    for i in range(11):
+        sample = replace(pose(i / 10, i, -2*i), eye_span_px=100.,
+                         bridge_x_px=300+i, bridge_y_px=200.)
+        trial.sample(i / 10, (.5, .5), sample)
+    trial.sample(1.5, None, replace(sample, yaw=55))
+    assert trial.detailed_summary()["motion_range_p05_p95"] == {
+        "yaw_deg": 9., "pitch_deg": 18., "bridge_x_px": 9., "bridge_y_px": 0.}

@@ -33,7 +33,7 @@ JITTER_DURATION_S = 10.0
 DEFAULT_RESULTS_DIR = Path(__file__).resolve().parents[1] / "results" / "head_tracking"
 TARGETS = ((.5, .5), (.18, .5), (.82, .5), (.5, .2), (.5, .8),
            (.18, .2), (.82, .8), (.18, .8), (.82, .2))
-MODES = ("absolute", "relative", "gaze")
+MODES = ("absolute", "relative", "bridge", "gaze")
 
 
 def pixel(point):
@@ -86,6 +86,7 @@ class Trial:
         self.frames = self.valid = self.hits = 0
         self.errors = []
         self._targets = []
+        self.motion_samples = []
         self._reset_target(now)
 
     def _reset_target(self, now):
@@ -143,7 +144,9 @@ class Trial:
             "hit": target_hit,
         })
 
-    def sample(self, now, point):
+    def sample(self, now, point, pose=None):
+        if point is not None and pose is not None and pose.eye_span_px >= 32:
+            self.motion_samples.append((pose.yaw, pose.pitch, pose.bridge_x_px, pose.bridge_y_px))
         elapsed = now - self.start
         if elapsed >= self.target_duration_s:
             self._finalize_target()
@@ -193,6 +196,12 @@ class Trial:
                     median_error_px=float(np.median(self.errors)) if self.errors else None)
 
     def detailed_summary(self):
+        # Central 90% of the trial limits the effect of isolated noisy frames.
+        motion = {}
+        if len(self.motion_samples) >= 2:
+            low, high = np.percentile(self.motion_samples, [5, 95], axis=0)
+            motion = dict(zip(("yaw_deg", "pitch_deg", "bridge_x_px", "bridge_y_px"),
+                              map(float, np.round(high - low, 2))))
         total_targets = len(self._targets)
         target_hits = sum(1 for t in self._targets if t["hit"])
         jitters = [t["stability_jitter_px"] for t in self._targets if t["stability_jitter_px"] is not None]
@@ -200,6 +209,7 @@ class Trial:
         overshoots = [t["overshoot_px"] for t in self._targets if t["overshoot_px"] is not None]
         settles = [t["settling_time_s"] for t in self._targets if t["settling_time_s"] is not None]
         return dict(
+            motion_range_p05_p95=motion,
             scored_frames=self.frames,
             valid=self.valid,
             hits=self.hits,
@@ -422,7 +432,7 @@ def draw(mode, state, pose, xy, trial, message):
         cv2.circle(canvas, pixel(xy), 15, color, 1, cv2.LINE_AA)
     labels = [(28, f"GLIDE   /   {mode.upper()}   /   {state.upper()}   /   PREVIEW ONLY"),
               (H - 38, message),
-              (H - 12, "M mode  R neutral  SPACE clutch  +/- sens  [ ] vertical  T trial  J jitter  Q quit")]
+              (H - 12, "B bridge/abs  M mode  R reset  SPACE clutch  +/- sens  [ ] vert  T trial  J jitter  Q quit")]
     if pose:
         labels.append((54, f"Yaw {pose.yaw:+5.1f}    Pitch {pose.pitch:+5.1f}    "
                        f"Roll {pose.roll:+5.1f}    Quality {pose.confidence:.2f}"))
@@ -432,7 +442,7 @@ def draw(mode, state, pose, xy, trial, message):
     return canvas
 
 
-def draw_camera_debug(frame, pose, state):
+def draw_camera_debug(frame, pose, state, mode="absolute"):
     if frame is None or frame.frame_bgr is None:
         cam = np.full((H, 640, 3), (20, 20, 24), np.uint8)
         cv2.putText(cam, "NO CAMERA FRAME", (180, H // 2),
@@ -447,7 +457,10 @@ def draw_camera_debug(frame, pose, state):
             color = (0, 255, 255) if idx == 1 else (90, 220, 120)
             radius = 5 if idx == 1 else 3
             cv2.circle(cam, pt, radius, color, -1, cv2.LINE_AA)
-        nose = (round(lms[1].x * w), round(lms[1].y * h))
+        origin = lms[168 if mode == "bridge" else 1]
+        axis_origin = (round(origin.x * w), round(origin.y * h))
+        if mode == "bridge":
+            cv2.circle(cam, axis_origin, 9, (0, 255, 255), 2, cv2.LINE_AA)
         if pose is not None:
             center = (round(pose.center_x * w), round(pose.center_y * h))
             cv2.circle(cam, center, 4, (255, 100, 220), 2, cv2.LINE_AA)
@@ -460,8 +473,8 @@ def draw_camera_debug(frame, pose, state):
             ]
             for vec, color, label in axes:
                 p_rot = rot @ vec
-                end = (round(nose[0] + p_rot[0]), round(nose[1] + p_rot[1]))
-                cv2.line(cam, nose, end, color, 2, cv2.LINE_AA)
+                end = (round(axis_origin[0] + p_rot[0]), round(axis_origin[1] + p_rot[1]))
+                cv2.line(cam, axis_origin, end, color, 2, cv2.LINE_AA)
                 cv2.putText(cam, label, end, cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
     if pose is None or state == "lost":
         cv2.rectangle(cam, (0, 0), (w, 42), (30, 30, 200), -1)
@@ -472,7 +485,7 @@ def draw_camera_debug(frame, pose, state):
 
 
 def draw_debug_view(frame, mode, state, pose, xy, trial, jitter, message, stats, settings, now):
-    cam = draw_camera_debug(frame, pose, state)
+    cam = draw_camera_debug(frame, pose, state, mode)
     canvas = draw(mode, state, pose, xy, trial, message)
     px_text = f"({pixel(xy)[0]}, {pixel(xy)[1]})" if xy is not None else "(--, --)"
     lines = [
@@ -523,7 +536,7 @@ def run(args):
         gain_y=gain_y,
         min_confidence=min_confidence,
     )
-    modes = MODES if args.compare_gaze else MODES[:2]
+    modes = MODES if args.compare_gaze else MODES[:-1]
     mode = args.mode
     pointer = Pointer() if mode == "gaze" else Pointer(mode, settings)
     gaze = GazeExtractor(W, H) if args.compare_gaze else None
@@ -534,6 +547,7 @@ def run(args):
     trial_reports = []
     jitter_reports = []
     message = ("Look around the preview to calibrate gaze before pressing T." if gaze and mode == "gaze"
+               else "Move the bridge between your eyes gently. B compares with absolute." if mode == "bridge"
                else "Turn your head to move the dot. Press T for the nine-target trial.")
 
     session_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -551,7 +565,7 @@ def run(args):
             log = csv.writer(stack.enter_context(open(trace_path, "x", newline="", encoding="utf8")))
             log.writerow(
                 "seconds,mode,state,yaw,pitch,roll,quality,center_x,center_y,x,y,target,sensitivity,gain_x,gain_y,quality_cutoff,"
-                "read_ms,facemesh_ms,pose_ms,cursor_ms,age_ms".split(",")
+                "read_ms,facemesh_ms,pose_ms,cursor_ms,age_ms,bridge_x_px,bridge_y_px,eye_span_px".split(",")
             )
         tracker = HybridTracker(camera_index=args.camera, enable_hands=False,
                                 refine_landmarks=args.compare_gaze)
@@ -593,10 +607,11 @@ def run(args):
                 stats.record_quality(mode, pose.confidence if pose else None)
 
                 active_point = xy if state == "tracking" else None
-                if trial and trial.sample(now, active_point):
+                if trial and trial.sample(now, active_point, pose):
                     report = trial.detailed_summary()
                     trial_reports.append(dict(mode=mode, settings=asdict(settings), **report))
                     print(json.dumps(dict(event="trial", mode=mode, sensitivity=settings.sensitivity,
+                                          motion_range_p05_p95=report["motion_range_p05_p95"],
                                           target_hits=report["target_hits"],
                                           total_targets=report["total_targets"],
                                           target_hit_rate_pct=report["target_hit_rate_pct"],
@@ -625,6 +640,7 @@ def run(args):
                         trial.index if trial else "", settings.sensitivity, settings.gain_x, settings.gain_y, cutoff,
                         round(read_ms, 3), round(facemesh_ms, 3),
                         round(pose_ms, 3), round(cursor_ms, 3), round(age_ms, 3),
+                        *((pose.bridge_x_px, pose.bridge_y_px, pose.eye_span_px) if pose else ("",)*3),
                     ])
                 hint = (f"Target {trial.index + 1}/9   Hold inside the ring" if trial
                         else f"Stationary test {jitter.elapsed(now):.1f}/{jitter.duration_s:.0f}s - hold still" if jitter
@@ -651,7 +667,9 @@ def run(args):
                         jitter = JitterTest(now)
                         trial = None
                     continue
-                if key == ord("m"):
+                if key == ord("b"):
+                    mode = "absolute" if mode == "bridge" else "bridge"
+                elif key == ord("m"):
                     mode = modes[(modes.index(mode) + 1) % len(modes)]
                 elif key == ord(" ") and mode != "gaze":
                     clutch = not clutch

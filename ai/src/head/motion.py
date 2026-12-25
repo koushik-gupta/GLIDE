@@ -35,7 +35,7 @@ class Pointer:
     """Hold through gaps, clutch and recalibration. Rebase at the current pixel."""
 
     def __init__(self, mode="absolute", settings=Settings()):
-        if mode not in ("relative", "absolute"):
+        if mode not in ("relative", "absolute", "bridge"):
             raise ValueError("unknown mapping")
         self.mode = mode
         self.cfg = settings
@@ -49,6 +49,7 @@ class Pointer:
         self.reference = None
         self.seed = None
         self.previous = None
+        self.bridge_span = None
 
     @property
     def quality_cutoff(self):
@@ -58,6 +59,16 @@ class Pointer:
             return round(threshold - min(.05, .125 * threshold), 12)
         return threshold
 
+    def _control_point(self, pose):
+        if self.mode != "bridge":
+            return pose.yaw, pose.pitch
+        # Fixed calibration scale prevents yaw-induced span changes moving
+        # the pointer. Convert pixels to equivalent controller units.
+        if self.bridge_span is None:
+            self.bridge_span = pose.eye_span_px
+        return (90 * pose.bridge_x_px / self.bridge_span,
+                75 * pose.bridge_y_px / self.bridge_span)
+
     def update(self, pose: Optional[Pose], now: float, clutch=False):
         cfg = self.cfg
         if clutch:
@@ -66,10 +77,11 @@ class Pointer:
         if (pose is None or not math.isfinite(now)
                 or not all(map(math.isfinite, vars(pose).values()))
                 or not self.quality_cutoff <= pose.confidence <= 1
+                or (self.mode == "bridge" and pose.eye_span_px < 32)
                 or pose.confidence == 0
                 or not 0 <= now - pose.t <= cfg.max_age
                 or (self.last_t is not None and pose.t <= self.last_t)):
-            if self.mode == "absolute" and self.reference is not None:
+            if self.mode != "relative" and self.reference is not None:
                 self.state = "lost"
                 self.previous = None
             else:
@@ -77,8 +89,8 @@ class Pointer:
             return self.xy
         dt = 0 if self.last_t is None else pose.t - self.last_t
         self.last_t = pose.t
-        angles = (pose.yaw, pose.pitch)
-        if (self.mode == "absolute" and self.reference is not None
+        angles = self._control_point(pose)
+        if (self.mode != "relative" and self.reference is not None
                 and (self.state == "lost" or dt > cfg.max_gap)):
             if dt <= 1.0:
                 # Hold the first frame, then ease from the pre-loss filter
@@ -90,6 +102,7 @@ class Pointer:
         if dt > cfg.max_gap or (self.previous is not None and
                                 math.dist(angles, self.previous) > max(6., 320 * dt)):
             self.recenter()
+            angles = self._control_point(pose)
         self.previous = angles
         if self.reference is None:
             self.state = "calibrating"

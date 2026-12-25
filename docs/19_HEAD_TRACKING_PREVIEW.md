@@ -16,7 +16,8 @@ Omit both options for head-only preview with no trace. Choose a different camera
 
 | Key | Operation |
 | --- | --- |
-| M | Cycle absolute, relative and optional gaze. Starts the new mode at centre and cancels the trial. |
+| B | Switch directly between bridge and absolute. Hold still for a new neutral. |
+| M | Cycle absolute, relative, bridge and optional gaze. Starts the new mode at centre and cancels the trial. |
 | R | Relearn head neutral at the current pointer. In gaze mode reset the percentile calibration. |
 | Space | Toggle clutch. Move the head back to neutral while frozen, then press again and hold still. |
 | + / − | Change head sensitivity in 0.1 increments and restart calibration. |
@@ -26,6 +27,14 @@ Omit both options for head-only preview with no trace. Choose a different camera
 | Q or Escape | Close and release the camera. |
 
 Calibrate gaze by looking around the window for a few seconds. Gaze uses the existing adaptive iris mapper with blink suppression. Head-only mode disables hand and iris inference. In comparison mode the extra iris processing can affect timings.
+
+## Compare bridge movement with head rotation
+
+Run `python tools/head_preview.py --mode bridge --debug`. The yellow ring marks landmark 168 between the eyes. Move that point slightly across the mirrored image. Leaning moves the pointer too. Pose quality still gates tracking. The nose axes in absolute mode show orientation estimated from eight landmarks.
+
+Bridge mode uses the outer eye-corner distance in pixels at calibration as a fixed scale. Each eye span corresponds to 90 horizontal or 75 vertical controller units. With default gains and dead bands, moving from neutral to an edge takes about 21% of that span horizontally or 11% vertically. These are displacement settings, not measured head angles. Press R after changing seating distance.
+
+Run T and J, then press B, hold still and repeat under the same lighting and distance. Compare hits, availability and RMS jitter. Each trial's `motion_range_p05_p95` reports the 95th minus 5th percentile for yaw, pitch and bridge coordinates during valid tracking. Lower angular ranges with similar accuracy suggest less turning. Check whether this requires more leaning or increases drift. Press Q to save debug results.
 
 ## Motion contract
 

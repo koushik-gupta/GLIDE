@@ -24,6 +24,9 @@ class Pose:
     confidence: float
     center_x: float
     center_y: float
+    bridge_x_px: float = 0.
+    bridge_y_px: float = 0.
+    eye_span_px: float = 0.
 
 
 def estimate(frame, focal_px=None, *, min_confidence=.4):
@@ -67,4 +70,5 @@ def estimate(frame, focal_px=None, *, min_confidence=.4):
     roll = degrees(atan2(rotation[1, 0], rotation[0, 0]))
     if abs(yaw) > 60 or abs(pitch) > 50 or abs(roll) > 50 or quality < min_confidence:
         return None
-    return Pose(frame.capture_t, yaw, pitch, roll, quality, *map(float, center))
+    return Pose(frame.capture_t, yaw, pitch, roll, quality, *map(float, center),
+                *map(float, uv[INDICES.index(168)]), float(span))
