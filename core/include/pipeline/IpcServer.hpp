@@ -15,6 +15,7 @@
 
 #include "gesture/GestureEvent.hpp"
 #include "pipeline/InputRouter.hpp"
+#include "pipeline/BridgeGate.hpp"
 #include "platform/IInputBackend.hpp"
 #include "protocol/MessageEnvelope.hpp"
 
@@ -88,6 +89,8 @@ public:
     /// Resolve the default secure per-user IPC endpoint for the current platform.
     static std::string default_endpoint();
 
+    // Configure before start. The gate must outlive the server.
+    void restrict_to_bridge(BridgeGate& gate) { m_bridge = &gate; }
     bool start();
     void stop();
     bool is_running() const noexcept { return m_running.load(); }
@@ -138,6 +141,7 @@ private:
     static int64_t now_ms() noexcept;
 
     IpcServerCallbacks   m_callbacks;
+    BridgeGate*          m_bridge = nullptr;
     InputRouter*         m_bound_router = nullptr;
     std::string          m_endpoint;
     bool                 m_owns_endpoint = false;

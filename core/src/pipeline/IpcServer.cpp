@@ -1108,7 +1108,7 @@ bool IpcServer::process_single_line(
 
     // Legacy v0 GestureEvent path
     if (env.type == protocol::MessageType::GestureEvent) {
-        if (m_callbacks.on_gesture_event) {
+        if (!m_bridge && m_callbacks.on_gesture_event) {
             gesture::GestureEvent ev{};
             std::string err;
             if (parse_gesture_event_json(env.raw_json, ev, &err)) {
@@ -1154,6 +1154,7 @@ bool IpcServer::process_single_line(
             return false;
         }
 
+        if (m_bridge) m_bridge->pause();
         handshake_done    = true;
         session_id        = env.session_id;
         last_seq          = env.sequence;
@@ -1208,9 +1209,17 @@ bool IpcServer::process_single_line(
 
     // 5. Dispatch message and propagate structured outcome
     DispatchOutcome outcome;
-    if (m_callbacks.on_message) {
+    if (m_bridge && !m_bridge->allows(env)) {
+        outcome.status = platform::ResultStatus::PERMISSION_DENIED;
+        outcome.message = "Bridge control paused, stale or unsupported command";
+    } else if (m_callbacks.on_message) {
         try {
             outcome = m_callbacks.on_message(env);
+            if (m_bridge && env.type == protocol::MessageType::HealthStatus
+                    && !outcome.custom_payload_json.empty()) {
+                outcome.custom_payload_json.insert(outcome.custom_payload_json.size() - 1,
+                                                   m_bridge->health_fields());
+            }
         } catch (const std::exception& e) {
             outcome.status  = platform::ResultStatus::INTERNAL_ERROR;
             outcome.message = std::string("Exception during dispatch: ") + e.what();

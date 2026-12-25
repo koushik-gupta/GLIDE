@@ -140,6 +140,7 @@ int main(int argc, char* argv[]) {
     int64_t watchdog_ms = 2000;
     FakeBackend::Config cfg;
     bool multi_display = false;
+    bool bridge_only = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
@@ -158,6 +159,8 @@ int main(int argc, char* argv[]) {
             cfg.fail_scroll = true;
         } else if (std::strcmp(argv[i], "--fail-key") == 0) {
             cfg.fail_key_action = true;
+        } else if (std::strcmp(argv[i], "--bridge-only") == 0) {
+            bridge_only = true;
         } else if (std::strcmp(argv[i], "--multi-display") == 0) {
             multi_display = true;
         } else if (std::strcmp(argv[i], "--no-stdin") == 0) {
@@ -181,9 +184,11 @@ int main(int argc, char* argv[]) {
         cfg.permission_denied ? "Fake permission denied" : "FakeBackend ready"
     );
 
+    BridgeGate gate;
     IpcServer server(router, custom_endpoint, []() {
         g_host_running.store(false);
     });
+    if (bridge_only) server.restrict_to_bridge(gate);
     server.set_watchdog_timeout_ms(watchdog_ms);
 
     if (!server.start()) {
@@ -267,6 +272,11 @@ int main(int argc, char* argv[]) {
                     {"secondary", 1920.0, -200.0, 2560.0, 1440.0, 2.0, false},
                 });
                 std::cout << "OK\n"; std::cout.flush();
+            } else if (line == "BRIDGE_TOGGLE" || line == "BRIDGE_CENTER" || line == "BRIDGE_MOUSE") {
+                if (line == "BRIDGE_TOGGLE") gate.toggle();
+                else if (line == "BRIDGE_CENTER") gate.recenter();
+                else gate.pause();
+                std::cout << "OK" << std::endl;
             } else if (line == "PAUSE_SESSION") {
                 std::cerr << "[test-host] PAUSE_SESSION received; entering router.pause_session()" << std::endl;
                 const auto result = router.pause_session();

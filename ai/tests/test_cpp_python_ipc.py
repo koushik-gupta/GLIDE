@@ -1006,3 +1006,44 @@ def test_acknowledged_right_click_and_pause_release(record_property):
     finally:
         client.disconnect()
         host.stop()
+
+
+def test_bridge_only_native_gate_and_controller():
+    from head.desktop import DesktopBridge
+    host = CppTestHostProcess(extra_args=["--bridge-only", "--multi-display"])
+    client = InputClient(endpoint=host.start(), auto_recover_quarantine=False)
+    try:
+        assert client.connect(timeout=3)
+        bridge = DesktopBridge(client)
+        bridge.step(None, center=True)
+        assert bridge.status == "paused" and not client.resume()
+        assert host.command("SET_CURSOR 0.2 0.3 primary") == "OK"
+        host.command("BRIDGE_TOGGLE")
+        bridge.step(None)
+        assert bridge.pointer.xy == pytest.approx((.2, .3))
+        assert not client.paused
+        token = f"bridge-{bridge.epoch}"
+        assert client.move(.25, .75, source=token)
+        assert not client.move(.1, .1, source="hand")
+        assert not client.move(.1, .1, source=token, display_id="secondary")
+        assert not client.set_button(MouseButton.LEFT, True, wait=True)
+        assert not client.scroll(0., 1., wait=True)
+        host.command("BRIDGE_MOUSE")
+        assert not client.move(.1, .1, source=token)
+        bridge.step(None)
+        assert client.paused
+        host.command("BRIDGE_TOGGLE")
+        bridge.step(None)
+        assert not client.move(.1, .1, source=token)
+        host.command("BRIDGE_CENTER")
+        bridge.step(None)
+        bridge.step(None)
+        snap = host.dump_state()
+        assert snap["move_count"] == 2
+        assert snap["cursor_x"] == snap["cursor_y"] == .5
+        assert snap["buttons_down_count"] == snap["keys_down_count"] == 0
+        assert client.emergency_stop()
+        assert not client.move(.1, .1, source=f"bridge-{bridge.epoch}")
+    finally:
+        client.disconnect()
+        host.stop()

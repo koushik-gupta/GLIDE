@@ -43,6 +43,19 @@ void signal_handler(int /*signal*/) {
 
 #if defined(_WIN32)
 namespace {
+    constexpr int HOTKEY_CENTER = 3; // Ctrl+Alt+Home
+    gestureflow::pipeline::BridgeGate bridge_gate;
+
+    // Never acquire router/backend locks here. SendInput on the IPC thread
+    // can be waiting for the hook thread to return.
+    LRESULT CALLBACK observe_mouse(int code, WPARAM message, LPARAM data) {
+        if (code == HC_ACTION && bridge_gate.enabled()) {
+            const auto* event = reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+            if (!(event->flags & LLMHF_INJECTED)) bridge_gate.pause();
+        }
+        return CallNextHookEx(nullptr, code, message, data);
+    }
+
     constexpr int HOTKEY_PAUSE = 1;  // Ctrl+Shift+G
     constexpr int HOTKEY_STOP  = 2;  // Ctrl+Shift+Q
 }
@@ -56,11 +69,17 @@ int main(int argc, char* argv[]) {
 
     std::string custom_endpoint;
     bool allow_xwayland = false;
+    bool bridge_only = false;
+    unsigned long parent_pid = 0;
     int64_t watchdog_ms = gestureflow::pipeline::IpcServer::DEFAULT_WATCHDOG_MS;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
             custom_endpoint = argv[++i];
+        } else if (std::strcmp(argv[i], "--bridge-only") == 0) {
+            bridge_only = true;
+        } else if (std::strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) {
+            parent_pid = std::strtoul(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--allow-xwayland") == 0) {
             allow_xwayland = true;
         } else if (std::strcmp(argv[i], "--watchdog-ms") == 0 && i + 1 < argc) {
@@ -108,6 +127,22 @@ int main(int argc, char* argv[]) {
         []() { g_running.store(false); }
     );
     ipc_server.set_watchdog_timeout_ms(watchdog_ms);
+#if defined(_WIN32)
+    HHOOK mouse_hook = nullptr;
+    HANDLE parent = nullptr;
+    if (bridge_only) {
+        parent = OpenProcess(SYNCHRONIZE, FALSE, parent_pid);
+        if (!parent || custom_endpoint.empty() || !pause_hotkey_registered || !stop_hotkey_registered ||
+            !RegisterHotKey(nullptr, HOTKEY_CENTER, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_HOME) ||
+            !(mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, observe_mouse, GetModuleHandleW(nullptr), 0))) {
+            std::cerr << "Bridge startup refused. Check engine, global shortcuts and mouse hook.\n";
+            return 1;
+        }
+        ipc_server.restrict_to_bridge(bridge_gate);
+    }
+#else
+    if (bridge_only) return 1;
+#endif
 
     if (!ipc_server.start()) {
         std::cerr << "[GestureFlow Engine] Failed to start secure local IPC server.\n";
@@ -122,12 +157,13 @@ int main(int argc, char* argv[]) {
 
     // ── 4. Main event loop ────────────────────────────────────────────────────
     while (g_running.load()) {
-        if (router.poll_emergency_hotkey() == gestureflow::platform::EmergencyHotkeyAction::EmergencyStop) {
+        if (!bridge_only && router.poll_emergency_hotkey() == gestureflow::platform::EmergencyHotkeyAction::EmergencyStop) {
             std::cout << "[GestureFlow Engine] Native emergency stop triggered.\n";
             g_running.store(false);
             break;
         }
 #if defined(_WIN32)
+        if (bridge_only && WaitForSingleObject(parent, 0) != WAIT_TIMEOUT) break;
         MSG message{};
         while (PeekMessage(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) {
@@ -137,6 +173,16 @@ int main(int argc, char* argv[]) {
             if (message.message != WM_HOTKEY) {
                 TranslateMessage(&message);
                 DispatchMessage(&message);
+                continue;
+            }
+            if (bridge_only) {
+                if (message.wParam == HOTKEY_STOP) {
+                    bridge_gate.pause();
+                    g_running.store(false);
+                    break;
+                }
+                if (message.wParam == HOTKEY_PAUSE) bridge_gate.toggle();
+                if (message.wParam == HOTKEY_CENTER) bridge_gate.recenter();
                 continue;
             }
             if (message.wParam == HOTKEY_PAUSE) {
@@ -154,7 +200,11 @@ int main(int argc, char* argv[]) {
                 break;
             }
         }
-        Sleep(10);
+        if (bridge_only && bridge_gate.enabled() &&
+            ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+              GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1) |
+              GetAsyncKeyState(VK_XBUTTON2)) & 0x8000)) bridge_gate.pause();
+        Sleep(bridge_only ? 2 : 10);
 #else
         struct timespec ts{0, 10'000'000};
         nanosleep(&ts, nullptr);
@@ -163,6 +213,14 @@ int main(int argc, char* argv[]) {
 
     // ── 5. Orderly Shutdown ───────────────────────────────────────────────────
     std::cout << "[GestureFlow Engine] Shutting down...\n";
+#if defined(_WIN32)
+    if (bridge_only) {
+        bridge_gate.pause();
+        UnhookWindowsHookEx(mouse_hook);
+        UnregisterHotKey(nullptr, HOTKEY_CENTER);
+        CloseHandle(parent);
+    }
+#endif
     router.shutdown();
     ipc_server.stop();
 
