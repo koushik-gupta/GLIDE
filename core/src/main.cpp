@@ -72,12 +72,15 @@ int main(int argc, char* argv[]) {
     bool bridge_only = false;
     bool hand_only = false;
     bool hand_buttons = false;
+    bool voice_controls = false;
     unsigned long parent_pid = 0;
     int64_t watchdog_ms = gestureflow::pipeline::IpcServer::DEFAULT_WATCHDOG_MS;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
             custom_endpoint = argv[++i];
+        } else if (std::strcmp(argv[i], "--voice-controls") == 0) {
+            voice_controls = true;
         } else if (std::strcmp(argv[i], "--enable-hand-buttons") == 0) {
             hand_buttons = true;
         } else if (std::strcmp(argv[i], "--hand-only") == 0) {
@@ -144,7 +147,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "Bridge startup refused. Check engine, global shortcuts and mouse hook.\n";
             return 1;
         }
-        if (hand_only) bridge_gate.enable_hand_mode(hand_buttons);
+        if (hand_only) bridge_gate.enable_hand_mode(hand_buttons, voice_controls);
         ipc_server.restrict_to_bridge(bridge_gate);
     }
 #else

@@ -75,8 +75,8 @@ class DesktopBridge:
 
         return True
 
-    def step(self, pose, *, center=False):
-        if not self._prepare(center):
+    def step(self, pose, *, center=False, info=None):
+        if not self._prepare(center, info):
             return
         point = self.pointer.update(pose, time.perf_counter())
         self.status = self.pointer.state

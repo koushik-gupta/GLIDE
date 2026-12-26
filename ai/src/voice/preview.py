@@ -63,13 +63,21 @@ class Trial:
 def listen(args, stop, events):
     """Capture and segment on a worker. At most one pending decode per engine."""
 
+    request = getattr(args, "question", None)
+
     def send(*event):
         events.put(event, timeout=.25)
 
     def decode(name, provider, utterance):
         result = provider.transcribe(utterance.audio_samples, utterance.audio_duration_ms)
         start = utterance.t_speech_start_monotonic_ms
-        decision = filters[name].check(result, start, utterance.t_speech_end_monotonic_ms)
+        end = utterance.t_speech_end_monotonic_ms
+        if request is not None and result.transcript_normalized == "hey glide":
+            if (result.metrics.min_token_prob >= .85 and end - start <= 2000
+                    and 0 <= result.t_stt_complete_monotonic_ms - end <= 1000):
+                send("wake")
+            return
+        decision = filters[name].check(result, start, end)
         send("result", name, start, result.transcript_raw, decision)
 
     try:
@@ -80,14 +88,34 @@ def listen(args, stop, events):
             providers = {}
             for name in args.engines:
                 if name == "vosk":
-                    provider = VoskProvider(args.vosk_model)
+                    provider = (VoskProvider(args.vosk_model, wake=True) if request is not None
+                                else VoskProvider(args.vosk_model))
                 else:
                     provider = FasterWhisperSttProvider(SttConfig(
                         model_name=args.model, cpu_threads=2, short_commands=True,
                         initial_prompt="Computer voice commands. " + ". ".join(COMMANDS) + "."))
                 providers[name] = provider
                 stack.callback(provider.close)
+            if request is not None:
+                whisper = None
+
+                def transcribe_question(clip):
+                    nonlocal whisper
+                    try:
+                        if whisper is None:
+                            whisper = FasterWhisperSttProvider(SttConfig(
+                                model_name=args.model, cpu_threads=2, initial_prompt=""))
+                        result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
+                        send("draft", result.transcript_raw.strip())
+                    except Exception:
+                        send("draft", "")
+
             filters = {name: CommandFilter(name) for name in providers}
+            def close_whisper():
+                if request is not None and whisper is not None:
+                    whisper.close()
+
+            stack.callback(close_whisper)
             pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(providers)))
             pending = {}
             capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6),
@@ -100,6 +128,9 @@ def listen(args, stop, events):
             send("ready", capture.device_name)
             segmenter = UtteranceManager(UtteranceConfig(
                 min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=4))
+            question_segmenter = UtteranceManager(UtteranceConfig(
+                min_silence_duration_ms=700, max_utterance_seconds=12))
+            question_until = 0
             last = None
             blocked = False
             quiet = 0
@@ -117,6 +148,10 @@ def listen(args, stop, events):
                 if last and (frame.frame_index != last.frame_index + 1 or
                              frame.captured_monotonic_ms - last.captured_monotonic_ms > 200):
                     segmenter.reset()
+                    question_segmenter.reset()
+                    if question_until:
+                        send("draft", "")
+                        question_until = 0
                     vad.reset_states()
                     blocked, quiet = True, 0
                     send("notice", "Audio gap - waiting for quiet")
@@ -128,7 +163,28 @@ def listen(args, stop, events):
                     quiet = 0 if assessment.is_speech_continuing else quiet + 1
                     blocked = quiet < 7
                     continue
-                _, utterance = segmenter.process_frame(frame, assessment)
+                if request is not None and request.is_set():
+                    request.clear()
+                    segmenter.reset()
+                    question_segmenter.reset()
+                    question_until = frame.captured_monotonic_ms + 7000
+                    send("listening")
+                if question_until:
+                    if frame.captured_monotonic_ms > question_until and not question_segmenter.in_speech:
+                        question_until = 0
+                        send("draft", "")
+                        continue
+                    _, clip = question_segmenter.process_frame(frame, assessment)
+                    if clip is not None:
+                        question_until = 0
+                        pending["question"] = pool.submit(transcribe_question, clip)
+                        blocked, quiet = True, 0
+                    continue
+                if "question" in pending:
+                    continue
+                onset, utterance = segmenter.process_frame(frame, assessment)
+                if onset and getattr(args, "desktop", False):
+                    send("onset", onset.t_speech_start_monotonic_ms)
                 if utterance is None:
                     continue
                 start = utterance.t_speech_start_monotonic_ms

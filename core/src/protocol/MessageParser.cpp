@@ -808,6 +808,10 @@ ParseResult parse_message(const std::string& json) {
             }
 
             case MessageType::Scroll: {
+                if (p_obj.count("source") && !get_strict_string(p_obj, "source", env.scroll.source)) {
+                    result.error = "scroll: invalid source";
+                    return result;
+                }
                 const bool has_h = p_obj.find("horizontal") != p_obj.end();
                 const bool has_v = p_obj.find("vertical") != p_obj.end();
                 if (!has_h && !has_v) {

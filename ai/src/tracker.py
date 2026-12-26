@@ -166,6 +166,7 @@ class HybridTracker:
         capture_t: Optional[float] = None,
         run_face: bool = True,
         flip_horizontal: bool = True,
+        run_hand: bool = True,
     ) -> TrackerFrame:
         import cv2 as _cv2
         t_now = time.perf_counter() if capture_t is None else float(capture_t)
@@ -180,7 +181,7 @@ class HybridTracker:
         handedness_label = "Right"
         hand_res = None
 
-        if self.hands is not None:
+        if self.hands is not None and run_hand:
             # Give the hand model context around a crop near either side.
             # Restore landmarks to the original mirrored frame below.
             pad = round(.08 * w) if getattr(self, "hand_edge_padding", False) else 0
@@ -241,7 +242,7 @@ class HybridTracker:
     RECONNECT_COOLDOWN_S = 0.25
 
     def read_with_status(
-        self, run_face: bool = True, flip_horizontal: bool = True
+        self, run_face: bool = True, flip_horizontal: bool = True, run_hand: bool = True
     ) -> TrackerFrame:
         """
         Acquire and process a camera frame, always returning a TrackerFrame with
@@ -357,6 +358,7 @@ class HybridTracker:
                 frame,
                 capture_t=capture_t,
                 run_face=run_face,
+                **({} if run_hand else {"run_hand": False}),
                 flip_horizontal=flip_horizontal,
             )
             tf.status = FrameStatus.OK

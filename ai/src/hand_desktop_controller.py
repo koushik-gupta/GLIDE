@@ -39,8 +39,9 @@ class DesktopHand(DesktopBridge):
         self.down = True
         return True
 
-    def step(self, frame, *, center=False):
-        info = self.health()
+    def step(self, frame, *, center=False, info=None):
+        if info is None:
+            info = self.health()
         if center or info["bridge_epoch"] != self.epoch or not info["bridge_active"]:
             self._release()
             self.pointer.reset()

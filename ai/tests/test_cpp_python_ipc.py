@@ -1086,3 +1086,24 @@ def test_hand_gate_button_permissions_override_and_camera_stall(buttons):
     finally:
         client.disconnect()
         host.stop()
+
+
+def test_voice_scroll_gate():
+    host = CppTestHostProcess(extra_args=["--hand-only", "--enable-hand-buttons", "--voice-controls"])
+    client = InputClient(endpoint=host.start(), heartbeat_interval=.1)
+    try:
+        assert client.connect(timeout=3)
+        host.command("BRIDGE_TOGGLE")
+        health = client.query_health()
+        assert health["voice_controls"]
+        source = f"voice-{health['bridge_epoch']}"
+        assert client.resume()
+        assert client.scroll(vertical=1, source=source)
+        assert not client.scroll(vertical=2, source=source)
+        assert not client.scroll(horizontal=1, source=source)
+        assert not client.scroll(vertical=1)
+        host.command("BRIDGE_MOUSE")
+        assert not client.scroll(vertical=-1, source=source)
+    finally:
+        client.disconnect()
+        host.stop()

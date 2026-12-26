@@ -18,10 +18,14 @@ class BridgeGate {
         while (!state.compare_exchange_weak(old, ((old | 3ULL) + 1) | flags)) {}
     }
 
-    bool hand = false, buttons = false;
+    bool hand = false, buttons = false, voice = false;
 
 public:
-    void enable_hand_mode(bool allow_buttons) noexcept { hand = true; buttons = allow_buttons; }
+    void enable_hand_mode(bool allow_buttons, bool voice_controls = false) noexcept {
+        hand = true;
+        buttons = allow_buttons;
+        voice = voice_controls;
+    }
     bool hand_mode() const noexcept { return hand; }
     uint64_t epoch() const noexcept { return state.load(); }
     void pause() noexcept { transition(0); }
@@ -34,6 +38,7 @@ public:
     std::string health_fields() const {
         const auto snapshot = state.load();
         return ",\"bridge_epoch\":" + std::to_string(snapshot)
+            + ",\"voice_controls\":" + (voice ? "true" : "false")
             + ",\"hand_buttons\":" + (buttons ? "true" : "false")
             + ",\"hand_mode\":" + (hand ? "true" : "false")
             + ",\"bridge_active\":" + ((snapshot & active) ? "true" : "false")
@@ -53,6 +58,12 @@ public:
                 return buttons && (snapshot & active)
                     && (env.button_set.button == "left" || env.button_set.button == "right")
                     && env.button_set.source == "hand-" + std::to_string(snapshot);
+            }
+            case Type::Scroll: {
+                const auto snapshot = state.load();
+                return voice && (snapshot & active) && env.scroll.horizontal == 0
+                    && (env.scroll.vertical == 1 || env.scroll.vertical == -1)
+                    && env.scroll.source == "voice-" + std::to_string(snapshot);
             }
             case Type::Heartbeat:
             case Type::HealthStatus:

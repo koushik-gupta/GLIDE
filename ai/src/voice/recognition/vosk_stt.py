@@ -14,7 +14,7 @@ DEFAULT_MODEL = "vosk-model-small-en-us-0.15"
 
 
 class VoskProvider(SttProvider):
-    def __init__(self, directory):
+    def __init__(self, directory, *, wake=False):
         if directory is not None and not (Path(directory) / "am/final.mdl").is_file():
             raise ValueError("Pass --vosk-model pointing to the extracted small English model folder")
         from vosk import KaldiRecognizer, Model
@@ -23,7 +23,7 @@ class VoskProvider(SttProvider):
         except SystemExit as exc:
             raise RuntimeError("Vosk model unavailable. Supply --vosk-model PATH.") from exc
         self.decoder = KaldiRecognizer
-        self.grammar = json.dumps([*VOCABULARY, "no", "not", "do not", "never", "[unk]"])
+        self.grammar = json.dumps([*VOCABULARY, *(["hey glide"] if wake else []), "no", "not", "do not", "never", "[unk]"])
 
     def transcribe(self, audio_samples_16k, audio_duration_ms):
         start = time.perf_counter()

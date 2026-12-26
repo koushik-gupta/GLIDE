@@ -79,6 +79,7 @@ struct ButtonSetPayload {
 };
 
 struct ScrollPayload {
+    std::string source;
     double horizontal = 0.0;
     double vertical   = 0.0;
 };

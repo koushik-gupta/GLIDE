@@ -1920,6 +1920,7 @@ class InputClient:
         horizontal: float = 0.0,
         vertical: float = 0.0,
         *,
+        source: Optional[str] = None,
         wait: bool = True,
         timeout: Optional[float] = None,
     ) -> bool:
@@ -1930,7 +1931,7 @@ class InputClient:
         v = max(-10.0, min(10.0, float(vertical)))
         rec = self.send_command(
             "scroll",
-            {"horizontal": h, "vertical": v},
+            {"horizontal": h, "vertical": v, **({"source": source} if source else {})},
             critical=True,
             wait=wait,
             timeout=timeout,
