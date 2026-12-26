@@ -20,6 +20,7 @@ from voice.intent import resolve, Reply
 from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA
 from input_client import InputClient
+from island.state import snapshot
 from tracker import HybridTracker
 from unified_control import UnifiedControl
 from voice.preview import listen
@@ -36,6 +37,7 @@ class Dialogue:
         self.future = None
         self.draft = ""
         self.text = "Say Hey Glide, then wait for the prompt. A also works." if request else ""
+        self.welcome = self.text
         self.expiry = 0
         self.session = None
         self.proposal = ""
@@ -67,6 +69,17 @@ class Dialogue:
             self.waiting = True
             self.text = "Preparing microphone..."
             self.request.set()
+
+    def typed(self, text, control):
+        if not self.request or self.waiting or self.future or self.draft or self.proposal:
+            return
+        if control.hand.down or control.held_until or control.scroll_until:
+            self.text = "Finish the drag or scroll before asking."
+            return
+        if self.speaker and self.speaker.busy.is_set():
+            return
+        self.session = self._session(control)
+        self.review(text)
 
     def review(self, text):
         self.waiting = False
@@ -142,7 +155,7 @@ class Dialogue:
             self.future = None
 
 
-def run(args):
+def run(args, link=None):
     if sys.platform != "win32":
         raise RuntimeError("Use tools/assistant.py for text chat outside Windows.")
     if not args.engine.is_file():
@@ -190,17 +203,31 @@ def run(args):
         stack.callback(worker.join, timeout=1)
         stack.callback(stop.set)
         stack.callback(control.release)
-        cv2.namedWindow(TITLE, cv2.WINDOW_AUTOSIZE)
-        stack.callback(cv2.destroyWindow, TITLE)
+        if link is None:
+            cv2.namedWindow(TITLE, cv2.WINDOW_AUTOSIZE)
+            stack.callback(cv2.destroyWindow, TITLE)
+        level, event = 0., 0
         key, ready = -1, False
         while proc.poll() is None and client.connected:
+            if link and link.stop.is_set():
+                break
             head = control.mode == "head"
             frame = camera.read_with_status(run_face=head, run_hand=not head)
+            if link:
+                if link.stop.is_set():
+                    break
+                key, typed = link.read()
             control.step(frame, clock(), center=key in (67, 99))
+            if link and ready and typed:
+                dialogue.typed(typed, control)
+            if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):
+                control.message = control.hand.pointer.action.replace("_", " ")
+                event += 1
             dialogue.update(key, control, media)
             feedback = media.poll()
             if feedback:
                 control.message = feedback
+                event += 1
             if ready and key in (65, 97):
                 dialogue.begin(control)
             while True:
@@ -210,7 +237,11 @@ def run(args):
                     break
                 if kind in ("result", "onset", "wake") and args.speaker and args.speaker.muted():
                     continue
-                if kind == "ready":
+                if kind in ("ready", "notice"):
+                    event += 1
+                if kind == "level":
+                    level = data[0]
+                elif kind == "ready":
                     ready = True
                     control.message = "Local voice ready"
                 elif kind == "error":
@@ -227,6 +258,7 @@ def run(args):
                 elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
                 elif kind == "result" and not (dialogue.waiting or dialogue.draft):
+                    event += 1
                     _, start, _, decision = data
                     if decision.command and dialogue.future:
                         dialogue.session = None
@@ -242,6 +274,9 @@ def run(args):
                         control.command(decision.command, start, clock())
             if stop.is_set() or not worker.is_alive():
                 raise RuntimeError("Audio worker stopped.")
+            if link:
+                link.view = snapshot(dialogue, control, ready, level, event)
+                continue
             status = "voice hold" if control.held_until else control.pointer.status
             if control.scroll_until:
                 status = "voice scroll up" if control.direction > 0 else "voice scroll down"
@@ -270,12 +305,21 @@ if __name__ == "__main__":
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--assistant", action="store_true", help="Enable confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
+    parser.add_argument("--classic", action="store_true", help="Use the original OpenCV status window")
     parser.add_argument("--model", default="tiny.en")
     parser.add_argument("--vosk-model", type=Path)
     parser.add_argument("--device", type=int)
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
-        run(parser.parse_args())
+        args = parser.parse_args()
+        if not args.classic:
+            try:
+                from island.app import launch
+            except ImportError as exc:
+                print("Island unavailable:", exc, "Install ai/requirements-island.txt. Using classic panel.")
+            else:
+                sys.exit(launch(lambda link: run(args, link)))
+        run(args)
     except (RuntimeError, ValueError, OSError, cv2.error) as exc:
         parser.error(str(exc))

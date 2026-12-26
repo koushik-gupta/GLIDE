@@ -1,0 +1,76 @@
+"""The UI receives immutable snapshots, never a client, camera or credential."""
+from dataclasses import dataclass
+from queue import Empty, Full, Queue
+from threading import Event
+from time import monotonic
+
+
+@dataclass(frozen=True)
+class View:
+    phase: str = "starting"
+    detail: str = ""
+    mode: str = "head"
+    status: str = "paused"
+    message: str = ""
+    ready: bool = False
+    assistant: bool = False
+    level: float = 0.
+    expiry: int = 0
+    event: int = 0
+
+    @property
+    def identity(self):
+        return self.phase, self.detail, self.expiry
+
+
+def snapshot(dialogue, control, ready, level, event):
+    status = "voice hold" if control.held_until else control.pointer.status
+    if control.scroll_until:
+        status = "scroll up" if control.direction > 0 else "scroll down"
+    if not control.armed:
+        status = "paused"
+    phase, detail = "idle", ""
+    if dialogue.proposal:
+        phase, detail = "proposal", dialogue.proposal
+    elif dialogue.draft:
+        phase, detail = "review", dialogue.draft
+    elif dialogue.waiting:
+        phase, detail = "listening", dialogue.text
+    elif dialogue.future:
+        phase = "thinking"
+    elif dialogue.speaker and dialogue.speaker.busy.is_set():
+        phase, detail = "speaking", dialogue.text
+    elif dialogue.text and dialogue.text != dialogue.welcome:
+        phase, detail = "reply", dialogue.text
+    elif not ready:
+        phase = "starting"
+    return View(phase, detail, control.mode, status, control.message, ready,
+                dialogue.request is not None, level, dialogue.expiry, event)
+
+
+class Link:
+    """Drop old frames. Never replay a key intended for another review."""
+    def __init__(self):
+        self.view = View()
+        self.stop = Event()
+        self.done = Event()
+        self.actions = Queue(maxsize=4)
+        self.error = ""
+
+    def post(self, key, text="", *, shown):
+        if shown != self.view.identity or self.stop.is_set():
+            return False
+        try:
+            self.actions.put_nowait((monotonic(), shown, key, text))
+        except Full:
+            return False
+        return True
+
+    def read(self):
+        try:
+            sent, identity, key, text = self.actions.get_nowait()
+        except Empty:
+            return -1, ""
+        if monotonic() - sent > .8 or self.view.identity != identity:
+            return -1, ""
+        return key, text
