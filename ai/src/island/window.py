@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QTimer, QRectF, QPointF, Q
 from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QGraphicsOpacityEffect, QApplication
 from .art import (LIVE, INK, MUTED, font, rgba, waveform, shell, flight, draw_trail,
-                  outline, draw_shell, glass_path, LOGO_W, LOGO_H)
+                  outline, draw_shell, glass_path, glider, LOGO_W, LOGO_H, WINGSPAN)
 from . import platform_ui
 
 W, H = 430, 340
@@ -225,6 +225,13 @@ class Island(QWidget):
         self.anim.setCurrentTime(0 if start_collapsed else self.anim.duration())
         self.anim.valueChanged.connect(self.advance)
         self.anim.finished.connect(self.finish_transition)
+        self.intro = None
+        if start_collapsed:
+            self.intro = QVariantAnimation(self)
+            self.intro.setDuration(840)
+            self.intro.setStartValue(0.)
+            self.intro.setEndValue(1.)
+            self.intro.valueChanged.connect(lambda _: self.update())
         self.outside = QTimer(self)
         self.outside.timeout.connect(self.check_outside)
         self.timer = QTimer(self)
@@ -322,6 +329,8 @@ class Island(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.intro and self.intro.currentTime() == 0:
+            self.intro.start()
         QTimer.singleShot(0, self, self.place_glass)
 
     def place_glass(self):
@@ -418,6 +427,8 @@ class Island(QWidget):
         self.update()
 
     def toggle(self):
+        if self.intro and self.intro.state() == QAbstractAnimation.Running:
+            self.intro.setCurrentTime(self.intro.duration())
         reversing = bool(self.anim.state().value)
         self.collapsed = not self.collapsed
         self.fade.setOpacity(ease(self.progress, .71, 1.))
@@ -557,6 +568,8 @@ class Island(QWidget):
 
     def closeEvent(self, event):
         self.anim.stop()
+        if self.intro:
+            self.intro.stop()
         self.backdrop.close()
         self.link.stop.set()
         self.outside.stop()
@@ -573,6 +586,9 @@ class Island(QWidget):
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         v = self.view
         phase = v.phase
+        if self.intro and self.intro.state() == QAbstractAnimation.Running:
+            self.paint_intro(p, self.intro.currentValue())
+            return
         u = self.progress
         home = not self.page and phase in ("starting", "idle", "listening", "thinking")
         if u > 0:
@@ -647,6 +663,15 @@ class Island(QWidget):
             if phase in ("review", "proposal"):
                 seconds = max(0, int(v.expiry/1000-monotonic()+1))
                 label(p, f"{seconds}s", 300, 287, 42, 13, MUTED, Qt.AlignRight | Qt.AlignVCenter)
+
+    def paint_intro(self, p, u):
+        # Start as a small fold, catch air, then land on the live idle pose.
+        size = .14 + .86*ease(u, 0., .38)
+        rise = 7*(1-ease(u, 0., .50)) - 4*(ease(u, .20, .54)-ease(u, .54, 1.))
+        flick = ease(u, .31, .60)-ease(u, .60, .97)
+        p.setOpacity(ease(u, 0., .16))
+        glider(p, LOGO_W/2, LOGO_H/2+rise, WINGSPAN*size, self.t, self.view.phase,
+               .55*flick, docked=1., folded=1-ease(u, .17, .78), wake=ease(u, .42, .65))
 
     def paint_glass(self, p):
         p.save()

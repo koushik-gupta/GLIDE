@@ -235,6 +235,57 @@ def test_menu_keyboard_navigation(panel, app):
     assert panel.collapsed
 
 
+def test_launcher_unfolds_once_then_matches_normal_idle(app):
+    from island.window import Island
+    w = Island(Link(), start_collapsed=True)
+    w.timer.stop()
+    w.backdrop.place = Mock()
+    w.show()
+    app.processEvents()
+    w.t = .5
+    bounds = w.geometry()
+    widths = []
+    for ms in (0, 160, 390, 540, 839, 840):
+        w.intro.setCurrentTime(ms)
+        image = w.grab().toImage()
+        widths.append(sum(any(image.pixelColor(x, y).alpha() > 80 for y in range(image.height()))
+                          for x in range(image.width())))
+        assert w.geometry() == bounds and w.collapsed and not w.body.isVisible()
+        if ms == 839:
+            last = image
+    assert 0 == widths[0] < widths[1] < widths[2] < widths[3] < widths[4]
+    assert abs(widths[-1]-widths[-2]) <= 1
+    assert last.pixelColor(last.rect().center()) == image.pixelColor(image.rect().center())
+    w.backdrop.place.assert_not_called()
+    w.hide()
+    w.show()
+    assert not w.intro.state().value and w.grab().toImage() == image
+    w.toggle()
+    settle(w)
+    w.toggle()
+    settle(w)
+    assert w.grab().toImage() == image
+    w.close()
+
+
+def test_click_during_launcher_intro_opens_immediately(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from island.window import Island
+    w = Island(Link(), start_collapsed=True)
+    w.show()
+    app.processEvents()
+    w.intro.setCurrentTime(240)
+    QTest.mouseClick(w, Qt.LeftButton)
+    assert not w.collapsed and w.anim.state().value and not w.intro.state().value
+    settle(w)
+    assert w.body.isVisible()
+    w.dismiss()
+    settle(w)
+    assert w.collapsed and not w.intro.state().value
+    w.close()
+
+
 def test_quiet_start_and_activity(app):
     from PySide6.QtCore import Qt, QSize
     from PySide6.QtTest import QTest
@@ -244,6 +295,7 @@ def test_quiet_start_and_activity(app):
     w.backdrop.place = Mock()
     w.show()
     app.processEvents()
+    w.intro.setCurrentTime(w.intro.duration())
     before = w.geometry()
     assert before.size() == QSize(112, 64)
     area = w.screen().availableGeometry()

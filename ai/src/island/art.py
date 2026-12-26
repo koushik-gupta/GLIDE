@@ -95,7 +95,7 @@ def waveform(p, x, y, t, intensity, phase):
         p.drawRoundedRect(QRectF(x+i*4.5, y-h/2, 2.8, h), 1.4, 1.4)
 
 
-def glider(p, x, y, width, t, phase, level, *, docked=0., bank=0.):
+def glider(p, x, y, width, t, phase, level, *, docked=0., bank=0., folded=0., wake=1.):
     """A tiny manta folded from one sheet. Keep the eyes legible at logo size."""
     p.save()
     p.translate(x, y + width*.025*sin(2*t))
@@ -104,6 +104,14 @@ def glider(p, x, y, width, t, phase, level, *, docked=0., bank=0.):
     p.rotate(bank + (1-thinking)*2.8*sin(1.4*t) + thinking*8*sin(3*t))
     p.setPen(Qt.NoPen)
     lift = 6*sin(t*2) + level*12
+    if folded:
+        # The face stays round as the two folded wings swing out behind it.
+        p.save()
+        p.setPen(QPen(rgba("#10161b", 155*folded), 3.5))
+        p.drawRoundedRect(QRectF(-27, -19, 54, 48), 24, 24)
+        p.setPen(Qt.NoPen)
+        p.scale(1-.72*folded, 1)
+        lift -= 17*folded
     # The shadow follows the wing tips and fades as the glass takes over.
     if docked:
         silhouette = QPainterPath(QPointF(0, -20))
@@ -141,9 +149,12 @@ def glider(p, x, y, width, t, phase, level, *, docked=0., bank=0.):
         wing.quadTo(13, 29, 0, 28)
         p.fillPath(wing, QColor(INK))
         p.restore()
+    if folded:
+        p.restore()
     p.setBrush(QColor(INK))
     p.drawRoundedRect(QRectF(-27, -20, 54, 48), 24, 24)
     blink = max(.13, min(1., abs(t % 4.7-3.8)*9))
+    blink *= wake
     gaze = thinking*3*sin(t*3) + (1-thinking)*1.3*sin(t*.88)
     eyes = {"review": "#00896d", "proposal": "#00896d", "error": "#ac3932"}
     p.setBrush(QColor(eyes.get(phase, "#121416")))
