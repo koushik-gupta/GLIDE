@@ -36,13 +36,15 @@ def settings(path=ROOT / ".env"):
     return key, model
 
 
-def ask(question):
+def ask(question, *, system=SYSTEM, response_format=None):
     question = question.strip()
     if not 1 <= len(question) <= 4000:
         raise AssistantError("Use 1 to 4000 characters.")
     key, model = settings()
     request = {"model": model, "max_completion_tokens": 1600, "messages": [
-        {"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]}
+        {"role": "system", "content": system}, {"role": "user", "content": question}]}
+    if response_format is not None:
+        request["response_format"] = response_format
     conn = http.client.HTTPSConnection("api.groq.com", timeout=18)
     try:
         conn.request("POST", "/openai/v1/chat/completions", json.dumps(request),

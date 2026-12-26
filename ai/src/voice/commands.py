@@ -4,7 +4,7 @@ import re
 
 COMMANDS = ("click", "double click", "right click", "hold", "release",
             "scroll up", "scroll down", "stop scrolling", "center",
-            "pause tracking", "resume tracking", "head mode", "hand mode",
+            "head mode", "hand mode",
             "pause video", "play video")
 MEDIA = {"pause video", "play video"}
 PREFIXES = ("please", "can you", "could you", "would you", "will you",
@@ -20,8 +20,6 @@ PHRASES = {
     "stop scrolling": ("stop scroll", "stop the scroll", "stop scrolling the page"),
     "center": ("centre", "recenter", "re centre", "re center", "center the cursor",
                "move the cursor to the center", "bring the cursor back to the center"),
-    "pause tracking": ("pause the cursor", "pause glide", "stop tracking", "pause the tracking"),
-    "resume tracking": ("resume the cursor", "resume glide", "start tracking", "resume the tracking"),
 }
 for direction in ("up", "down"):
     PHRASES["scroll " + direction] = (
@@ -41,7 +39,9 @@ for verb in ("play", "resume", "pause"):
 VOCABULARY = {cmd: cmd for cmd in COMMANDS}
 VOCABULARY.update({phrase: cmd for cmd, phrases in PHRASES.items() for phrase in phrases})
 # Include connective words in Vosk's language model without making them actions.
-GRAMMAR = sorted({*VOCABULARY, *PREFIXES, *SUFFIXES, "please scroll down", "can you pause",
+GRAMMAR = sorted({*VOCABULARY, *PREFIXES, *SUFFIXES, "pause tracking", "resume tracking",
+                  "pause the cursor", "stop tracking", "resume control", "pause glide",
+                  "please scroll down", "can you pause",
                   "could you please", "do not", "don't", "never", "no", "not", "and", "or"})
 
 

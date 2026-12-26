@@ -15,9 +15,10 @@ import cv2
 import numpy as np
 
 from head_desktop import ROOT, close_session, stop_engine
-from glide_assistant import ask, settings, AssistantError
+from glide_assistant import settings, AssistantError
+from voice.intent import resolve, Reply
 from desktop_audio import Media, Speaker
-from voice.commands import MEDIA
+from voice.commands import COMMANDS, MEDIA
 from input_client import InputClient
 from tracker import HybridTracker
 from unified_control import UnifiedControl
@@ -36,12 +37,33 @@ class Dialogue:
         self.draft = ""
         self.text = "Say Hey Glide, then wait for the prompt. A also works." if request else ""
         self.expiry = 0
+        self.session = None
+        self.proposal = ""
+        self.sent_at = 0
+
+    @staticmethod
+    def _session(control):
+        if control is None or not control.armed:
+            return None
+        return (control.epoch, control.mode)
+
+    def _valid(self, control):
+        return bool(self.session and self.session == self._session(control)
+                    and not control.hand.down and not control.held_until
+                    and not control.scroll_until
+                    and (self.proposal in MEDIA or
+                         (control.pointer.status == "tracking"
+                          and control.pointer.epoch == control.epoch
+                          and control.since <= self.sent_at)))
 
     def begin(self, control):
         if self.speaker and self.speaker.muted():
             return
-        if self.request and not (self.waiting or self.future or self.draft):
-            control.reset(clock())
+        if self.request and not (self.waiting or self.future or self.draft or self.proposal):
+            if control.held_until or control.hand.down or control.scroll_until:
+                self.text = "Finish the drag or scroll before asking."
+                return
+            self.session = self._session(control)
             self.waiting = True
             self.text = "Preparing microphone..."
             self.request.set()
@@ -51,26 +73,69 @@ class Dialogue:
         self.draft = text.strip()
         self.expiry = clock() + 30000
         self.text = ("ENTER sends text to Groq. X discards.\n" + self.draft
-                     if self.draft else "No question captured.")
+                     if self.draft else "No request captured.")
         if self.draft:
             print("Review before sending:", self.draft)
 
-    def update(self, key):
-        if self.speaker and key in (88, 120):
+    def update(self, key, control=None, media=None):
+        now = clock()
+        cancel = key in (88, 120)
+        if self.session and (self.session != self._session(control) or control.hand.down
+                             or control.held_until or control.scroll_until):
+            self.session = None
+        if self.proposal:
+            if cancel or now >= self.expiry or not self._valid(control):
+                self.proposal = ""
+                self.text = "Action cancelled."
+            elif key in (89, 121):
+                action, self.proposal = self.proposal, ""
+                self.text = "Confirmed: " + action
+                if action in MEDIA:
+                    control.message = media.submit(action, control, now, now)
+                elif action in COMMANDS:
+                    # Confirmation targets the current pointer, never a position
+                    # cached before the network round trip.
+                    control.onset(now)
+                    control.message = action
+                    control.command(action, now, now)
+            return
+        if self.future and (cancel or now >= self.expiry):
+            self.future.cancel()
+            self.future = None
+            self.text = "Request cancelled. Any late answer will be ignored."
+            return
+        if self.speaker and cancel:
             self.speaker.cancel.set()
         if self.draft:
-            if key in (ord("x"), ord("X")) or clock() >= self.expiry:
+            if cancel or now >= self.expiry:
                 self.draft = ""
                 self.text = "Discarded locally."
             elif key in (10, 13):
-                self.future = self.pool.submit(ask, self.draft)
+                self.sent_at = now
+                self.future = self.pool.submit(resolve, self.draft)
+                self.expiry = now + 20000
                 self.draft = ""
                 self.text = "Asking Groq..."
         if self.future and self.future.done():
             try:
-                self.text = self.future.result()
-                if self.speaker:
-                    self.speaker.say(self.text)
+                reply = self.future.result()
+                if not isinstance(reply, Reply):
+                    raise AssistantError("Invalid reply. No action taken.")
+                if reply.action:
+                    self.proposal = reply.action
+                    if reply.action in COMMANDS and self._valid(control):
+                        self.expiry = now + 10000
+                        self.text = f"Proposed: {reply.action.upper()}   Y confirm / X cancel (10s)"
+                        if reply.action in ("click", "double click", "right click", "hold"):
+                            self.text += "\nAim first. Y uses the current cursor position."
+                    else:
+                        self.proposal = ""
+                        self.text = "Session changed or tracking unavailable. No action taken."
+                else:
+                    self.text = reply.text
+                    # Keep spoken release and stop available during an active drag or scroll.
+                    if self.speaker and not (control and (control.held_until or control.scroll_until)):
+                        self.speaker.say(self.text)
             except AssistantError as error:
                 self.text = str(error)
             print("GLIDE:", self.text)
@@ -132,10 +197,7 @@ def run(args):
             head = control.mode == "head"
             frame = camera.read_with_status(run_face=head, run_hand=not head)
             control.step(frame, clock(), center=key in (67, 99))
-            # Keep release and stop available throughout a voice drag or scroll.
-            defer_reply = args.speaker and dialogue.future and (control.held_until or control.scroll_until)
-            if not defer_reply:
-                dialogue.update(key)
+            dialogue.update(key, control, media)
             feedback = media.poll()
             if feedback:
                 control.message = feedback
@@ -159,13 +221,18 @@ def run(args):
                 elif kind == "wake":
                     dialogue.begin(control)
                 elif kind == "listening":
-                    dialogue.text = "Speak your question now..."
+                    dialogue.text = "Speak your question or command now..."
                 elif kind == "draft":
                     dialogue.review(data[0])
                 elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
                 elif kind == "result" and not (dialogue.waiting or dialogue.draft):
                     _, start, _, decision = data
+                    if decision.command and dialogue.future:
+                        dialogue.session = None
+                    if dialogue.proposal and decision.command:
+                        dialogue.proposal = ""
+                        dialogue.text = "Proposal cancelled by a local command."
                     control.message = decision.command or "Ignored: " + decision.reason
                     if decision.reason == "too long":
                         control.message = "Continuous audio - try a headset"

@@ -7,6 +7,7 @@ import pytest
 
 import glide_assistant as gateway
 from glide import Dialogue
+from voice.intent import resolve, Reply
 from unified_control import UnifiedControl
 
 
@@ -68,6 +69,7 @@ def test_only_confirmed_text_no_redirects_or_error_secrets(monkeypatch, status):
 
 def test_draft_confirmation_and_slow_reply():
     pool, control = Mock(), Mock()
+    control.held_until = control.hand.down = control.scroll_until = 0
     pending = Future()
     pool.submit.return_value = pending
     d = Dialogue(Event(), pool)
@@ -80,8 +82,8 @@ def test_draft_confirmation_and_slow_reply():
     d.review("test")
     d.update(13)
     d.update(13)
-    pool.submit.assert_called_once_with(gateway.ask, "test")
-    pending.set_result("click")
+    pool.submit.assert_called_once_with(resolve, "test")
+    pending.set_result(Reply("click"))
     d.update(-1)
     assert d.text == "click"
     control.command.assert_not_called()
@@ -94,6 +96,7 @@ def controller(monkeypatch):
     client.query_health.return_value = dict(bridge_epoch=5, bridge_active=True, bridge_center=False,
         backend_ready=True, hand_mode=True, hand_buttons=True, voice_controls=True)
     c = UnifiedControl(client)
+    c.armed = True
     c.epoch = c.head.epoch = 5
     c.head.sent = (.5, .5)
     c.head.status = "tracking"
@@ -112,7 +115,7 @@ def test_click_once_at_anchor(controller, cmd, count):
     assert c.client.set_button.call_count == c.client.release_all.call_count == count
 
 
-@pytest.mark.parametrize("cause", ["lost", "release", "timeout", "override", "pause", "hand mode"])
+@pytest.mark.parametrize("cause", ["lost", "release", "timeout", "override", "hand mode"])
 def test_end_hold(controller, cause):
     c = controller
     c.command("hold", 100, 500)
@@ -156,10 +159,10 @@ def test_voice_resume_cannot_override_native_pause(controller):
 def test_unarmed_command_and_switch(controller):
     c = controller
     c.command("pause", 100, 300)
-    c.command("click", 400, 600)
-    c.client.set_button.assert_not_called()
     c.command("resume", 700, 850)
-    assert not c.paused
+    assert c.armed and c.anchor
+    c.client.resume.assert_not_called()
+    c.client.pause.assert_not_called()
     c.command("hand mode", 900, 1100)
     assert c.mode == "hand" and c.anchor is None
     c.command("head mode", 1200, 1400)
@@ -195,7 +198,7 @@ def test_voice_wheel_immediate_after_drift(controller, direction, sign):
 def test_no_voice_scroll_outside_valid_session(controller, state):
     c = controller
     if state == "paused":
-        c.paused = True
+        c.armed = False
     elif state == "lost":
         c.head.status = "lost"
     elif state == "hold":

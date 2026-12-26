@@ -15,7 +15,7 @@ The first launch downloads Faster-Whisper tiny.en. No key is required. For a ful
 
 ## Try the commands
 
-Wait for Listening. Say one phrase, then pause. The window shows the completed transcript, command or rejection reason, and elapsed milliseconds from the end of detected speech. Try click, double click, right click, hold, release, scroll up, scroll down, stop scrolling, center, pause tracking, resume tracking, head mode, hand mode, pause video and play video. No wake word is required. Ambient speech can trigger a prediction.
+Wait for Listening. Say one phrase, then pause. The window shows the completed transcript, command or rejection reason, and elapsed milliseconds from the end of detected speech. Try click, double click, right click, hold, release, scroll up, scroll down, stop scrolling, center, head mode, hand mode, pause video and play video. No wake word is required. Ambient speech can trigger a prediction.
 
 Press T to start a one-minute trial. Speak each command once near the start of its 3.5 second slot. Follow the last three prompts for silence and unrelated speech. One matching prediction and no extra accepted commands scores a hit. A miss counts even if speech detection never triggered. Negative slots count every accepted command as a false activation. Slots use speech onset, so a late result still belongs to its original prompt. Results close 4.5 seconds after the last slot. The terminal and results/voice JSON include predictions and summary metrics. Raw transcripts appear on screen only. Audio is held in memory and discarded.
 

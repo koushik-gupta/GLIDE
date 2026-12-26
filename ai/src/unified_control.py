@@ -6,6 +6,9 @@ from hand_desktop_controller import DesktopHand
 from head.desktop import DesktopBridge
 from head.pose import estimate
 from input_client import MouseButton
+from voice.commands import COMMANDS, MEDIA
+
+POINTER_COMMANDS = frozenset(COMMANDS) - MEDIA
 
 
 class UnifiedControl:
@@ -20,7 +23,6 @@ class UnifiedControl:
         self.armed = False
         self.armed_since = 0
         self.anchor = None
-        self.paused = False
         self.held_until = 0
         self.scroll_until = 0
         self.message = "Waiting for microphone"
@@ -55,14 +57,10 @@ class UnifiedControl:
             self.armed_since = now
             self.reset(now)
             self.epoch = info["bridge_epoch"]
-            self.paused = False
         p = self.pointer
         if not info["bridge_active"]:
             self.release()
             p._prepare(False, info)
-            return
-        if self.paused:
-            p.status = "voice paused"
             return
         if center:
             self.reset(now)
@@ -107,10 +105,13 @@ class UnifiedControl:
         p = self.pointer
         self.anchor = None
         if (start >= self.since and p.status == "tracking" and p.sent is not None
-                and not self.hand.down and not self.held_until and not self.paused):
+                and not self.hand.down and not self.held_until and self.armed):
             self.anchor = start, p.sent
 
     def command(self, command, start, now):
+        # Only the native keyboard gate may change the session state.
+        if command not in POINTER_COMMANDS or not self.armed:
+            return
         anchor, self.anchor = self.anchor, None
         if command == "release":
             if self.held_until or self.hand.down:
@@ -124,16 +125,7 @@ class UnifiedControl:
             if command in ("scroll up", "scroll down"):
                 self.message = "Scroll needs active tracking"
             return
-        if command in ("pause", "pause tracking"):
-            self.reset(now)
-            self.paused = True
-            return
         if not 0 <= now - start <= 5000:
-            return
-        if self.paused:
-            if command in ("resume", "resume tracking"):
-                self.reset(now)
-                self.paused = False
             return
         if command in ("head mode", "hand mode"):
             self.reset(now)

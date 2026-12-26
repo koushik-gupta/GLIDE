@@ -8,6 +8,7 @@ import pytest
 
 import desktop_audio as audio
 from glide import Dialogue
+from voice.intent import Reply
 from voice.commands import GRAMMAR, interpret
 
 
@@ -21,8 +22,7 @@ from voice.commands import GRAMMAR, interpret
     ("Let go now", "release"),
     ("Please click and hold", "hold"),
     ("Go ahead and center the cursor", "center"),
-    ("Pause tracking", "pause tracking"),
-    ("resume glide", "resume tracking"),
+    ("play the video", "play video"),
     ("Pause", "pause video"),
     ("play", "play video"),
     ("Resume", "play video"),
@@ -38,6 +38,7 @@ def test_natural_phrase(phrase, command):
 @pytest.mark.parametrize("phrase", [
     "Don't pause", "please do not click", "play and pause", "never click that",
     "if I say click", "click [unk]", "can you explain how to play the video",
+    "pause tracking", "resume tracking", "pause glide", "resume glide",
     "pause tracking and play the video", "I said click here", "do not play it please"
 ])
 def test_no_partial_actions(phrase):
@@ -83,7 +84,8 @@ def test_reply_is_spoken_once_and_can_be_interrupted():
     speaker.muted.return_value = False
     dialogue = Dialogue(Event(), Mock(), speaker)
     dialogue.future = Future()
-    dialogue.future.set_result("Pause the video")
+    dialogue.expiry = float("inf")
+    dialogue.future.set_result(Reply("Pause the video"))
     dialogue.update(-1)
     dialogue.update(ord("x"))
     speaker.say.assert_called_once_with("Pause the video")

@@ -83,7 +83,7 @@ def test_scoring_counts_misses_duplicates_and_negative_controls():
     report = trial.summary()
     assert report["a"]["correct"] == report["a"]["false_activations"] == 1
     assert report["b"]["correct"] == report["b"]["false_activations"] == 0
-    assert report["a"]["prompts"] == 15
+    assert report["a"]["prompts"] == 13
     assert report["a"]["median_latency_ms"] == 310
 
 
