@@ -61,6 +61,45 @@ def test_typed_request_requires_separate_review():
     assert not d.draft
 
 
+@pytest.mark.parametrize("discard", ["keyboard", "button", "timeout"])
+def test_discard_returns_home_and_accepts_next_request(panel, monkeypatch, discard):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    pool = Mock()
+    d = Dialogue(Event(), pool)
+    c = Mock(armed=False, held_until=0, scroll_until=0, mode="head", message="Ready")
+    c.hand.down = False
+    d.review("Private draft")
+    panel.link.view = snapshot(d, c, True, 0, 0)
+    panel.tick()
+    assert panel.readout.isVisible()
+    if discard == "timeout":
+        monkeypatch.setattr("glide.clock", Mock(return_value=d.expiry))
+        key = 13  # Even Enter at the deadline must discard.
+    else:
+        if discard == "keyboard":
+            QTest.keyClick(panel, Qt.Key_X)
+        else:
+            panel.primary.click()
+        key, _ = panel.link.read()
+        assert key == 88
+    notice = d.update(key, c)
+    c.message = notice
+    panel.link.view = snapshot(d, c, True, 0, 1)
+    panel.tick()
+    assert panel.view.phase == "idle"
+    assert panel.last_event == "Discarded locally."
+    assert not panel.readout.isVisible() and panel.edit.isVisible()
+    assert not d.draft and not d.expiry and d.session is None
+    panel.edit.setText("Next question")
+    panel.primary.click()
+    key, text = panel.link.read()
+    assert (key, text) == (0, "Next question")
+    d.typed(text, c)
+    assert snapshot(d, c, True, 0, 2).phase == "review"
+    pool.submit.assert_not_called()
+
+
 def test_stale_and_duplicate_approvals(monkeypatch):
     link = Link()
     link.view = View("proposal", "hand mode", expiry=321)

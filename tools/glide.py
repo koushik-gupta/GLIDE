@@ -122,7 +122,11 @@ class Dialogue:
         if self.draft:
             if cancel or now >= self.expiry:
                 self.draft = ""
-                self.text = "Discarded locally."
+                self.session = None
+                self.expiry = 0
+                # A discard is a transient status, never an assistant reply.
+                self.text = self.welcome
+                return "Discarded locally."
             elif key in (10, 13):
                 self.sent_at = now
                 self.future = self.pool.submit(resolve, self.draft)
@@ -223,7 +227,10 @@ def run(args, link=None):
             if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):
                 control.message = control.hand.pointer.action.replace("_", " ")
                 event += 1
-            dialogue.update(key, control, media)
+            notice = dialogue.update(key, control, media)
+            if notice:
+                control.message = notice
+                event += 1
             feedback = media.poll()
             if feedback:
                 control.message = feedback
