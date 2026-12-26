@@ -3,10 +3,11 @@ from collections import deque
 from datetime import datetime
 from time import monotonic
 
-from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QTimer, QRectF, QPointF, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QTimer, QRectF, QPointF, QVariantAnimation, QAbstractAnimation
 from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QGraphicsOpacityEffect, QApplication
-from .art import LIVE, INK, MUTED, font, rgba, waveform, shell, flight, logo, outline, LOGO_W, LOGO_H
+from .art import (LIVE, INK, MUTED, font, rgba, waveform, shell, flight, draw_trail,
+                  outline, draw_shell, glass_path, LOGO_W, LOGO_H)
 from . import platform_ui
 
 W, H = 430, 340
@@ -144,6 +145,11 @@ class MenuItem(QAbstractButton):
             icon(p, "next", right, 28, MUTED)
 
 
+def ease(value, start=0., end=1.):
+    u = max(0., min(1., (value-start)/(end-start)))
+    return u*u*(3-2*u)
+
+
 def bounded(pos, width, height, area):
     return QPoint(max(area.left(), min(pos.x(), area.right()-width+1)),
                   max(area.top(), min(pos.y(), area.bottom()-height+1)))
@@ -160,14 +166,14 @@ class Island(QWidget):
         self.lens_demo = stage is not None
         self.view = link.view
         self.collapsed = start_collapsed
-        self.opacity = 0. if start_collapsed else 1.
+        self.progress = 0. if start_collapsed else 1.
         self.drag = None
         self.dragged = False
         self.panel_offset = None
         self.placing = False
         self.page = ""
         self.energy = 0.
-        self.t = 0.
+        self.t = monotonic() * .86
         self.log = deque(maxlen=30)
         self.last_event = ""
         self.until = 0.
@@ -213,10 +219,12 @@ class Island(QWidget):
         self.body.setGraphicsEffect(self.fade)
         self.fade.setEnabled(False)
         self.anim = QVariantAnimation(self)
-        self.anim.setDuration(150)
-        self.anim.setEasingCurve(QEasingCurve.OutCubic)
-        self.anim.valueChanged.connect(self.set_fade)
-        self.anim.finished.connect(self.finish_fade)
+        self.anim.setDuration(340)
+        self.anim.setStartValue(0.)
+        self.anim.setEndValue(1.)
+        self.anim.setCurrentTime(0 if start_collapsed else self.anim.duration())
+        self.anim.valueChanged.connect(self.advance)
+        self.anim.finished.connect(self.finish_transition)
         self.outside = QTimer(self)
         self.outside.timeout.connect(self.check_outside)
         self.timer = QTimer(self)
@@ -367,12 +375,37 @@ class Island(QWidget):
         pos = bounded(QPoint(x, y), W+28, H+28, area)
         return QRect(pos.x(), pos.y(), W+28, H+28)
 
-    def set_fade(self, value):
-        self.opacity = value
-        self.fade.setOpacity(value)
+    def origin(self):
+        center = QPointF(LOGO_W/2, LOGO_H/2)
+        if self.width() == LOGO_W:
+            return center
+        # At fractional display scales the panel and launcher can be half
+        # a physical pixel apart. Snap the path endpoint to the raster grid.
+        scale = self.devicePixelRatioF()
+        offset = (self.dock-self.pos()) * scale
+        return center + QPointF(offset)/scale
+
+    def glass_rect(self):
+        # Only animate the visible aperture. The lens keeps its full, screen-
+        # aligned texture, so desktop details never stretch or change scale.
+        full = QRectF(14, 10, W, H)
+        u = ease(self.progress, 0., .82)
+        if u == 1.:
+            return full
+        start = QRectF(0, 0, 68, 38)
+        start.moveCenter(self.origin())
+        start = start.intersected(full)
+        return QRectF(*(a + (b-a)*u for a, b in zip(start.getRect(), full.getRect())))
+
+    def advance(self, value):
+        self.progress = value
+        self.fade.setOpacity(ease(value, .71, 1.))
+        if self.backdrop.material == "glass":
+            self.backdrop.place(self)
         self.update()
 
-    def finish_fade(self):
+    def finish_transition(self):
+        self.body.setAttribute(Qt.WA_TransparentForMouseEvents, self.collapsed)
         self.fade.setEnabled(False)
         if self.collapsed:
             self.body.hide()
@@ -385,16 +418,17 @@ class Island(QWidget):
         self.update()
 
     def toggle(self):
-        self.anim.stop()
+        reversing = bool(self.anim.state().value)
         self.collapsed = not self.collapsed
-        self.fade.setOpacity(self.opacity)
+        self.fade.setOpacity(ease(self.progress, .71, 1.))
         self.fade.setEnabled(True)
-        self.body.setAttribute(Qt.WA_TransparentForMouseEvents, self.collapsed)
+        self.body.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         if self.collapsed:
             self.outside.stop()
             self.edit.clearFocus()
             self.setFocus()
-        else:
+        elif not reversing:
+            self.dock = self.pos()
             self.page = ""
             self.unsetCursor()
             # Both moveEvent and resizeEvent can fire here. Sample just once,
@@ -406,9 +440,12 @@ class Island(QWidget):
                 self.placing = False
             self.place_glass()
             self.sync()
-        self.anim.setStartValue(self.opacity)
-        self.anim.setEndValue(0. if self.collapsed else 1.)
-        self.anim.start()
+        else:
+            self.sync()
+        direction = QAbstractAnimation.Direction
+        self.anim.setDirection(direction.Backward if self.collapsed else direction.Forward)
+        if not reversing:
+            self.anim.start()
 
     def record(self, message):
         self.log.appendleft(datetime.now().strftime("%H:%M") + "     " + message)
@@ -437,11 +474,7 @@ class Island(QWidget):
             if old.phase != v.phase and v.phase not in ("starting", "idle"):
                 self.record(v.phase.capitalize())
             self.sync()
-        if self.collapsed:
-            if old.phase != v.phase:
-                self.update()
-            return
-        if self.backdrop.material == "liquid":
+        if not self.collapsed and self.backdrop.material == "liquid":
             self.place_glass()
         self.update()
 
@@ -523,6 +556,7 @@ class Island(QWidget):
                 self.post(13)
 
     def closeEvent(self, event):
+        self.anim.stop()
         self.backdrop.close()
         self.link.stop.set()
         self.outside.stop()
@@ -536,27 +570,30 @@ class Island(QWidget):
         # animation frame. Never ask DWM to paint the Qt window's full rectangle.
         p.setCompositionMode(QPainter.CompositionMode_Source)
         p.fillRect(self.rect(), Qt.transparent)
-        if self.collapsed and not self.anim.state().value:
-            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            logo(p, self.view.phase)
-            return
-        reading = bool(self.page) or self.readout.isVisible()
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        p.setOpacity(self.opacity)
-        material = self.backdrop.material
-        if material == "liquid":
-            if self.backdrop.frame.isNull():
-                material = "clear"
-            else:
-                p.save()
-                p.setClipPath(outline(self.width(), self.height()))
-                p.drawImage(14, 10, self.backdrop.frame)
-                p.restore()
-        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(),
-                                  material, reading))
-        p.translate(14, 10)
         v = self.view
         phase = v.phase
+        u = self.progress
+        home = not self.page and phase in ("starting", "idle", "listening", "thinking")
+        if u > 0:
+            self.paint_glass(p)
+        if home:
+            p.save()
+            p.setOpacity(ease(u, .68, 1.))
+            draw_trail(p, 14+W/2, 130, self.t, self.energy)
+            p.restore()
+        # Menus and replies have no resting mascot. Let it travel back out of
+        # the glass as the text disappears, without crossing readable content.
+        if home or u < .78:
+            p.save()
+            if not home:
+                p.setOpacity(1-ease(u, .53, .78))
+            flight(p, self.origin(), QPointF(14+W/2, 130), ease(u), self.t, phase, self.energy)
+            p.restore()
+        if u <= .71:
+            return
+        p.setOpacity(ease(u, .71, 1.))
+        p.translate(14, 10)
         tint = {"paused": "#f0ca85", "lost": "#ff9f90"}.get(v.status, LIVE)
         titles = {"menu": "Glide menu", "keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
                   "review": "Review your request", "speaking": "Speaking", "proposal": "Review action",
@@ -586,7 +623,6 @@ class Island(QWidget):
         if self.page or phase == "error":
             return
         if phase in ("starting", "idle", "listening", "thinking"):
-            flight(p, W/2, 120, self.t, phase, self.energy)
             title = {"starting": "Getting ready…", "idle": "How can I help?" if v.assistant else "Glide is ready",
                      "listening": "Listening…", "thinking": "Thinking…"}[phase]
             prompt = "Say “Hey Glide” or press A to talk" if v.assistant else "Local commands are available"
@@ -611,3 +647,24 @@ class Island(QWidget):
             if phase in ("review", "proposal"):
                 seconds = max(0, int(v.expiry/1000-monotonic()+1))
                 label(p, f"{seconds}s", 300, 287, 42, 13, MUTED, Qt.AlignRight | Qt.AlignVCenter)
+
+    def paint_glass(self, p):
+        p.save()
+        rect = self.glass_rect()
+        reading = bool(self.page) or self.readout.isVisible()
+        material = self.backdrop.material
+        p.setOpacity(ease(self.progress, 0., .33))
+        if material == "liquid":
+            if self.backdrop.frame.isNull():
+                material = "clear"
+            else:
+                p.save()
+                p.setClipPath(glass_path(rect))
+                p.drawImage(14, 10, self.backdrop.frame)
+                p.restore()
+        if self.progress < .82:
+            draw_shell(p, rect, material, reading)
+        else:
+            p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(),
+                                     material, reading))
+        p.restore()

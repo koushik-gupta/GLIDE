@@ -48,8 +48,10 @@ class Backdrop:
     def place(self, window):
         if not self.handle or not window.isVisible():
             return
-        from .art import outline
-        rect = outline(window.width(), window.height()).boundingRect()
+        if window.progress == 0.:
+            self.hide()
+            return
+        rect = window.glass_rect()
         scale = window.devicePixelRatioF()
         # Inset a physical pixel so rounding cannot put blur outside the bright rim.
         x, y = round(rect.left()*scale)+1, round(rect.top()*scale)+1

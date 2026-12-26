@@ -26,9 +26,13 @@ def font(size, weight=500, spacing=0):
 
 
 def outline(w, h):
+    return glass_path(QRectF(14, 10, w-28, h-28))
+
+
+def glass_path(rect):
     path = QPainterPath()
-    radius = min(36, (h-28)/2)
-    path.addRoundedRect(QRectF(14, 10, w-28, h-28), radius, radius)
+    radius = min(36, rect.height()/2)
+    path.addRoundedRect(rect, radius, radius)
     return path
 
 
@@ -39,14 +43,19 @@ def shell(w, h, dpr, material, reading=False):
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
-    path = outline(w, h)
-    rect = path.boundingRect()
+    draw_shell(p, QRectF(14, 10, w-28, h-28), material, reading)
+    p.end()
+    return pix
+
+
+def draw_shell(p, rect, material, reading):
+    path = glass_path(rect)
     radius = min(36, rect.height()/2)
     p.setPen(Qt.NoPen)
     # Cast shadow outside the material, so the centre stays translucent.
     p.save()
     outside = QPainterPath()
-    outside.addRect(QRectF(0, 0, w, h))
+    outside.addRect(rect.adjusted(-14, -10, 14, 18))
     p.setClipPath(outside.subtracted(path))
     for n in range(12, 0, -1):
         p.setBrush(QColor(5, 7, 9, 4 + (12-n)//2))
@@ -63,12 +72,13 @@ def shell(w, h, dpr, material, reading=False):
                           radius-inset, radius-inset)
     p.setPen(QPen(QColor(255, 255, 255, 195), 1.25, Qt.SolidLine, Qt.RoundCap))
     d = radius*2-1
-    p.drawArc(QRectF(14.5, 10.5, d, d), 90*16, 69*16)
-    p.drawLine(QPointF(14+radius, 10.5), QPointF(14+radius+rect.width()*.19, 10.5))
-    p.drawLine(QPointF(w-14-radius, h-18.5), QPointF(w-14-radius-rect.width()*.13, h-18.5))
-    p.drawArc(QRectF(w-14.5-d, h-18.5-d, d, d), -90*16, 62*16)
-    p.end()
-    return pix
+    x, y = rect.left()+.5, rect.top()+.5
+    right, bottom = rect.right()-.5, rect.bottom()-.5
+    length = min(rect.width()*.19, (rect.width()-d)/2)
+    p.drawArc(QRectF(x, y, d, d), 90*16, 69*16)
+    p.drawLine(QPointF(x+radius, y), QPointF(x+radius+length, y))
+    p.drawLine(QPointF(right-radius, bottom), QPointF(right-radius-.7*length, bottom))
+    p.drawArc(QRectF(right-d, bottom-d, d, d), -90*16, 62*16)
 
 
 def waveform(p, x, y, t, intensity, phase):
@@ -85,14 +95,31 @@ def waveform(p, x, y, t, intensity, phase):
         p.drawRoundedRect(QRectF(x+i*4.5, y-h/2, 2.8, h), 1.4, 1.4)
 
 
-def glider(p, x, y, width, t, phase, level):
+def glider(p, x, y, width, t, phase, level, *, docked=0., bank=0.):
     """A tiny manta folded from one sheet. Keep the eyes legible at logo size."""
     p.save()
     p.translate(x, y + width*.025*sin(2*t))
     p.scale(width/144, width/144)
-    p.rotate(2.8*sin(1.4*t) if phase != "thinking" else 8*sin(3*t))
+    thinking = (1-docked) if phase == "thinking" else 0.
+    p.rotate(bank + (1-thinking)*2.8*sin(1.4*t) + thinking*8*sin(3*t))
     p.setPen(Qt.NoPen)
     lift = 6*sin(t*2) + level*12
+    # The shadow follows the wing tips and fades as the glass takes over.
+    if docked:
+        silhouette = QPainterPath(QPointF(0, -20))
+        for sign in (1, -1):
+            silhouette.cubicTo(28*sign, -20, 46*sign, -14, 68*sign, -27-lift)
+            silhouette.quadTo(75*sign, -30-lift, 71*sign, -23-lift)
+            silhouette.quadTo(52*sign, 0, 48*sign, 15)
+            silhouette.quadTo(47*sign, 20, 42*sign, 18)
+            silhouette.lineTo(28*sign, 14)
+            silhouette.quadTo(13*sign, 29, 0, 28)
+            silhouette.lineTo(0, -20)
+        p.save()
+        for stroke, offset, alpha in ((13, 5, 22), (8, 3, 44), (3.5, 1, 155)):
+            p.setPen(QPen(rgba("#10161b", alpha*docked), stroke, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(silhouette.translated(0, offset))
+        p.restore()
     # Underwings, folds and the body share endpoints.
     for side in (-1, 1):
         p.save()
@@ -117,12 +144,13 @@ def glider(p, x, y, width, t, phase, level):
     p.setBrush(QColor(INK))
     p.drawRoundedRect(QRectF(-27, -20, 54, 48), 24, 24)
     blink = max(.13, min(1., abs(t % 4.7-3.8)*9))
-    gaze = 3*sin(t*3) if phase == "thinking" else 1.3*sin(t*.88)
-    p.setBrush(QColor("#121416"))
+    gaze = thinking*3*sin(t*3) + (1-thinking)*1.3*sin(t*.88)
+    eyes = {"review": "#00896d", "proposal": "#00896d", "error": "#ac3932"}
+    p.setBrush(QColor(eyes.get(phase, "#121416")))
     for sign in (-1, 1):
-        eye = 16 if width < 90 else 13
+        eye = 13 + 2*docked
         h = 3 if phase in ("paused", "lost") else eye*blink
-        w = 9 if width < 90 else 7.5
+        w = 7.5 + 1.5*docked
         p.drawRoundedRect(QRectF(sign*12+gaze-w/2, 3-h/2, w, h), w/2, w/2)
     p.restore()
 
@@ -151,56 +179,27 @@ def trail(dpr):
     return pix
 
 
-def flight(p, x, y, t, phase, level):
+def draw_trail(p, x, y, t, level):
     p.save()
     p.translate(x, y)
     p.setRenderHint(QPainter.SmoothPixmapTransform)
     p.scale(1, .93+.08*cos(t*2)+.30*level)
     p.drawPixmap(-210, -55, trail(p.device().devicePixelRatioF()))
     p.restore()
-    glider(p, x, y, 134, t, phase, level)
 
 
-LOGO_W, LOGO_H = 64, 40
+# Logical pixels. Leave room for the shadow, wing lift and banking.
+LOGO_W, LOGO_H = 112, 64
+WINGSPAN = 98
 
 
-@lru_cache(maxsize=3)
-def logo_art(dpr):
-    """Keep a dark contour under the white wings on light desktops."""
-    def canvas():
-        pix = QPixmap(round(LOGO_W*dpr), round(LOGO_H*dpr))
-        pix.setDevicePixelRatio(dpr)
-        pix.fill(Qt.transparent)
-        return pix
-
-    mark = canvas()
-    p = QPainter(mark)
-    p.setRenderHint(QPainter.Antialiasing)
-    glider(p, LOGO_W/2, LOGO_H/2-1, 53, 0., "idle", 0.)
-    p.end()
-    ink = mark.copy()
-    p = QPainter(ink)
-    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
-    p.fillRect(ink.rect(), QColor("#10161b"))
-    p.end()
-    result = canvas()
-    p = QPainter(result)
-    for radius, offset, opacity in ((3, 3, .045), (2, 2, .08), (1.25, .35, .41)):
-        p.setOpacity(opacity)
-        for i in range(12):
-            angle = i*pi/6
-            p.drawPixmap(QPointF(radius*cos(angle), offset+radius*sin(angle)), ink)
-    p.setOpacity(1)
-    p.drawPixmap(0, 0, mark)
-    p.end()
-    return result
-
-
-def logo(p, phase):
-    p.drawPixmap(0, 0, logo_art(p.device().devicePixelRatioF()))
-    if phase in ("review", "proposal", "error"):
-        # A small, steady eye tint is the only cue while the panel is closed.
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ac3932" if phase == "error" else "#00896d"))
-        for x in (27.6, 36.4):
-            p.drawRoundedRect(QRectF(x-1.65, 17.1, 3.3, 6), 1.65, 1.65)
+def flight(p, origin, target, progress, t, phase, level):
+    """Use one continuous, reversible path from the desktop to the panel."""
+    docked = 1-progress
+    lift = 4*progress*docked
+    delta = target.x()-origin.x()
+    x = origin.x()+delta*progress
+    y = origin.y()*docked + target.y()*progress - 21*lift
+    width = WINGSPAN + (134-WINGSPAN)*progress
+    glider(p, x, y, width, t, phase, level*progress,
+           docked=docked, bank=delta*.032*lift)

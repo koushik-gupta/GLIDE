@@ -10,6 +10,10 @@ from glide import Dialogue
 from island.state import Link, View, snapshot
 
 
+def settle(panel):
+    panel.anim.setCurrentTime(0 if panel.collapsed else panel.anim.duration())
+
+
 @pytest.fixture(scope="module")
 def app():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -94,7 +98,7 @@ def test_collapse_reopen_keyboard_and_history(panel):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     panel.toggle()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     assert panel.collapsed and not panel.body.isVisible()
     assert panel.grab().width() < 400 * panel.devicePixelRatioF()
     panel.link.view = replace(panel.view, message="left click", event=1)
@@ -106,7 +110,7 @@ def test_collapse_reopen_keyboard_and_history(panel):
     assert panel.link.read() == (-1, "")
     assert panel.collapsed
     QTest.mouseClick(panel, Qt.LeftButton)
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     assert not panel.collapsed and panel.body.isVisible()
     assert "current cursor" in panel.readout.toPlainText()
     panel.toggle_history()
@@ -171,9 +175,9 @@ def test_outside_click_hides_without_sending_or_losing_text(panel, monkeypatch):
     held = True
     panel.check_outside()
     assert panel.collapsed
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     panel.toggle()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     assert panel.edit.isVisible() and panel.edit.text() == "Unsent draft"
     assert panel.link.read() == (-1, "")
     assert not panel.link.stop.is_set()
@@ -201,9 +205,9 @@ def test_focus_loss_and_menu(panel, app):
     app.processEvents()
     assert panel.collapsed and not panel.link.stop.is_set()
     other.close()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     panel.toggle()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     panel.more.click()
     panel.items[-1].click()
     assert panel.link.stop.is_set()
@@ -241,7 +245,7 @@ def test_quiet_start_and_activity(app):
     w.show()
     app.processEvents()
     before = w.geometry()
-    assert before.size() == QSize(64, 40)
+    assert before.size() == QSize(112, 64)
     area = w.screen().availableGeometry()
     assert area.contains(before) and before.top() > area.center().y()
     QTest.mouseMove(w, w.rect().center())
@@ -260,11 +264,75 @@ def test_quiet_start_and_activity(app):
     w.close()
 
 
+def test_animated_logo_keeps_hit_area_and_eye_cues(panel, monkeypatch):
+    panel.toggle()
+    settle(panel)
+    bounds = panel.geometry()
+    frames = []
+    for moment in (0., .8, 2.2, 3.8):
+        monkeypatch.setattr("island.window.monotonic", lambda: moment)
+        panel.tick()
+        assert panel.geometry() == bounds
+        frames.append(panel.grab().toImage())
+    assert all(im != frames[0] for im in frames[1:])
+    for phase in ("review", "error"):
+        panel.link.view = replace(panel.view, phase=phase)
+        panel.tick()
+        assert panel.grab().toImage() != frames[-1]
+
+
+@pytest.mark.parametrize("corner", ["topLeft", "topRight", "bottomLeft", "bottomRight"])
+def test_same_glider_follows_reversible_glass_at_all_corners(panel, corner):
+    from PySide6.QtCore import Qt, QRectF
+    from PySide6.QtGui import QPixmap, QPainter
+    from island.window import bounded
+
+    panel.toggle()
+    settle(panel)
+    area = panel.screen().availableGeometry()
+    panel.dock = bounded(getattr(area, corner)(), panel.width(), panel.height(), area)
+    panel.move(panel.dock)
+    panel.t = 1.1
+    logo = panel.grab()
+    panel.toggle()
+    target = panel.geometry()
+    # At the instant of opening the same pixels are still at the dock.
+    first = panel.grab()
+    expected = QPixmap(first.size())
+    expected.setDevicePixelRatio(first.devicePixelRatio())
+    expected.fill(Qt.transparent)
+    p = QPainter(expected)
+    p.drawPixmap(panel.dock-target.topLeft(), logo)
+    p.end()
+    assert first.toImage() == expected.toImage()
+    full = QRectF(14, 10, 430, 340)
+    half = panel.anim.duration()//2
+    panel.anim.setCurrentTime(half)
+    mid = panel.glass_rect()
+    assert full.contains(mid) and 112 < mid.width() < 430
+    assert mid.contains(panel.origin())
+    assert panel.geometry() == target
+    opening = panel.grab().toImage()
+    panel.dismiss()
+    assert panel.anim.currentTime() == half
+    assert panel.grab().toImage() == opening
+    panel.anim.setCurrentTime(half//2)
+    assert panel.glass_rect().width() < mid.width()
+    panel.toggle()
+    settle(panel)
+    assert panel.glass_rect() == full and panel.geometry() == target
+    panel.toggle()
+    panel.anim.setCurrentTime(half)
+    assert panel.grab().toImage() == opening
+    settle(panel)
+    assert panel.pos() == panel.dock and panel.grab().toImage() == logo.toImage()
+
+
 def test_drag_logo_and_click_to_open(panel):
     from PySide6.QtCore import Qt, QPoint
     from PySide6.QtTest import QTest
     panel.toggle()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     start = panel.pos()
     center = panel.rect().center()
     QTest.mousePress(panel, Qt.LeftButton, pos=center)
@@ -273,12 +341,12 @@ def test_drag_logo_and_click_to_open(panel):
     assert panel.collapsed and panel.pos() == start-QPoint(16, 10)
     dock = panel.pos()
     QTest.mouseClick(panel, Qt.LeftButton)
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     assert panel.screen().availableGeometry().contains(panel.geometry())
     assert not panel.collapsed and panel.body.isVisible()
     panel.more.click()
     panel.items[2].click()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     assert panel.collapsed and panel.pos() == dock
 
 
@@ -290,19 +358,19 @@ def test_dismissed_reviews_cannot_be_confirmed(panel):
         panel.tick()
         if panel.collapsed:
             QTest.mouseClick(panel, Qt.LeftButton)
-        panel.anim.setCurrentTime(220)
+        settle(panel)
         assert not panel.collapsed
         panel.dismiss()
-        panel.anim.setCurrentTime(220)
+        settle(panel)
         panel.tick()
         QTest.keyClick(panel, key)
         assert panel.link.read() == (-1, "")
         # Enter can open the logo, but must never send the hidden draft.
         assert panel.collapsed == (key != Qt.Key_Return)
-        panel.anim.setCurrentTime(220)
+        settle(panel)
         if not panel.collapsed:
             panel.dismiss()
-            panel.anim.setCurrentTime(220)
+            settle(panel)
 
 
 def test_glass_material_and_silhouette(app):
@@ -350,10 +418,13 @@ def test_native_layer_follows_outline_and_is_released_once(panel):
     assert call[2:6] == (round(14*scale)+1, round(10*scale)+1,
                          round(430*scale)-2, round(340*scale)-2)
     panel.toggle()
-    panel.anim.setCurrentTime(220)
+    panel.anim.setCurrentTime(panel.anim.duration()//2)
+    mid = b.dll.glide_place.call_args.args
+    assert 0 < mid[4] < call[4] and 0 < mid[5] < call[5]
+    settle(panel)
     assert b.dll.glide_place.call_args.args[1] is None
     panel.toggle()
-    panel.anim.setCurrentTime(220)
+    settle(panel)
     assert b.dll.glide_place.call_args.args[2:6] == call[2:6]
     panel.hide()
     assert b.dll.glide_place.call_args.args[1] is None
@@ -401,7 +472,7 @@ QTest.qWait(250)
 initial = panel.backdrop.handle
 print("Windows glass host initialized:", bool(initial))
 panel.toggle()
-QTest.qWait(350)
+QTest.qWait(500)
 assert panel.backdrop.handle == initial
 panel.move(80, 80)
 app.processEvents()

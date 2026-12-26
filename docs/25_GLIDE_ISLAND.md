@@ -1,6 +1,6 @@
 # GLIDE floating assistant
 
-The live app and regular preview start with just the glider near the lower right of the work area. Click it to open the glass panel. Drag it away from anything you need to reach. Dragging the panel header also moves the glider’s return position for this session.
+The live app and regular preview start with just the glider near the lower right of the work area. The 98 px wingspan leaves room for a gentle bank and blink within a fixed 112 × 64 logical pixel window. Click the glider to fly it into the glass panel. Drag it away from anything you need to reach. Dragging the panel header also moves the glider’s return position for this session.
 
 ![Floating glider on the demo background](images/glide-island.png)
 
@@ -36,7 +36,7 @@ Enable Windows transparency. Choose one of these launchers. This optical pass us
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid
 ~~~
 
-**Privacy and recording.** Only the explicit --liquid option reads desktop pixels. While open, it samples the rectangle immediately underneath the glass panel, processes it locally, and keeps one filtered frame in memory. It does not save images or send them to the assistant. To prevent the lens from sampling itself, Windows excludes the overlay from supported screen captures. The overlay can therefore be missing in screenshots, recordings and screen sharing. Use --lens-demo or omit --liquid when recording. Opening prepares the lens at its final size before the 150 ms fade. The last frame stays in place through the fade out. Returning to the logo releases it and stops sampling. Without the display exclusion or with transparency disabled, the launcher falls back to the standard backdrop.
+**Privacy and recording.** Only the explicit --liquid option reads desktop pixels. While open, it samples the rectangle immediately underneath the glass panel, processes it locally, and keeps one filtered frame in memory. It does not save images or send them to the assistant. To prevent the lens from sampling itself, Windows excludes the overlay from supported screen captures. The overlay can therefore be missing in screenshots, recordings and screen sharing. Use --lens-demo or omit --liquid when recording. The glass opens around the glider over 340 ms. The lens uses its final screen coordinates from the first frame so background details remain aligned. The glider retraces its path when you click away. Escape can reverse the motion in progress. Returning to the logo releases it and stops sampling. Without the display exclusion or with transparency disabled, the launcher falls back to the standard backdrop.
 
 The implementation adapts the supplied Code Boss liquid glass example. It uses a rounded signed distance field, a 25 px circular bezel and displacement scale 90. Red, green and blue use relative scales of 1, 1.12 and 1.24. A 1.2 px smoothing pass on the map, 3 px blur after displacement and 165% saturation reproduce the reference optics. Geometry maps are cached, with the foreground painted separately. GLIDE retains its own corner radius and dark tint.
 
@@ -59,7 +59,7 @@ cmake --build build --config Release --target glide_glass --parallel
 
 Check the terminal for **GLIDE backdrop: Windows live glass**. Click the glider. Move the panel across the boundary between a dark and a light window. The material should change underneath the text. Click away and check that the logo has no rectangular surround. If the terminal reports **Clear overlay**, verify that build/bin/Release/glide_glass.dll exists and that Windows supports the live brush. If transparency is disabled in Windows, enable Transparency effects in Settings → Personalization → Colors and relaunch.
 
-Click the microphone for a simulated request. Press Enter to simulate sending, then Y to preview the mode change. Type a general question to preview an answer. Click outside and move the pointer over the glider. The logo should stay still even as simulated events arrive. Reopen the panel and check **… → Recent activity** for the latest events.
+Click the microphone for a simulated request. Press Enter to simulate sending, then Y to preview the mode change. Type a general question to preview an answer. Click outside and move the pointer over the glider. The wings should keep moving gently while the launcher stays in place, even as simulated events arrive. Reopen the panel and check **… → Recent activity** for the latest events.
 
 ## Use your Windows session
 
