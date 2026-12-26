@@ -3,10 +3,10 @@ from collections import deque
 from datetime import datetime
 from time import monotonic
 
-from PySide6.QtCore import Qt, QEvent, QTimer, QRectF, QPointF, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QTimer, QRectF, QPointF, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QMenu, QApplication
-from .art import LIVE, INK, MUTED, font, rgba, waveform, shell, flight, glider, outline
+from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QGraphicsOpacityEffect, QApplication
+from .art import LIVE, INK, MUTED, font, rgba, waveform, shell, flight, logo, outline, LOGO_W, LOGO_H
 from . import platform_ui
 
 W, H = 430, 340
@@ -50,14 +50,26 @@ def icon(p, kind, x, y, color):
     elif kind == "stop":
         p.setBrush(QColor(color))
         p.drawRoundedRect(QRectF(-5, -5, 10, 10), 1, 1)
-    elif kind == "head":
-        for sx in (-1, 1):
-            for sy in (-1, 1):
-                line(sx*8, sy*4, sx*8, sy*8, sx*4, sy*8)
-        p.drawEllipse(QPointF(0, -1), 3.2, 4)
-    elif kind == "hand":
-        line(-4, 6, -9, 0, -7, -2, -4, 0, -4, -7, -2, -7, -2, -2,
-             -2, -9, 1, -9, 1, -2, 1, -7, 4, -7, 4, 0, 4, -4, 7, -4, 7, 3, 4, 8, -2, 8, -4, 6)
+    elif kind == "activity":
+        p.drawArc(QRectF(-8, -8, 16, 16), 202*16, 302*16)
+        line(-9, -7, -9, -2, -4, -2)
+        line(0, -4, 0, 0, 3, 2)
+    elif kind == "keyboard":
+        p.drawRoundedRect(QRectF(-10, -7, 20, 14), 3, 3)
+        for i in range(-6, 7, 4):
+            p.drawPoint(QPointF(i, -3))
+            p.drawPoint(QPointF(i, 0))
+        line(-4, 4, 4, 4)
+    elif kind == "fold":
+        line(-9, -3, -3, -3, -3, -9)
+        line(9, 3, 3, 3, 3, 9)
+        line(-9, -9, -3, -3)
+        line(9, 9, 3, 3)
+    elif kind == "power":
+        p.drawArc(QRectF(-8, -8, 16, 16), 128*16, 284*16)
+        line(0, -10, 0, -1)
+    elif kind == "next":
+        line(-2, -4, 2, 0, -2, 4)
     p.restore()
 
 
@@ -94,8 +106,51 @@ class Button(QAbstractButton):
         icon(p, self.glyph, center, center, "#171918" if accent else INK if self.underMouse() else MUTED)
 
 
+class MenuItem(QAbstractButton):
+    """A focusable action on the same glass surface as the rest of Glide."""
+    def __init__(self, parent, y, glyph, title, key, action):
+        super().__init__(parent)
+        self.glyph, self.key = glyph, key
+        self.setText(title)
+        self.setAccessibleName(title)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setGeometry(28, y, W-56, 56)
+        self.clicked.connect(action)
+
+    def enterEvent(self, event):
+        self.update()
+
+    def leaveEvent(self, event):
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        if self.isDown() or self.underMouse() or self.hasFocus():
+            p.setBrush(rgba("#ffffff", 40 if self.isDown() else 23))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 15, 15)
+        shade = "#ffb9af" if self.glyph == "power" else INK
+        icon(p, self.glyph, 26, 28, shade)
+        label(p, self.text(), 54, 28, 236, 15, shade)
+        right = self.width()-31
+        if self.key:
+            p.setBrush(rgba("#ffffff", 14))
+            p.setPen(QPen(rgba("#ffffff", 43), 1))
+            p.drawRoundedRect(QRectF(right-19, 16, 38, 24), 7, 7)
+            label(p, self.key, right-19, 28, 38, 12, MUTED, CENTER)
+        else:
+            icon(p, "next", right, 28, MUTED)
+
+
+def bounded(pos, width, height, area):
+    return QPoint(max(area.left(), min(pos.x(), area.right()-width+1)),
+                  max(area.top(), min(pos.y(), area.bottom()-height+1)))
+
+
 class Island(QWidget):
-    def __init__(self, link, *, preview=False, liquid=False, stage=None):
+    def __init__(self, link, *, preview=False, liquid=False, stage=None, start_collapsed=False):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setWindowTitle("GLIDE Assistant")
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -104,17 +159,18 @@ class Island(QWidget):
         self.preview = preview
         self.lens_demo = stage is not None
         self.view = link.view
-        self.collapsed = False
+        self.collapsed = start_collapsed
+        self.opacity = 0. if start_collapsed else 1.
         self.drag = None
         self.dragged = False
+        self.panel_offset = None
+        self.placing = False
         self.page = ""
         self.energy = 0.
         self.t = 0.
         self.log = deque(maxlen=30)
         self.last_event = ""
         self.until = 0.
-        self.setMouseTracking(True)
-        self.hovered = False
         self.mouse_held = False
         self.backdrop = None
         self.resize(W+28, H+28)
@@ -122,18 +178,12 @@ class Island(QWidget):
         self.body.setGeometry(14, 10, W, H)
         self.body.setAttribute(Qt.WA_NoSystemBackground)
         self.more = Button(self.body, "more", "Glide menu", self.open_menu, W-57, 14, 36)
-        self.menu = QMenu(self)
-        self.menu.setStyleSheet("""
-            QMenu {background:#242727; color:#fafaf7; padding:6px; border:1px solid #515453;}
-            QMenu::item {padding:8px 22px; border-radius:7px;}
-            QMenu::item:selected {background:#404342;}
-            QMenu::separator {background:#555857; height:1px; margin:5px;}
-        """)
-        self.menu.addAction("Recent activity", self.toggle_history)
-        self.menu.addAction("Keyboard shortcuts", self.toggle_help)
-        self.menu.addAction("Collapse to island", self.toggle)
-        self.menu.addSeparator()
-        self.menu.addAction("Quit Glide", self.close)
+        self.items = [
+            MenuItem(self.body, 74, "activity", "Recent activity", "", self.toggle_history),
+            MenuItem(self.body, 131, "keyboard", "Keyboard shortcuts", "", self.toggle_help),
+            MenuItem(self.body, 188, "fold", "Back to logo", "Esc", self.toggle),
+            MenuItem(self.body, 261, "power", "Quit Glide", "Q", self.close),
+        ]
         self.edit = QLineEdit(self.body)
         self.edit.setFocusPolicy(Qt.ClickFocus)
         self.edit.setGeometry(40, 265, 302, 44)
@@ -159,18 +209,26 @@ class Island(QWidget):
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
         """)
         self.readout.viewport().setAutoFillBackground(False)
-        self.anim = QPropertyAnimation(self, b"geometry", self)
-        self.anim.setDuration(220)
+        self.fade = QGraphicsOpacityEffect(self.body)
+        self.body.setGraphicsEffect(self.fade)
+        self.fade.setEnabled(False)
+        self.anim = QVariantAnimation(self)
+        self.anim.setDuration(150)
         self.anim.setEasingCurve(QEasingCurve.OutCubic)
-        self.anim.finished.connect(self.sync)
+        self.anim.valueChanged.connect(self.set_fade)
+        self.anim.finished.connect(self.finish_fade)
         self.outside = QTimer(self)
         self.outside.timeout.connect(self.check_outside)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(50)
         area = QGuiApplication.primaryScreen().availableGeometry()
-        self.move(area.center().x()-self.width()//2, area.top()+6)
-        self.anchor = self.geometry().center().x()
+        self.dock = QPoint(area.right()-LOGO_W-22, area.bottom()-LOGO_H-64)
+        if self.collapsed:
+            self.setGeometry(QRect(self.dock.x(), self.dock.y(), LOGO_W, LOGO_H))
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setGeometry(self.panel_rect(area))
         self.backdrop = platform_ui.create_backdrop(self, liquid, stage)
         self.destroyed.connect(self.backdrop.close)
         if stage is not None:
@@ -189,7 +247,7 @@ class Island(QWidget):
         return self.link.post(key, text, shown=self.view.identity)
 
     def submit(self):
-        if self.page:
+        if self.page or self.collapsed:
             return
         if self.view.phase in ("speaking", "thinking", "review", "proposal"):
             self.post(88)
@@ -200,12 +258,19 @@ class Island(QWidget):
                 self.edit.clearFocus()
 
     def sync(self):
-        self.body.setVisible(not self.collapsed and not self.anim.state().value)
-        if not self.collapsed and QApplication.platformName() == "windows" and not self.outside.isActive():
+        self.setAccessibleName("Open Glide" if self.collapsed else "Glide assistant")
+        if self.collapsed:
+            if not self.anim.state().value:
+                self.body.hide()
+            return
+        self.body.show()
+        for item in self.items:
+            item.setVisible(self.page == "menu")
+        if QApplication.platformName() == "windows" and not self.outside.isActive():
             self.mouse_held = platform_ui.mouse_down()
             self.outside.start(16)
         v = self.view
-        reading = bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error")
+        reading = self.page != "menu" and (bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error"))
         self.readout.setVisible(reading)
         editing = not self.page and v.phase in ("idle", "reply") and v.assistant and v.ready
         self.edit.setVisible(editing)
@@ -232,7 +297,7 @@ class Island(QWidget):
                 self.readout.setPlainText(text)
 
     def toggle_history(self):
-        self.page = "" if self.page else "activity"
+        self.page = "" if self.page == "activity" else "activity"
         self.sync()
         self.update()
 
@@ -242,19 +307,17 @@ class Island(QWidget):
         self.update()
 
     def open_menu(self):
-        if self.page:
-            self.toggle_history()
-        else:
-            point = self.more.mapToGlobal(self.more.rect().bottomRight())
-            point.setX(point.x() - self.menu.sizeHint().width())
-            self.menu.popup(point)
+        self.page = "" if self.page else "menu"
+        self.setFocus()
+        self.sync()
+        self.update()
 
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self, self.place_glass)
 
     def place_glass(self):
-        if self.backdrop:
+        if self.backdrop and not self.placing and not self.collapsed and self.width() == W+28:
             self.backdrop.place(self)
 
     def moveEvent(self, event):
@@ -276,7 +339,7 @@ class Island(QWidget):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.ActivationChange and hasattr(self, "menu"):
+        if event.type() == QEvent.ActivationChange and hasattr(self, "outside"):
             if self.isActiveWindow():
                 self.place_glass()
             else:
@@ -290,58 +353,62 @@ class Island(QWidget):
                 self.dismiss()
         self.mouse_held = pressed
 
-    def compact_text(self):
-        v = self.view
-        if v.phase in ("review", "proposal", "error", "listening", "thinking", "speaking", "starting"):
-            return {"review": "Review request", "proposal": "Review action",
-                    "error": "Session stopped"}.get(v.phase, v.phase.capitalize())
-        if self.until > monotonic():
-            return self.last_event
-        if self.hovered or v.status not in ("tracking", "paused"):
-            return v.mode.title()+" · "+v.status.capitalize()
-        return ""
+    def panel_rect(self, area):
+        # Grow inward from the logo, including when it was dragged to an edge.
+        x = self.dock.x()
+        y = self.dock.y()
+        if self.panel_offset is not None:
+            pos = bounded(self.dock+self.panel_offset, W+28, H+28, area)
+            return QRect(pos.x(), pos.y(), W+28, H+28)
+        if x + LOGO_W//2 > area.center().x():
+            x -= W+28-LOGO_W
+        if y + LOGO_H//2 > area.center().y():
+            y -= H+28-LOGO_H
+        pos = bounded(QPoint(x, y), W+28, H+28, area)
+        return QRect(pos.x(), pos.y(), W+28, H+28)
 
-    def reshape(self):
+    def set_fade(self, value):
+        self.opacity = value
+        self.fade.setOpacity(value)
+        self.update()
+
+    def finish_fade(self):
+        self.fade.setEnabled(False)
         if self.collapsed:
-            title = self.compact_text()
-            width = min(346, 162+max(72, len(title)*8)) if title else 178
-            w, h = width+28, 90
-        else:
-            w, h = W+28, H+28
-        if self.anim.state().value and self.anim.endValue().width() == w:
-            return
-        if self.width() == w and not self.anim.state().value:
-            return
-        self.anim.stop()
-        area = self.screen().availableGeometry()
-        rect = self.geometry()
-        rect.setRect(max(area.left(), min(self.anchor-(w-1)//2, area.right()-w+1)),
-                     max(area.top(), min(rect.y(), area.bottom()-h+1)), w, h)
-        self.anim.setStartValue(self.geometry())
-        self.anim.setEndValue(rect)
-        self.anim.start()
+            self.body.hide()
+            self.backdrop.hide()
+            self.page = ""
+            self.dock = bounded(self.dock, LOGO_W, LOGO_H, self.screen().availableGeometry())
+            self.setGeometry(self.dock.x(), self.dock.y(), LOGO_W, LOGO_H)
+            self.setCursor(Qt.PointingHandCursor)
+        self.sync()
+        self.update()
 
     def toggle(self):
+        self.anim.stop()
         self.collapsed = not self.collapsed
-        self.hovered = False
-        self.body.hide()
+        self.fade.setOpacity(self.opacity)
+        self.fade.setEnabled(True)
+        self.body.setAttribute(Qt.WA_TransparentForMouseEvents, self.collapsed)
         if self.collapsed:
-            self.page = ""
             self.outside.stop()
             self.edit.clearFocus()
-            self.setCursor(Qt.PointingHandCursor)
+            self.setFocus()
         else:
+            self.page = ""
             self.unsetCursor()
-        self.reshape()
-
-    def enterEvent(self, event):
-        if self.collapsed:
-            self.hovered = True
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self.hovered = False
-        super().leaveEvent(event)
+            # Both moveEvent and resizeEvent can fire here. Sample just once,
+            # at the settled coordinates, before the first visible frame.
+            self.placing = True
+            try:
+                self.setGeometry(self.panel_rect(self.screen().availableGeometry()))
+            finally:
+                self.placing = False
+            self.place_glass()
+            self.sync()
+        self.anim.setStartValue(self.opacity)
+        self.anim.setEndValue(0. if self.collapsed else 1.)
+        self.anim.start()
 
     def record(self, message):
         self.log.appendleft(datetime.now().strftime("%H:%M") + "     " + message)
@@ -364,40 +431,48 @@ class Island(QWidget):
         if v.event != old.event and v.message:
             self.record(v.message.capitalize())
         if (v.identity, v.ready, v.assistant) != (old.identity, old.ready, old.assistant):
-            if v.phase in ("listening", "review", "proposal", "reply", "speaking", "error"):
+            # Never redirect Enter from a menu choice to an incoming review.
+            if v.phase == "error":
                 self.page = ""
-                if self.collapsed and v.phase in ("review", "proposal", "error"):
-                    self.toggle()
             if old.phase != v.phase and v.phase not in ("starting", "idle"):
                 self.record(v.phase.capitalize())
             self.sync()
-        if self.collapsed and self.drag is None:
-            self.reshape()
+        if self.collapsed:
+            if old.phase != v.phase:
+                self.update()
+            return
         if self.backdrop.material == "liquid":
             self.place_glass()
         self.update()
 
     def mousePressEvent(self, event):
-        if not outline(self.width(), self.height()).contains(event.position()):
+        if self.anim.state().value:
+            return
+        if not self.collapsed and not outline(self.width(), self.height()).contains(event.position()):
             self.dismiss()
         elif event.button() == Qt.LeftButton and (self.collapsed or event.position().y() < 75):
             self.drag = event.globalPosition().toPoint()-self.pos()
             self.dragged = False
 
     def mouseMoveEvent(self, event):
-        if self.drag is not None and not self.anim.state().value:
+        if self.drag is not None:
             pos = event.globalPosition().toPoint()-self.drag
             if self.dragged or (pos-self.pos()).manhattanLength() > 4:
                 self.dragged = True
-                area = self.screen().availableGeometry()
-                self.move(max(area.left(), min(pos.x(), area.right()-self.width()+1)),
-                          max(area.top(), min(pos.y(), area.bottom()-self.height()+1)))
-                self.anchor = self.geometry().center().x()
+                screen = QGuiApplication.screenAt(event.globalPosition().toPoint()) or self.screen()
+                area = screen.availableGeometry()
+                pos = bounded(pos, self.width(), self.height(), area)
+                self.dock = pos if self.collapsed else bounded(
+                    self.dock + (pos-self.pos()), LOGO_W, LOGO_H, area)
+                self.panel_offset = None if self.collapsed else pos-self.dock
+                self.move(pos)
 
     def mouseReleaseEvent(self, event):
-        if self.drag is not None and not self.dragged and self.collapsed:
-            self.toggle()
-        self.drag = None
+        if event.button() == Qt.LeftButton:
+            activate = self.drag is not None and not self.dragged and self.collapsed
+            self.drag = None
+            if activate:
+                self.toggle()
 
     def toggle_lens(self):
         self.backdrop.bend = not self.backdrop.bend
@@ -411,18 +486,31 @@ class Island(QWidget):
         k = event.key()
         if k == Qt.Key_B and self.lens_demo:
             self.toggle_lens()
+        elif self.collapsed and k in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Escape):
+            self.toggle()
         elif k == Qt.Key_Escape:
             if self.edit.hasFocus():
                 self.edit.clearFocus()
-            elif self.page:
-                self.toggle_history()
+            elif self.page and self.page != "menu":
+                self.open_menu()
             else:
                 self.toggle()
         elif k == Qt.Key_Slash and self.edit.isVisible():
             self.edit.setFocus()
+        elif self.page == "menu" and k in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Return, Qt.Key_Enter):
+            selected = next((i for i, item in enumerate(self.items) if item.hasFocus()), None)
+            if k in (Qt.Key_Return, Qt.Key_Enter):
+                if selected is not None:
+                    self.items[selected].click()
+            else:
+                delta = 1 if k == Qt.Key_Down else -1
+                index = (0 if delta == 1 else -1) if selected is None else selected+delta
+                self.items[index % len(self.items)].setFocus()
         elif k == Qt.Key_Q:
             self.close()
         elif k == Qt.Key_A and self.view.ready and self.view.assistant:
+            if self.collapsed:
+                self.toggle()
             self.post(65)
         elif k == Qt.Key_C:
             self.post(67)
@@ -448,8 +536,13 @@ class Island(QWidget):
         # animation frame. Never ask DWM to paint the Qt window's full rectangle.
         p.setCompositionMode(QPainter.CompositionMode_Source)
         p.fillRect(self.rect(), Qt.transparent)
-        reading = not self.collapsed and (bool(self.page) or self.readout.isVisible())
+        if self.collapsed and not self.anim.state().value:
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            logo(p, self.view.phase)
+            return
+        reading = bool(self.page) or self.readout.isVisible()
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.setOpacity(self.opacity)
         material = self.backdrop.material
         if material == "liquid":
             if self.backdrop.frame.isNull():
@@ -465,27 +558,7 @@ class Island(QWidget):
         v = self.view
         phase = v.phase
         tint = {"paused": "#f0ca85", "lost": "#ff9f90"}.get(v.status, LIVE)
-        if self.collapsed or self.anim.state().value:
-            w, y = self.width()-28, (self.height()-28)/2
-            title = self.compact_text()
-            mood = v.status if phase in ("idle", "reply") else phase
-            # Keep the same companion in flight throughout the size transition.
-            opening = (self.height()-90)/(H+28-90)
-            glider(p, 42+(W/2-42)*opening, 31+89*opening, 52+82*opening,
-                   self.t, mood, self.energy)
-            p.setOpacity(max(0, 1-opening*5))
-            if title and w > 208:
-                label(p, title, 82, y, w-162, 14, INK, weight=600)
-                waveform(p, w-71, y, self.t, self.energy, mood)
-            else:
-                waveform(p, 76, y, self.t, self.energy, mood)
-                icon(p, v.mode, w-32, y, MUTED)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(tint))
-                p.drawEllipse(QPointF(w-20, y-9), 3, 3)
-            return
-
-        titles = {"keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
+        titles = {"menu": "Glide menu", "keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
                   "review": "Review your request", "speaking": "Speaking", "proposal": "Review action",
                   "error": "Session stopped"}
         title = titles.get(self.page or phase, "Glide")
@@ -503,6 +576,13 @@ class Island(QWidget):
             if self.lens_demo:
                 badge = "LENS" if self.backdrop.bend else "BLUR"
             label(p, badge, W-138, 33, 77, 10, MUTED, spacing=1.2)
+        if self.page == "menu":
+            p.setBrush(rgba("#071018", 65))
+            p.setPen(QPen(rgba("#ffffff", 44), 1))
+            p.drawRoundedRect(QRectF(22, 68, W-44, 183), 23, 23)
+            p.drawRoundedRect(QRectF(22, 257, W-44, 64), 22, 22)
+            for y in (130, 187):
+                p.drawLine(82, y, W-46, y)
         if self.page or phase == "error":
             return
         if phase in ("starting", "idle", "listening", "thinking"):

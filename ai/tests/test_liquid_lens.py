@@ -62,7 +62,7 @@ def test_source_closed_only_once():
 
 
 def test_demo_never_samples_desktop(monkeypatch):
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import Qt, QPoint
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
     from island.stage import Stage
@@ -78,7 +78,7 @@ def test_demo_never_samples_desktop(monkeypatch):
     link.view = View("idle", ready=True, assistant=True)
     w = Island(link, preview=True, stage=stage)
     w.move(stage.geometry().center()-w.rect().center())
-    w.anchor = w.geometry().center().x()
+    w.dock = w.geometry().bottomRight()-QPoint(63, 39)
     w.show()
     app.processEvents()
     w.place_glass()
@@ -91,10 +91,25 @@ def test_demo_never_samples_desktop(monkeypatch):
     w.move(w.x()+25, w.y())
     app.processEvents()
     assert w.backdrop.frame != bent
+    current = w.backdrop.frame
+    before = w.geometry()
     w.toggle()
+    w.anim.setCurrentTime(75)
+    assert w.geometry() == before and w.backdrop.frame == current
     w.anim.setCurrentTime(220)
     w.tick()
-    assert w.backdrop.frame.height() == 62
+    assert w.backdrop.frame.isNull()
+    w.toggle()
+    assert w.backdrop.frame.size() == bent.size()
+    w.anim.setCurrentTime(55)
+    w.dismiss()
+    w.anim.setCurrentTime(45)
+    assert not w.backdrop.frame.isNull()
+    w.toggle()
+    w.anim.setCurrentTime(220)
+    w.more.click()
+    w.tick()
+    assert w.page == "menu" and w.backdrop.frame.size() == bent.size()
     w.close()
     assert w.backdrop.frame.isNull()
     stage.close()
@@ -131,6 +146,16 @@ QTest.qWait(450)
 second = w.backdrop.frame.pixelColor(55, 86)
 assert first.red() > first.blue() + 100 and second.blue() > second.red() + 100
 print("Live lens followed both controlled background colours")
+w.toggle()
+QTest.qWait(250)
+assert w.backdrop.frame.isNull()
+w.toggle()
+assert not w.backdrop.frame.isNull()
+QTest.qWait(250)
+w.more.click()
+QTest.qWait(150)
+assert w.page == "menu" and not w.backdrop.frame.isNull()
+print("Live lens restored before fade and retained in menu")
 w.close()
 scene.close()
 """], cwd=root, env=env, check=True, timeout=30)

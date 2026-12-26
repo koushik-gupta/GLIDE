@@ -1,8 +1,14 @@
-# GLIDE Island
+# GLIDE floating assistant
 
-Click outside the panel to fold it into a small floating island. Click the island to open it again. Drag the header or the island to move it. An outside click preserves unsent text. A pending review continues to expire on its original timer and cannot be confirmed while hidden.
+The live app and regular preview start with just the glider near the lower right of the work area. Click it to open the glass panel. Drag it away from anything you need to reach. Dragging the panel header also moves the glider’s return position for this session.
 
-Open the **…** menu for recent activity, keyboard shortcuts, collapse and quit. Use the back arrow to leave a subpage.
+![Floating glider on the demo background](images/glide-island.png)
+
+Hover, voice activity and tracking changes never resize the logo or pop open the panel. Green eyes signal a pending review and red eyes indicate a session error. Click the logo to see the details. An outside click returns to the logo and preserves unsent text. Hidden requests keep their original expiry and cannot be approved until you open the panel.
+
+Open **…** for recent activity, shortcuts, **Back to logo** and **Quit Glide**. Use the arrow in the header to return to the assistant. The menu uses the same glass surface. Use ↑ and ↓ to select a row and Enter to activate it.
+
+![Menu rendered in the lens demo](images/glide-menu.png)
 
 ## Liquid lens
 
@@ -17,7 +23,7 @@ The rim bends the image behind it while the text, microphone and glider stay sha
 .\.venv\Scripts\python.exe tools/island_preview.py --lens-demo
 ~~~
 
-Drag the header across the test lettering or collapse and drag the pill. Press **B** outside the text box to toggle BLUR and LENS. The demo reads its own artwork only. Keep the panel inside the test scene. This is the best mode for recording a presentation.
+The lens demo starts open. Drag the header across the test lettering or collapse and drag the logo. Press **B** outside the text box to toggle BLUR and LENS. The demo reads its own artwork only. Keep the panel inside the test scene. This is the best mode for recording a presentation.
 
 ![GLIDE with the lens enabled in the test scene](images/glide-lens.png)
 
@@ -30,19 +36,15 @@ Enable Windows transparency. Choose one of these launchers. This optical pass us
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid
 ~~~
 
-**Privacy and recording.** Only the explicit --liquid option reads desktop pixels. It samples the rectangle immediately underneath the island, processes it locally, and keeps one filtered frame in memory. It does not save images or send them to the assistant. To prevent the lens from sampling itself, Windows excludes the overlay from supported screen captures. The overlay can therefore be missing in screenshots, recordings and screen sharing. Use --lens-demo or omit --liquid when recording. Closing the panel releases the frame. Without the display exclusion or with transparency disabled, the launcher falls back to the standard backdrop.
+**Privacy and recording.** Only the explicit --liquid option reads desktop pixels. While open, it samples the rectangle immediately underneath the glass panel, processes it locally, and keeps one filtered frame in memory. It does not save images or send them to the assistant. To prevent the lens from sampling itself, Windows excludes the overlay from supported screen captures. The overlay can therefore be missing in screenshots, recordings and screen sharing. Use --lens-demo or omit --liquid when recording. Opening prepares the lens at its final size before the 150 ms fade. The last frame stays in place through the fade out. Returning to the logo releases it and stops sampling. Without the display exclusion or with transparency disabled, the launcher falls back to the standard backdrop.
 
 The implementation adapts the supplied Code Boss liquid glass example. It uses a rounded signed distance field, a 25 px circular bezel and displacement scale 90. Red, green and blue use relative scales of 1, 1.12 and 1.24. A 1.2 px smoothing pass on the map, 3 px blur after displacement and 165% saturation reproduce the reference optics. Geometry maps are cached, with the foreground painted separately. GLIDE retains its own corner radius and dark tint.
 
 ### Standard transparency check
 
-These offscreen Qt renders show the transparent fallback composited over a test pattern. The same checkerboard is visible at the corners and through both panels. These images do not simulate the Windows compositor's blur.
+This offscreen render shows the transparent fallback over a checkerboard. The pattern is visible at the corners and through the panel. The Windows compositor adds blur on supported systems.
 
 ![Expanded panel over a checkerboard](images/glide-assistant.png)
-
-![Compact island over a checkerboard](images/glide-island.png)
-
-The glider blinks, tilts and moves its wings with speech. While compact, the island widens for commands and listening, thinking or speaking. Hover to see tracking status. The two tracking icons distinguish head and hand mode. Green indicates normal operation, amber means paused and coral indicates lost tracking. Review prompts and errors reopen the full panel. Ordinary replies stay compact when you are working in another app.
 
 ## Try the design without devices
 
@@ -55,9 +57,9 @@ cmake --build build --config Release --target glide_glass --parallel
 .\.venv\Scripts\python.exe tools/island_preview.py
 ~~~
 
-Check the terminal for **GLIDE backdrop: Windows live glass**. Move the panel across the boundary between a dark and a light window. The material should change underneath the text. Click away and check that the smaller pill has no rectangular surround. If the terminal reports **Clear overlay**, verify that build/bin/Release/glide_glass.dll exists and that Windows supports the live brush. If transparency is disabled in Windows, enable Transparency effects in Settings → Personalization → Colors and relaunch.
+Check the terminal for **GLIDE backdrop: Windows live glass**. Click the glider. Move the panel across the boundary between a dark and a light window. The material should change underneath the text. Click away and check that the logo has no rectangular surround. If the terminal reports **Clear overlay**, verify that build/bin/Release/glide_glass.dll exists and that Windows supports the live brush. If transparency is disabled in Windows, enable Transparency effects in Settings → Personalization → Colors and relaunch.
 
-Click the microphone for a simulated request. Press Enter to simulate sending, then Y to preview the mode change. Type a general question to preview an answer. Collapse the panel and watch the simulated head and hand states change. Press A with the island focused to try the compact listening animation. The preview uses the same compact design as the live app. Look for PREVIEW in the expanded panel.
+Click the microphone for a simulated request. Press Enter to simulate sending, then Y to preview the mode change. Type a general question to preview an answer. Click outside and move the pointer over the glider. The logo should stay still even as simulated events arrive. Reopen the panel and check **… → Recent activity** for the latest events.
 
 ## Use your Windows session
 
@@ -80,12 +82,13 @@ Omit --assistant to keep local commands only. Add --mode hand to start with hand
 | Y during action review | Confirm within 10 seconds. Aim first for pointer actions |
 | X | Discard a review, ignore a pending answer or stop speech |
 | C | Recenter |
-| Esc | Leave the field or a subpage, then collapse or expand |
+| Esc | Leave the field or detail view. From the menu or home, return to the logo |
+| Enter or Space on the focused logo | Open the assistant |
 | Q or **… → Quit Glide** | Exit GLIDE |
 
 Focus the panel for single-key shortcuts. While typing, letters are text. Physical mouse input still pauses the pointer. Focus the panel before arming for action confirmations. When the panel is collapsed, normal voice and gesture control still work. Local actions do not require Groq. Cursor arming stays keyboard-only.
 
-## What the island shows
+## What the panel shows
 
 The header shows tracking and recent command feedback. The wave bars react to speech detection and animate during playback. The activity view keeps the last 30 observed transitions and command notices in memory. A recognized command is not proof that the target application accepted it. Review text and assistant replies are not stored in this activity list. The launcher still prints reviews and answers to its terminal.
 

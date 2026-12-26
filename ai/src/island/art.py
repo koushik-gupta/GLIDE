@@ -86,7 +86,7 @@ def waveform(p, x, y, t, intensity, phase):
 
 
 def glider(p, x, y, width, t, phase, level):
-    """A tiny manta folded from one sheet. Keep the eyes legible at pill size."""
+    """A tiny manta folded from one sheet. Keep the eyes legible at logo size."""
     p.save()
     p.translate(x, y + width*.025*sin(2*t))
     p.scale(width/144, width/144)
@@ -159,3 +159,48 @@ def flight(p, x, y, t, phase, level):
     p.drawPixmap(-210, -55, trail(p.device().devicePixelRatioF()))
     p.restore()
     glider(p, x, y, 134, t, phase, level)
+
+
+LOGO_W, LOGO_H = 64, 40
+
+
+@lru_cache(maxsize=3)
+def logo_art(dpr):
+    """Keep a dark contour under the white wings on light desktops."""
+    def canvas():
+        pix = QPixmap(round(LOGO_W*dpr), round(LOGO_H*dpr))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        return pix
+
+    mark = canvas()
+    p = QPainter(mark)
+    p.setRenderHint(QPainter.Antialiasing)
+    glider(p, LOGO_W/2, LOGO_H/2-1, 53, 0., "idle", 0.)
+    p.end()
+    ink = mark.copy()
+    p = QPainter(ink)
+    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    p.fillRect(ink.rect(), QColor("#10161b"))
+    p.end()
+    result = canvas()
+    p = QPainter(result)
+    for radius, offset, opacity in ((3, 3, .045), (2, 2, .08), (1.25, .35, .41)):
+        p.setOpacity(opacity)
+        for i in range(12):
+            angle = i*pi/6
+            p.drawPixmap(QPointF(radius*cos(angle), offset+radius*sin(angle)), ink)
+    p.setOpacity(1)
+    p.drawPixmap(0, 0, mark)
+    p.end()
+    return result
+
+
+def logo(p, phase):
+    p.drawPixmap(0, 0, logo_art(p.device().devicePixelRatioF()))
+    if phase in ("review", "proposal", "error"):
+        # A small, steady eye tint is the only cue while the panel is closed.
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#ac3932" if phase == "error" else "#00896d"))
+        for x in (27.6, 36.4):
+            p.drawRoundedRect(QRectF(x-1.65, 17.1, 3.3, 6), 1.65, 1.65)

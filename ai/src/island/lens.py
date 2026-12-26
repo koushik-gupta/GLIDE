@@ -84,7 +84,7 @@ class Lens:
         region = QRect(window.mapToGlobal(rect.topLeft()), rect.size())
         if region != self.region:
             self.hide()
-        if not window.isVisible() or window.anim.state().value or window.menu.isVisible():
+        if not window.isVisible() or window.collapsed:
             return
         # The stage is static when neither window moved.
         if self.region == region and self.source.unchanged(region):

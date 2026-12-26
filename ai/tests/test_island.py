@@ -104,6 +104,8 @@ def test_collapse_reopen_keyboard_and_history(panel):
     panel.tick()
     QTest.keyClick(panel, Qt.Key_Y)
     assert panel.link.read() == (-1, "")
+    assert panel.collapsed
+    QTest.mouseClick(panel, Qt.LeftButton)
     panel.anim.setCurrentTime(220)
     assert not panel.collapsed and panel.body.isVisible()
     assert "current cursor" in panel.readout.toPlainText()
@@ -183,55 +185,101 @@ def test_focus_loss_and_menu(panel, app):
     app.processEvents()
     panel.more.click()
     app.processEvents()
-    assert panel.menu.isVisible()
-    panel.dismiss()
-    assert not panel.collapsed
-    panel.menu.close()
-    panel.menu.actions()[0].trigger()
+    assert panel.page == "menu" and all(i.isVisible() for i in panel.items)
+    assert not panel.edit.isVisible()
+    panel.items[0].click()
     assert panel.page == "activity"
     panel.more.click()
     assert not panel.page
     panel.activateWindow()
     app.processEvents()
+    panel.more.click()
+    assert panel.page == "menu"
     other = QWidget()
     other.show()
     other.activateWindow()
     app.processEvents()
     assert panel.collapsed and not panel.link.stop.is_set()
     other.close()
-    panel.menu.actions()[-1].trigger()
+    panel.anim.setCurrentTime(220)
+    panel.toggle()
+    panel.anim.setCurrentTime(220)
+    panel.more.click()
+    panel.items[-1].click()
     assert panel.link.stop.is_set()
 
 
-def test_event_pill_grows_then_settles_without_drift(panel, monkeypatch):
-    import island.window as ui
-    monkeypatch.setattr(ui, "monotonic", lambda: 100.)
-    panel.toggle()
-    panel.anim.setCurrentTime(220)
-    panel.hovered = False
-    before = panel.geometry()
-    panel.link.view = replace(panel.view, message="Scroll down", event=1)
+def test_menu_keyboard_navigation(panel, app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    panel.activateWindow()
+    app.processEvents()
+    panel.more.click()
+    QTest.keyClick(panel, Qt.Key_Down)
+    assert panel.items[0].hasFocus()
+    QTest.keyClick(app.focusWidget(), Qt.Key_Down)
+    assert panel.items[1].hasFocus()
+    panel.link.view = replace(panel.view, phase="review", detail="A new voice request")
     panel.tick()
-    panel.anim.setCurrentTime(220)
-    assert panel.compact_text() == "Scroll down"
-    assert panel.width() > before.width()
-    assert panel.geometry().center().x() == before.center().x()
-    monkeypatch.setattr(ui, "monotonic", lambda: 103.)
-    panel.tick()
-    panel.anim.setCurrentTime(220)
-    assert panel.geometry() == before
+    QTest.keyClick(app.focusWidget(), Qt.Key_Return)
+    assert panel.link.read() == (-1, "")
+    assert panel.page == "keys" and "Ctrl" in panel.readout.toPlainText()
+    QTest.keyClick(panel, Qt.Key_Escape)
+    assert not panel.page
+    panel.more.click()
+    QTest.keyClick(panel, Qt.Key_Escape)
+    assert panel.collapsed
 
 
-@pytest.mark.parametrize("phase", ["listening", "thinking", "speaking", "reply"])
-def test_compact_assistant_does_not_take_over_desktop(panel, phase):
+def test_quiet_start_and_activity(app):
+    from PySide6.QtCore import Qt, QSize
+    from PySide6.QtTest import QTest
+    from island.window import Island
+    w = Island(Link(), start_collapsed=True)
+    w.timer.stop()
+    w.backdrop.place = Mock()
+    w.show()
+    app.processEvents()
+    before = w.geometry()
+    assert before.size() == QSize(64, 40)
+    area = w.screen().availableGeometry()
+    assert area.contains(before) and before.top() > area.center().y()
+    QTest.mouseMove(w, w.rect().center())
+    for i, phase in enumerate(("idle", "listening", "thinking", "speaking",
+                               "reply", "review", "proposal", "error"), 1):
+        w.link.view = replace(w.view, phase=phase, detail="Private request",
+                              level=.8, message="Scroll down", event=i)
+        w.tick()
+        assert w.geometry() == before and w.collapsed and not w.body.isVisible()
+        assert not w.anim.state().value
+        image = w.grab().toImage()
+        assert image.pixelColor(0, 0).alpha() == 0
+        assert image.pixelColor(image.rect().center()).alpha() > 0
+    assert any("Scroll down" in event for event in w.log)
+    w.backdrop.place.assert_not_called()
+    w.close()
+
+
+def test_drag_logo_and_click_to_open(panel):
+    from PySide6.QtCore import Qt, QPoint
+    from PySide6.QtTest import QTest
     panel.toggle()
     panel.anim.setCurrentTime(220)
-    panel.link.view = replace(panel.view, phase=phase, detail="Private request", level=.8)
-    panel.tick()
+    start = panel.pos()
+    center = panel.rect().center()
+    QTest.mousePress(panel, Qt.LeftButton, pos=center)
+    QTest.mouseMove(panel, center-QPoint(16, 10))
+    QTest.mouseRelease(panel, Qt.LeftButton, pos=center)
+    assert panel.collapsed and panel.pos() == start-QPoint(16, 10)
+    dock = panel.pos()
+    QTest.mouseClick(panel, Qt.LeftButton)
     panel.anim.setCurrentTime(220)
-    assert panel.collapsed and panel.energy > 0
-    assert "Private" not in panel.compact_text()
-    assert not panel.grab().isNull()
+    assert panel.screen().availableGeometry().contains(panel.geometry())
+    assert not panel.collapsed and panel.body.isVisible()
+    panel.more.click()
+    panel.items[2].click()
+    panel.anim.setCurrentTime(220)
+    assert panel.collapsed and panel.pos() == dock
 
 
 def test_dismissed_reviews_cannot_be_confirmed(panel):
@@ -240,13 +288,21 @@ def test_dismissed_reviews_cannot_be_confirmed(panel):
     for phase, key in [("review", Qt.Key_Return), ("proposal", Qt.Key_Y)]:
         panel.link.view = replace(panel.view, phase=phase, detail="click")
         panel.tick()
+        if panel.collapsed:
+            QTest.mouseClick(panel, Qt.LeftButton)
         panel.anim.setCurrentTime(220)
         assert not panel.collapsed
         panel.dismiss()
         panel.anim.setCurrentTime(220)
         panel.tick()
         QTest.keyClick(panel, key)
-        assert panel.collapsed and panel.link.read() == (-1, "")
+        assert panel.link.read() == (-1, "")
+        # Enter can open the logo, but must never send the hidden draft.
+        assert panel.collapsed == (key != Qt.Key_Return)
+        panel.anim.setCurrentTime(220)
+        if not panel.collapsed:
+            panel.dismiss()
+            panel.anim.setCurrentTime(220)
 
 
 def test_glass_material_and_silhouette(app):
@@ -258,14 +314,10 @@ def test_glass_material_and_silhouette(app):
         assert 0 < alpha <= 255 and (alpha == 255) == (material == "solid")
 
 
-@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("material", ["glass", "clear"])
-def test_pattern_shows_through_both_widget_sizes(panel, compact, material):
+def test_pattern_shows_through_panel(panel, material):
     from PySide6.QtGui import QPainter, QImage, QColor
     panel.backdrop.material = material
-    if compact:
-        panel.toggle()
-        panel.anim.setCurrentTime(220)
     layer = panel.grab()
     assert layer.hasAlphaChannel()
     scale = panel.devicePixelRatioF()
@@ -299,7 +351,10 @@ def test_native_layer_follows_outline_and_is_released_once(panel):
                          round(430*scale)-2, round(340*scale)-2)
     panel.toggle()
     panel.anim.setCurrentTime(220)
-    assert b.dll.glide_place.call_args.args[5] == round(62*scale)-2
+    assert b.dll.glide_place.call_args.args[1] is None
+    panel.toggle()
+    panel.anim.setCurrentTime(220)
+    assert b.dll.glide_place.call_args.args[2:6] == call[2:6]
     panel.hide()
     assert b.dll.glide_place.call_args.args[1] is None
     panel.close()
