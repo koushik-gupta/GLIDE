@@ -251,8 +251,106 @@ def test_dismissed_reviews_cannot_be_confirmed(panel):
 
 def test_glass_material_and_silhouette(app):
     from island.art import shell
-    for material in ("smoke", "solid", "acrylic"):
+    for material in ("clear", "solid", "glass"):
         image = shell(206, 90, 1.5, material).toImage()
         assert image.pixelColor(0, 0).alpha() == 0
         alpha = image.pixelColor(154, 60).alpha()
         assert 0 < alpha <= 255 and (alpha == 255) == (material == "solid")
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("material", ["glass", "clear"])
+def test_pattern_shows_through_both_widget_sizes(panel, compact, material):
+    from PySide6.QtGui import QPainter, QImage, QColor
+    panel.backdrop.material = material
+    if compact:
+        panel.toggle()
+        panel.anim.setCurrentTime(220)
+    layer = panel.grab()
+    assert layer.hasAlphaChannel()
+    scale = panel.devicePixelRatioF()
+    def composite():
+        board = QImage(layer.size(), QImage.Format_ARGB32_Premultiplied)
+        board.setDevicePixelRatio(scale)
+        board.fill(QColor("#edefd8"))
+        p = QPainter(board)
+        p.fillRect(0, 0, panel.width()//2, panel.height(), QColor("#96b078"))
+        p.drawPixmap(0, 0, layer)
+        p.end()
+        return board
+    result = composite()
+    assert result.pixelColor(0, 0).name() == "#96b078"
+    assert result.pixelColor(layer.width()-1, 0).name() == "#edefd8"
+    # Compare the unobstructed glass on either side of the original edge.
+    cx = panel.width()//2
+    left, right = [result.pixelColor(round((cx+d)*scale), round(22*scale)) for d in (-10, 10)]
+    assert 30 < right.red() - left.red() < 70
+
+
+def test_native_layer_follows_outline_and_is_released_once(panel):
+    b = panel.backdrop
+    b.material = "glass"
+    b.dll = Mock()
+    b.handle = 42
+    scale = panel.devicePixelRatioF()
+    b.place(panel)
+    call = b.dll.glide_place.call_args.args
+    assert call[2:6] == (round(14*scale)+1, round(10*scale)+1,
+                         round(430*scale)-2, round(340*scale)-2)
+    panel.toggle()
+    panel.anim.setCurrentTime(220)
+    assert b.dll.glide_place.call_args.args[5] == round(62*scale)-2
+    panel.hide()
+    assert b.dll.glide_place.call_args.args[1] is None
+    panel.close()
+    b.close()
+    b.dll.glide_destroy.assert_called_once_with(42)
+
+
+def test_failed_placement_uses_transparency(panel):
+    b = panel.backdrop
+    b.material = "glass"
+    b.dll = Mock()
+    b.handle = 1
+    b.dll.glide_place.return_value = 0
+    b.place(panel)
+    assert b.material == "clear" and not b.handle
+    b.dll.glide_destroy.assert_called_once_with(1)
+
+
+@pytest.mark.skipif(os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true",
+                    reason="Exercise the CMake DLL on a Windows Actions runner")
+def test_windows_desktop_backdrop():
+    # The rest of this suite uses the offscreen plugin. Give the native smoke
+    # test its own GUI thread and process so it exercises real HWND creation.
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, PYTHONPATH=str(root / "ai" / "src"), QT_QPA_PLATFORM="windows")
+    subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+from island import platform_ui
+from island.state import Link
+from island.window import Island
+app = QApplication([])
+platform_ui.DLL_PATH = Path("build/bin/Debug/glide_glass.dll").resolve()
+assert platform_ui.DLL_PATH.is_file()
+# Exercise creation even if the runner's personalization setting is off.
+platform_ui.windows_material = lambda: "glass"
+panel = Island(Link())
+panel.show()
+QTest.qWait(250)
+initial = panel.backdrop.handle
+print("Windows glass host initialized:", bool(initial))
+panel.toggle()
+QTest.qWait(350)
+assert panel.backdrop.handle == initial
+panel.move(80, 80)
+app.processEvents()
+assert panel.backdrop.handle == initial
+panel.close()
+assert panel.backdrop.handle is None
+"""], check=True, cwd=root, env=env, timeout=30)

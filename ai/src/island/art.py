@@ -6,7 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 
 INK = "#fafaf7"
-MUTED = "#c3c6c5"
+MUTED = "#edf3f4"
 LIVE = "#a4e5bf"
 
 
@@ -33,7 +33,7 @@ def outline(w, h):
 
 
 @lru_cache(maxsize=3)
-def shell(w, h, dpr, material):
+def shell(w, h, dpr, material, reading=False):
     pix = QPixmap(round(w*dpr), round(h*dpr))
     pix.setDevicePixelRatio(dpr)
     pix.fill(Qt.transparent)
@@ -52,18 +52,21 @@ def shell(w, h, dpr, material):
         p.setBrush(QColor(5, 7, 9, 4 + (12-n)//2))
         p.drawRoundedRect(rect.adjusted(-n, 4-n, n, n+4), radius+n, radius+n)
     p.restore()
-    alpha = {"solid": 255, "acrylic": 190, "smoke": 217}[material]
-    p.fillPath(path, QColor(22, 25, 27, alpha))
+    # Preserve the desktop's colour. Only the text-heavy views need more shade.
+    alpha = {"solid": 255, "glass": 104, "clear": 132}[material]
+    p.fillPath(path, QColor(9, 20, 29, max(alpha, 165) if reading else alpha))
     # Inner bevel and two opposing glints. No painted colour washes.
     p.setBrush(Qt.NoBrush)
-    for inset, opacity, thickness in ((3.5, 12, 4), (1.7, 38, 1), (.5, 90, 1)):
+    for inset, opacity, thickness in ((4, 10, 5), (1.6, 27, 1), (.55, 114, 1.1)):
         p.setPen(QPen(QColor(255, 255, 255, opacity), thickness))
         p.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset),
                           radius-inset, radius-inset)
-    p.setPen(QPen(QColor(255, 255, 255, 165), 1.1, Qt.SolidLine, Qt.RoundCap))
+    p.setPen(QPen(QColor(255, 255, 255, 195), 1.25, Qt.SolidLine, Qt.RoundCap))
     d = radius*2-1
-    p.drawArc(QRectF(14.5, 10.5, d, d), 91*16, 69*16)
-    p.drawArc(QRectF(w-14.5-d, h-18.5-d, d, d), -86*16, 62*16)
+    p.drawArc(QRectF(14.5, 10.5, d, d), 90*16, 69*16)
+    p.drawLine(QPointF(14+radius, 10.5), QPointF(14+radius+rect.width()*.19, 10.5))
+    p.drawLine(QPointF(w-14-radius, h-18.5), QPointF(w-14-radius-rect.width()*.13, h-18.5))
+    p.drawArc(QRectF(w-14.5-d, h-18.5-d, d, d), -90*16, 62*16)
     p.end()
     return pix
 

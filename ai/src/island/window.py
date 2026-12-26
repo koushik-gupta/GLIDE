@@ -4,7 +4,7 @@ from datetime import datetime
 from time import monotonic
 
 from PySide6.QtCore import Qt, QEvent, QTimer, QRectF, QPointF, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QRegion, QGuiApplication, QPalette
+from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QMenu, QApplication
 from .art import LIVE, INK, MUTED, font, rgba, waveform, shell, flight, glider, outline
 from . import platform_ui
@@ -16,9 +16,12 @@ LEFT = Qt.AlignLeft | Qt.AlignVCenter
 
 def label(p, text, x, y, width, size=13, color=INK, align=LEFT, weight=500, spacing=0):
     p.setFont(font(size, weight, spacing))
-    p.setPen(QColor(color))
     visible = p.fontMetrics().elidedText(text, Qt.ElideRight, int(width))
-    p.drawText(QRectF(x, y-16, width, 32), align, visible)
+    bounds = QRectF(x, y-16, width, 32)
+    p.setPen(QColor(0, 0, 0, 98))
+    p.drawText(bounds.translated(0, 1), align, visible)
+    p.setPen(QColor(color))
+    p.drawText(bounds, align, visible)
 
 
 def icon(p, kind, x, y, color):
@@ -112,7 +115,8 @@ class Island(QWidget):
         self.setMouseTracking(True)
         self.hovered = False
         self.mouse_held = False
-        self.material = "smoke"
+        self.backdrop = platform_ui.Backdrop()
+        self.destroyed.connect(self.backdrop.close)
         self.resize(W+28, H+28)
         self.body = QWidget(self)
         self.body.setGeometry(14, 10, W, H)
@@ -139,7 +143,7 @@ class Island(QWidget):
         self.edit.setAccessibleName("Type a question or request")
         self.edit.setStyleSheet("background: transparent; color: #fafaf7; border: 0; selection-background-color: #565b59;")
         palette = self.edit.palette()
-        palette.setColor(QPalette.PlaceholderText, QColor("#bfc3c1"))
+        palette.setColor(QPalette.PlaceholderText, QColor("#f0f3f3"))
         self.edit.setPalette(palette)
         self.edit.textChanged.connect(self.refresh_button)
         self.edit.returnPressed.connect(self.submit)
@@ -159,8 +163,6 @@ class Island(QWidget):
         self.anim.setDuration(220)
         self.anim.setEasingCurve(QEasingCurve.OutCubic)
         self.anim.finished.connect(self.sync)
-        self.material = platform_ui.material(self)
-        self.update_mask()
         self.outside = QTimer(self)
         self.outside.timeout.connect(self.check_outside)
         self.timer = QTimer(self)
@@ -243,14 +245,24 @@ class Island(QWidget):
             point.setX(point.x() - self.menu.sizeHint().width())
             self.menu.popup(point)
 
-    def update_mask(self):
-        if self.material == "acrylic":
-            # Clip the OS backdrop to the same silhouette as the painted rim.
-            self.setMask(QRegion(outline(self.width(), self.height()).toFillPolygon().toPolygon()))
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self, self.place_glass)
+
+    def place_glass(self):
+        self.backdrop.place(self)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.place_glass()
 
     def resizeEvent(self, event):
-        self.update_mask()
         super().resizeEvent(event)
+        self.place_glass()
+
+    def hideEvent(self, event):
+        self.backdrop.hide()
+        super().hideEvent(event)
 
     def dismiss(self):
         if (self.isVisible() and not self.collapsed and self.drag is None
@@ -259,8 +271,11 @@ class Island(QWidget):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.ActivationChange and not self.isActiveWindow() and hasattr(self, "menu"):
-            self.dismiss()
+        if event.type() == QEvent.ActivationChange and hasattr(self, "menu"):
+            if self.isActiveWindow():
+                self.place_glass()
+            else:
+                self.dismiss()
 
     def check_outside(self):
         pressed = platform_ui.mouse_down()
@@ -405,6 +420,7 @@ class Island(QWidget):
                 self.post(13)
 
     def closeEvent(self, event):
+        self.backdrop.close()
         self.link.stop.set()
         self.outside.stop()
         self.timer.stop()
@@ -413,7 +429,14 @@ class Island(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(), self.material))
+        # Replace every pixel, including transparent margins left by a larger
+        # animation frame. Never ask DWM to paint the Qt window's full rectangle.
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(self.rect(), Qt.transparent)
+        reading = not self.collapsed and (bool(self.page) or self.readout.isVisible())
+        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(),
+                                  self.backdrop.material, reading))
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         p.translate(14, 10)
         v = self.view
         phase = v.phase
@@ -468,7 +491,7 @@ class Island(QWidget):
         elif phase == "speaking":
             waveform(p, W-207 if self.preview else W-130, 32, self.t, .9, phase)
 
-        p.setBrush(rgba("#ffffff", 18))
+        p.setBrush(rgba("#0d1720", 101))
         p.setPen(QPen(rgba("#ffffff", 125 if self.edit.hasFocus() else 48), 1.1))
         p.drawRoundedRect(QRectF(20, 255, W-40, 64), 32, 32)
         if phase in ("listening", "starting"):

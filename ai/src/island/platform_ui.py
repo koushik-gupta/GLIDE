@@ -1,15 +1,13 @@
-"""Optional Windows desktop effects. No screen capture, hooks or input injection."""
+"""Optional Windows compositor surface behind the transparent Qt foreground."""
+import ctypes
+from pathlib import Path
 import sys
 
+DLL_PATH = Path(__file__).resolve().parents[3] / "build" / "bin" / "Release" / "glide_glass.dll"
 
-def material(window):
-    if sys.platform != "win32" or window.screen() is None:
-        return "smoke"
-    import ctypes
+
+def windows_material():
     import winreg
-    from PySide6.QtWidgets import QApplication
-    if QApplication.platformName() != "windows":
-        return "smoke"
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
@@ -17,17 +15,59 @@ def material(window):
                 return "solid"
     except OSError:
         pass
-    if sys.getwindowsversion().build >= 22621:
-        try:
-            # DWMWA_SYSTEMBACKDROP_TYPE / DWMSBT_TRANSIENTWINDOW.
-            value = ctypes.c_int(3)
-            result = ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                ctypes.c_void_p(int(window.winId())), 38, ctypes.byref(value), ctypes.sizeof(value))
-            if result == 0:
-                return "acrylic"
-        except (AttributeError, OSError):
-            pass
-    return "smoke"
+    return "glass" if sys.getwindowsversion().build >= 22000 else "clear"
+
+
+class Backdrop:
+    """Own the optional blur layer on Qt's GUI thread, including its lifetime."""
+    def __init__(self):
+        self.handle = None
+        self.material = "clear"
+        from PySide6.QtWidgets import QApplication
+        if sys.platform != "win32" or QApplication.platformName() != "windows":
+            return
+        self.material = windows_material()
+        if self.material == "glass":
+            try:
+                self.dll = ctypes.CDLL(str(DLL_PATH))
+                self.dll.glide_create.argtypes = []
+                self.dll.glide_create.restype = ctypes.c_void_p
+                self.dll.glide_place.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                                  ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+                self.dll.glide_place.restype = ctypes.c_int
+                self.dll.glide_destroy.argtypes = [ctypes.c_void_p]
+                self.dll.glide_destroy.restype = None
+                self.handle = self.dll.glide_create()
+            except (OSError, AttributeError):
+                self.handle = None
+            if not self.handle:
+                self.material = "clear"
+        print("GLIDE backdrop:", {"glass": "Windows live glass", "solid": "Transparency disabled in Windows",
+              "clear": "Clear overlay (live blur unavailable, see docs/25_GLIDE_ISLAND.md)"}[self.material])
+
+    def place(self, window):
+        if not self.handle or not window.isVisible():
+            return
+        from .art import outline
+        rect = outline(window.width(), window.height()).boundingRect()
+        scale = window.devicePixelRatioF()
+        # Inset a physical pixel so rounding cannot put blur outside the bright rim.
+        x, y = round(rect.left()*scale)+1, round(rect.top()*scale)+1
+        w, h = round(rect.width()*scale)-2, round(rect.height()*scale)-2
+        radius = min(36*scale-1, h/2)
+        if not self.dll.glide_place(self.handle, int(window.winId()), x, y, w, h, radius):
+            self.close()
+            self.material = "clear"
+            print("GLIDE backdrop: Clear overlay (native placement failed)")
+
+    def hide(self):
+        if self.handle:
+            self.dll.glide_place(self.handle, None, 0, 0, 0, 0, 0.)
+
+    def close(self):
+        if self.handle:
+            handle, self.handle = self.handle, None
+            self.dll.glide_destroy(handle)
 
 
 def mouse_down():
