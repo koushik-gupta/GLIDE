@@ -1,14 +1,13 @@
-"""Vector artwork for the floating window. All coordinates are logical pixels."""
+"""Monochrome glass, folded glider and reactive audio marks in logical pixels."""
 from functools import lru_cache
 from math import cos, sin, pi
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath,
-                           QPen, QPixmap, QRadialGradient)
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 
-MINT = "#89f7dc"
-INK = "#f1f5ff"
-MUTED = "#acb6cd"
+INK = "#fafaf7"
+MUTED = "#c3c6c5"
+LIVE = "#a4e5bf"
 
 
 def rgba(color, opacity):
@@ -26,173 +25,134 @@ def font(size, weight=500, spacing=0):
     return f
 
 
-def gradient(x, y, x2, y2, *colors):
-    g = QLinearGradient(x, y, x2, y2)
-    for i, color in enumerate(colors):
-        g.setColorAt(i/(len(colors)-1), QColor(color))
-    return g
-
-
-def glow(p, x, y, radius, color, alpha):
-    g = QRadialGradient(x, y, radius)
-    g.setColorAt(0, rgba(color, alpha))
-    g.setColorAt(.45, rgba(color, alpha*.42))
-    g.setColorAt(1, rgba(color, 0))
-    p.setPen(Qt.NoPen)
-    p.setBrush(g)
-    p.drawEllipse(QPointF(x, y), radius, radius)
-
-
-def spark(p, x, y, r, color):
-    shape = QPainterPath()
-    shape.moveTo(x, y-r)
-    for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
-        shape.quadTo(x+(.15*dx+.15*dy)*r, y+(.15*dy-.15*dx)*r, x+r*dx, y+r*dy)
-    p.fillPath(shape, color)
-
-
-def wings(p, x, y, size):
-    p.save()
-    p.translate(x, y)
-    p.scale(size/32, size/32)
+def outline(w, h):
     path = QPainterPath()
-    path.moveTo(1, 17)
-    path.cubicTo(9, 7, 17, 13, 31, 2)
-    path.cubicTo(26, 13, 17, 20, 1, 17)
-    path.moveTo(7, 21)
-    path.cubicTo(16, 21, 22, 18, 26, 14)
-    path.cubicTo(20, 27, 13, 28, 7, 21)
-    p.fillPath(path, gradient(8, 7, 19, 27, "#d6fff8", "#6af3e0", "#9298ff"))
-    p.restore()
+    radius = min(36, (h-28)/2)
+    path.addRoundedRect(QRectF(14, 10, w-28, h-28), radius, radius)
+    return path
 
 
-def waveform(p, x, y, t, intensity):
-    g = gradient(x, y, x+38, y, MINT, "#8ebaff", "#c499ff")
-    p.setBrush(g)
-    p.setPen(Qt.NoPen)
-    for i in range(9):
-        h = 4 + (5 + 19*intensity) * (.55 + .45*sin(4*t+i*1.73)) * sin((i+1)*pi/10)
-        p.drawRoundedRect(QRectF(x+i*4.3, y-h/2, 2.4, h), 1.2, 1.2)
-
-
-@lru_cache(maxsize=2)
-def shell(w, h, dpr):
+@lru_cache(maxsize=3)
+def shell(w, h, dpr, material):
     pix = QPixmap(round(w*dpr), round(h*dpr))
     pix.setDevicePixelRatio(dpr)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
-    rect = QRectF(14, 10, w-28, h-28)
-    radius = min(30, rect.height()/2)
+    path = outline(w, h)
+    rect = path.boundingRect()
+    radius = min(36, rect.height()/2)
     p.setPen(Qt.NoPen)
-    for n in range(13, 0, -1):
-        p.setBrush(QColor(2, 4, 14, 3 + (13-n)//2))
+    # Cast shadow outside the material, so the centre stays translucent.
+    p.save()
+    outside = QPainterPath()
+    outside.addRect(QRectF(0, 0, w, h))
+    p.setClipPath(outside.subtracted(path))
+    for n in range(12, 0, -1):
+        p.setBrush(QColor(5, 7, 9, 4 + (12-n)//2))
         p.drawRoundedRect(rect.adjusted(-n, 4-n, n, n+4), radius+n, radius+n)
-    body = QPainterPath()
-    body.addRoundedRect(rect, radius, radius)
-    p.fillPath(body, gradient(14, 10, w*.6, h, QColor(24, 34, 51, 234),
-                              QColor(15, 19, 35, 244), QColor(17, 19, 34, 240)))
-    p.setClipPath(body)
-    glow(p, 20, 12, w*.58, "#30daca", 26)
-    glow(p, w-50, h*.40, w*.58, "#825eff", 31)
-    p.setClipping(False)
+    p.restore()
+    alpha = {"solid": 255, "acrylic": 190, "smoke": 217}[material]
+    p.fillPath(path, QColor(22, 25, 27, alpha))
+    # Inner bevel and two opposing glints. No painted colour washes.
     p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(QBrush(gradient(80, 10, w-60, h, "#799f9f", "#404955", "#584d74")), 1))
-    p.drawPath(body)
+    for inset, opacity, thickness in ((3.5, 12, 4), (1.7, 38, 1), (.5, 90, 1)):
+        p.setPen(QPen(QColor(255, 255, 255, opacity), thickness))
+        p.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset),
+                          radius-inset, radius-inset)
+    p.setPen(QPen(QColor(255, 255, 255, 165), 1.1, Qt.SolidLine, Qt.RoundCap))
+    d = radius*2-1
+    p.drawArc(QRectF(14.5, 10.5, d, d), 91*16, 69*16)
+    p.drawArc(QRectF(w-14.5-d, h-18.5-d, d, d), -86*16, 62*16)
     p.end()
     return pix
+
+
+def waveform(p, x, y, t, intensity, phase):
+    p.setBrush(QColor(INK))
+    p.setPen(Qt.NoPen)
+    for i in range(11):
+        beat = (.55+.45*sin(6*t+i*1.96)) * sin((i+1)*pi/12)
+        power = .9 if phase == "speaking" else intensity
+        h = 3+(9+21*power)*beat
+        if phase in ("thinking", "starting"):
+            h = 3+14*max(0, sin(t*5-i*.57))**4
+        if phase == "paused" or phase == "lost":
+            h = 3
+        p.drawRoundedRect(QRectF(x+i*4.5, y-h/2, 2.8, h), 1.4, 1.4)
+
+
+def glider(p, x, y, width, t, phase, level):
+    """A tiny manta folded from one sheet. Keep the eyes legible at pill size."""
+    p.save()
+    p.translate(x, y + width*.025*sin(2*t))
+    p.scale(width/144, width/144)
+    p.rotate(2.8*sin(1.4*t) if phase != "thinking" else 8*sin(3*t))
+    p.setPen(Qt.NoPen)
+    lift = 6*sin(t*2) + level*12
+    # Underwings, folds and the body share endpoints.
+    for side in (-1, 1):
+        p.save()
+        p.scale(side, 1)
+        underside = QPainterPath(QPointF(12, -10))
+        underside.lineTo(71, -25-lift)
+        underside.quadTo(52, 0, 48, 15)
+        underside.quadTo(47, 20, 42, 18)
+        underside.lineTo(12, 8)
+        p.fillPath(underside, QColor("#a3a7a6"))
+        fold = QPainterPath(QPointF(16, 12))
+        fold.lineTo(44, 18)
+        fold.lineTo(35, 1)
+        p.fillPath(fold, QColor("#707576"))
+        wing = QPainterPath(QPointF(0, -20))
+        wing.cubicTo(28, -20, 46, -14, 68, -27-lift)
+        wing.quadTo(75, -30-lift, 71, -23-lift)
+        wing.cubicTo(57, -4, 43, -1, 28, 16)
+        wing.quadTo(13, 29, 0, 28)
+        p.fillPath(wing, QColor(INK))
+        p.restore()
+    p.setBrush(QColor(INK))
+    p.drawRoundedRect(QRectF(-27, -20, 54, 48), 24, 24)
+    blink = max(.13, min(1., abs(t % 4.7-3.8)*9))
+    gaze = 3*sin(t*3) if phase == "thinking" else 1.3*sin(t*.88)
+    p.setBrush(QColor("#121416"))
+    for sign in (-1, 1):
+        eye = 16 if width < 90 else 13
+        h = 3 if phase in ("paused", "lost") else eye*blink
+        w = 9 if width < 90 else 7.5
+        p.drawRoundedRect(QRectF(sign*12+gaze-w/2, 3-h/2, w, h), w/2, w/2)
+    p.restore()
 
 
 @lru_cache(maxsize=4)
-def artwork(dpr, core):
-    """Layered filaments orbit a glass core and flow out toward both edges."""
-    w, h = (164, 164) if core else (448, 202)
-    pix = QPixmap(round(w*dpr), round(h*dpr))
+def trail(dpr):
+    """A fine halftone wake, rasterized once per display scale."""
+    pix = QPixmap(round(420*dpr), round(110*dpr))
     pix.setDevicePixelRatio(dpr)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
-    p.translate(w/2, h/2)
-    if core:
-        draw_core(p, 3.)
-    else:
-        draw_sky(p, 3.)
+    p.setPen(Qt.NoPen)
+    for side in (-1, 1):
+        for i in range(31):
+            f = i/30
+            for row in range(-6, 7):
+                size = (.5+.7*(1-abs(row)/7))*sin(pi*f)**.55
+                if size < .3:
+                    continue
+                x = 210+side*(53+5*i)
+                y = 55+sin(2*pi*f+side*.8)*13+row*(1.7+2.4*sin(f*pi)**2)
+                p.setBrush(QColor(240, 245, 245, 138-abs(row)*15))
+                p.drawEllipse(QPointF(x, y), size, size)
     p.end()
     return pix
 
 
-def draw_sky(p, t):
-    glow(p, -35, -4, 129, "#12dfdc", 58)
-    glow(p, 40, 9, 130, "#865aff", 78)
-    for i in range(58):
-        x, y = (i*107 % 412)-206, (i*i*43 % 157)-78
-        spark(p, x, y, .8+(i%7 == 0)*1.4, rgba("#c9f8ff", 92+70*sin(t+i)))
-    p.setBrush(Qt.NoBrush)
-    for sign, tint in ((-1, "#6fffe6"), (1, "#bd9cff")):
-        p.save()
-        p.scale(sign, 1)
-        for i in range(32):
-            f = i/31
-            path = QPainterPath()
-            path.moveTo(34, (f-.5)*52)
-            path.cubicTo(100, sin(t+f*2.2+sign)*56, 119, (f-.5)*111,
-                         171, 9 + (f-.5)*19 + 8*sin(t+sign))
-            path.cubicTo(205, 8 + (1-f)*8, 215, -35+f*66, 245, -14)
-            p.setPen(QPen(rgba(tint, 14+47*(1-f)**3), .8))
-            p.drawPath(path)
-        p.restore()
-
-
-def draw_core(p, t):
-    globe = QRadialGradient(-15, -28, 102)
-    for stop, c in ((0, "#327d98"), (.45, "#172d55"), (.72, "#10183a"), (1, "#8256bf")):
-        globe.setColorAt(stop, QColor(c))
-    p.setPen(Qt.NoPen)
-    p.setBrush(globe)
-    p.drawEllipse(QPointF(0, 0), 61, 61)
-    p.setBrush(Qt.NoBrush)
-    g = gradient(-59, -19, 55, 24, "#30edcd", "#bffff9", "#82bcff", "#9882ff", "#f0c1ff")
-    for i in range(40):
-        f = i/39
-        path = QPainterPath()
-        for j in range(101):
-            a = j*pi/50
-            radius = 62 + 6*sin(3*a+t+f*3.4) + 4*cos(2*a-f*4-t) + 4*f
-            x, y = radius*cos(a), radius*sin(a)
-            if j:
-                path.lineTo(x, y)
-            else:
-                path.moveTo(x, y)
-        p.setOpacity(.09 + .53*(1-f)**9)
-        p.setPen(QPen(QBrush(g), 1.25))
-        p.drawPath(path)
-    p.setOpacity(1)
-    for i in range(26):
-        f = i/25
-        path = QPainterPath(QPointF(-59, 11-23*f))
-        path.cubicTo(-19, 53-42*f+7*sin(t), 22, -58+44*f+7*cos(t), 61, -5+21*f)
-        p.setOpacity(.08+.22*f**6)
-        p.setPen(QPen(QBrush(g), 1.1))
-        p.drawPath(path)
-    p.setOpacity(1)
-
-
-def aurora(p, t, energy):
-    # Rasterize the complex paths once per display scale.
-    dpr = p.device().devicePixelRatioF()
-    p.drawPixmap(-224, -101, artwork(dpr, False))
+def flight(p, x, y, t, phase, level):
     p.save()
+    p.translate(x, y)
     p.setRenderHint(QPainter.SmoothPixmapTransform)
-    scale = 1+.025*sin(t*1.7)+.09*energy
-    p.scale(scale, scale)
-    p.rotate(11*sin(t*.75))
-    p.drawPixmap(-82, -82, artwork(dpr, True))
+    p.scale(1, .93+.08*cos(t*2)+.30*level)
+    p.drawPixmap(-210, -55, trail(p.device().devicePixelRatioF()))
     p.restore()
-    glow(p, 0, 0, 32+10*energy, "#85eaff", 110+45*energy)
-    spark(p, -2, 1, 20, QColor("#f1ffff"))
-    spark(p, 13, -13, 6, QColor(MINT))
-    for side in (-1, 1):
-        x, y = side*80*cos(t*.57), side*80*sin(t*.57)
-        glow(p, x, y, 9, "#b5fbff", 130)
-        p.setBrush(QColor("#e1ffff"))
-        p.drawEllipse(QPointF(x, y), 1.8, 1.8)
+    glider(p, x, y, 134, t, phase, level)

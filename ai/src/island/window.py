@@ -3,12 +3,13 @@ from collections import deque
 from datetime import datetime
 from time import monotonic
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QGuiApplication
-from PySide6.QtWidgets import (QWidget, QAbstractButton, QLineEdit, QTextEdit)
-from .art import MINT, INK, MUTED, font, rgba, gradient, wings, waveform, shell, aurora
+from PySide6.QtCore import Qt, QEvent, QTimer, QRectF, QPointF, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QRegion, QGuiApplication, QPalette
+from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QMenu, QApplication
+from .art import LIVE, INK, MUTED, font, rgba, waveform, shell, flight, glider, outline
+from . import platform_ui
 
-W, H = 448, 446
+W, H = 430, 340
 CENTER = Qt.AlignCenter
 LEFT = Qt.AlignLeft | Qt.AlignVCenter
 
@@ -36,19 +37,13 @@ def icon(p, kind, x, y, color):
     elif kind == "send":
         line(-6, 0, 0, -6, 6, 0)
         line(0, -6, 0, 7)
-    elif kind == "history":
-        p.drawArc(QRectF(-7, -7, 14, 14), 200*16, 307*16)
-        line(-8, -7, -8, -2, -3, -2)
-        line(0, -4, 0, 0, 3, 2)
+    elif kind == "more":
+        p.setBrush(QColor(color))
+        p.setPen(Qt.NoPen)
+        for dx in (-6, 0, 6):
+            p.drawEllipse(QPointF(dx, 0), 1.65, 1.65)
     elif kind == "back":
         line(4, -6, -2, 0, 4, 6)
-    elif kind == "collapse":
-        line(-6, 2, 6, 2)
-    elif kind == "expand":
-        line(-5, -2, 0, 3, 5, -2)
-    elif kind == "close":
-        line(-5, -5, 5, 5)
-        line(-5, 5, 5, -5)
     elif kind == "stop":
         p.setBrush(QColor(color))
         p.drawRoundedRect(QRectF(-5, -5, 10, 10), 1, 1)
@@ -60,11 +55,6 @@ def icon(p, kind, x, y, color):
     elif kind == "hand":
         line(-4, 6, -9, 0, -7, -2, -4, 0, -4, -7, -2, -7, -2, -2,
              -2, -9, 1, -9, 1, -2, 1, -7, 4, -7, 4, 0, 4, -4, 7, -4, 7, 3, 4, 8, -2, 8, -4, 6)
-    elif kind == "keyboard":
-        p.drawRoundedRect(QRectF(-9, -6, 18, 12), 2, 2)
-        for i in range(-6, 7, 3):
-            p.drawPoint(QPointF(i, -2))
-        line(-4, 2, 4, 2)
     p.restore()
 
 
@@ -96,10 +86,9 @@ class Button(QAbstractButton):
         accent = self.glyph in ("mic", "send", "stop")
         if accent or self.underMouse():
             p.setPen(Qt.NoPen)
-            p.setBrush(gradient(0, 0, self.width(), self.width(), "#b3fff2", "#6fe6d4")
-                       if accent else rgba("#ffffff", 35))
+            p.setBrush(QColor(INK) if accent else rgba("#ffffff", 28))
             p.drawEllipse(QPointF(center, center), center-1, center-1)
-        icon(p, self.glyph, center, center, "#0a2932" if accent else INK if self.underMouse() else MUTED)
+        icon(p, self.glyph, center, center, "#171918" if accent else INK if self.underMouse() else MUTED)
 
 
 class Island(QWidget):
@@ -120,36 +109,49 @@ class Island(QWidget):
         self.log = deque(maxlen=30)
         self.last_event = ""
         self.until = 0.
+        self.setMouseTracking(True)
+        self.hovered = False
+        self.mouse_held = False
+        self.material = "smoke"
         self.resize(W+28, H+28)
         self.body = QWidget(self)
         self.body.setGeometry(14, 10, W, H)
         self.body.setAttribute(Qt.WA_NoSystemBackground)
-        self.body.setStyleSheet("QToolTip {color: white; background: #20283b; border: 0; padding: 6px;}")
-        self.history = Button(self.body, "history", "Recent activity", self.toggle_history, 318, 15)
-        Button(self.body, "collapse", "Collapse to island", self.toggle, 356, 15)
-        Button(self.body, "close", "Quit GLIDE", self.close, 394, 15)
-        self.help = Button(self.body, "keyboard", "Keyboard shortcuts", self.toggle_help, 393, 399)
+        self.more = Button(self.body, "more", "Glide menu", self.open_menu, W-57, 14, 36)
+        self.menu = QMenu(self)
+        self.menu.setStyleSheet("""
+            QMenu {background:#242727; color:#fafaf7; padding:6px; border:1px solid #515453;}
+            QMenu::item {padding:8px 22px; border-radius:7px;}
+            QMenu::item:selected {background:#404342;}
+            QMenu::separator {background:#555857; height:1px; margin:5px;}
+        """)
+        self.menu.addAction("Recent activity", self.toggle_history)
+        self.menu.addAction("Keyboard shortcuts", self.toggle_help)
+        self.menu.addAction("Collapse to island", self.toggle)
+        self.menu.addSeparator()
+        self.menu.addAction("Quit Glide", self.close)
         self.edit = QLineEdit(self.body)
         self.edit.setFocusPolicy(Qt.ClickFocus)
-        self.edit.setGeometry(38, 328, 320, 44)
+        self.edit.setGeometry(40, 265, 302, 44)
         self.edit.setMaxLength(4000)
         self.edit.setFont(font(15))
         self.edit.setPlaceholderText("Ask Glide anything…")
         self.edit.setAccessibleName("Type a question or request")
-        self.edit.setStyleSheet("background: transparent; color: #f2faff; border: 0; selection-background-color: #365d70;")
+        self.edit.setStyleSheet("background: transparent; color: #fafaf7; border: 0; selection-background-color: #565b59;")
+        palette = self.edit.palette()
+        palette.setColor(QPalette.PlaceholderText, QColor("#bfc3c1"))
+        self.edit.setPalette(palette)
         self.edit.textChanged.connect(self.refresh_button)
         self.edit.returnPressed.connect(self.submit)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.primary = Button(self.body, "mic", "Ask with voice  ·  A", self.submit, 371, 329, 42)
+        self.primary = Button(self.body, "mic", "Ask with voice  ·  A", self.submit, 356, 265, 44)
         self.readout = QTextEdit(self.body)
-        self.readout.setGeometry(29, 119, 393, 201)
         self.readout.setReadOnly(True)
         self.readout.setFocusPolicy(Qt.NoFocus)
-        self.readout.setFont(font(15))
         self.readout.setStyleSheet("""
-            QTextEdit {border: none; background: transparent; color: #e0e6f8; selection-background-color: #384e6a;}
+            QTextEdit {border: none; background: transparent; color: #edefed; selection-background-color: #494e4b;}
             QScrollBar:vertical {width: 5px; background: transparent;}
-            QScrollBar::handle:vertical {background: #596983; border-radius: 2px; min-height: 24px;}
+            QScrollBar::handle:vertical {background: #656867; border-radius: 2px; min-height: 24px;}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
         """)
         self.readout.viewport().setAutoFillBackground(False)
@@ -157,11 +159,16 @@ class Island(QWidget):
         self.anim.setDuration(220)
         self.anim.setEasingCurve(QEasingCurve.OutCubic)
         self.anim.finished.connect(self.sync)
+        self.material = platform_ui.material(self)
+        self.update_mask()
+        self.outside = QTimer(self)
+        self.outside.timeout.connect(self.check_outside)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(60)
+        self.timer.start(50)
         area = QGuiApplication.primaryScreen().availableGeometry()
         self.move(area.center().x()-self.width()//2, area.top()+6)
+        self.anchor = self.geometry().center().x()
         self.sync()
 
     def refresh_button(self):
@@ -188,16 +195,21 @@ class Island(QWidget):
 
     def sync(self):
         self.body.setVisible(not self.collapsed and not self.anim.state().value)
+        if not self.collapsed and QApplication.platformName() == "windows" and not self.outside.isActive():
+            self.mouse_held = platform_ui.mouse_down()
+            self.outside.start(16)
         v = self.view
         reading = bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error")
         self.readout.setVisible(reading)
         editing = not self.page and v.phase in ("idle", "reply") and v.assistant and v.ready
         self.edit.setVisible(editing)
         self.primary.setVisible(editing or (not self.page and v.phase in ("speaking", "thinking", "review", "proposal")))
-        self.history.configure("back" if self.page else "history", "Back" if self.page else "Recent activity")
+        self.more.configure("back" if self.page else "more", "Back" if self.page else "Glide menu")
         self.refresh_button()
         if reading:
-            self.readout.setGeometry(29, 116, 393, 260 if self.page else 192)
+            size = 13 if self.page == "keys" else 15
+            self.readout.document().setDefaultFont(font(size))
+            self.readout.setGeometry(25, 69, W-50, 245 if self.page or v.phase == "error" else 174)
             if self.page == "activity":
                 text = "\n\n".join(self.log) or "No events yet."
             elif self.page == "keys":
@@ -223,18 +235,93 @@ class Island(QWidget):
         self.sync()
         self.update()
 
-    def toggle(self):
+    def open_menu(self):
+        if self.page:
+            self.toggle_history()
+        else:
+            point = self.more.mapToGlobal(self.more.rect().bottomRight())
+            point.setX(point.x() - self.menu.sizeHint().width())
+            self.menu.popup(point)
+
+    def update_mask(self):
+        if self.material == "acrylic":
+            # Clip the OS backdrop to the same silhouette as the painted rim.
+            self.setMask(QRegion(outline(self.width(), self.height()).toFillPolygon().toPolygon()))
+
+    def resizeEvent(self, event):
+        self.update_mask()
+        super().resizeEvent(event)
+
+    def dismiss(self):
+        if (self.isVisible() and not self.collapsed and self.drag is None
+                and QApplication.activePopupWidget() is None):
+            self.toggle()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow() and hasattr(self, "menu"):
+            self.dismiss()
+
+    def check_outside(self):
+        pressed = platform_ui.mouse_down()
+        if pressed and not self.mouse_held:
+            point = self.mapFromGlobal(QCursor.pos())
+            if not outline(self.width(), self.height()).contains(QPointF(point)):
+                self.dismiss()
+        self.mouse_held = pressed
+
+    def compact_text(self):
+        v = self.view
+        if v.phase in ("review", "proposal", "error", "listening", "thinking", "speaking", "starting"):
+            return {"review": "Review request", "proposal": "Review action",
+                    "error": "Session stopped"}.get(v.phase, v.phase.capitalize())
+        if self.until > monotonic():
+            return self.last_event
+        if self.hovered or v.status not in ("tracking", "paused"):
+            return v.mode.title()+" · "+v.status.capitalize()
+        return ""
+
+    def reshape(self):
+        if self.collapsed:
+            title = self.compact_text()
+            width = min(346, 162+max(72, len(title)*8)) if title else 178
+            w, h = width+28, 90
+        else:
+            w, h = W+28, H+28
+        if self.anim.state().value and self.anim.endValue().width() == w:
+            return
+        if self.width() == w and not self.anim.state().value:
+            return
         self.anim.stop()
-        self.collapsed = not self.collapsed
-        self.body.hide()
         area = self.screen().availableGeometry()
-        w, h = (344, 86) if self.collapsed else (W+28, H+28)
         rect = self.geometry()
-        rect.setRect(max(area.left(), min(rect.center().x()-w//2, area.right()-w+1)),
+        rect.setRect(max(area.left(), min(self.anchor-(w-1)//2, area.right()-w+1)),
                      max(area.top(), min(rect.y(), area.bottom()-h+1)), w, h)
         self.anim.setStartValue(self.geometry())
         self.anim.setEndValue(rect)
         self.anim.start()
+
+    def toggle(self):
+        self.collapsed = not self.collapsed
+        self.hovered = False
+        self.body.hide()
+        if self.collapsed:
+            self.page = ""
+            self.outside.stop()
+            self.edit.clearFocus()
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        self.reshape()
+
+    def enterEvent(self, event):
+        if self.collapsed:
+            self.hovered = True
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered = False
+        super().leaveEvent(event)
 
     def record(self, message):
         self.log.appendleft(datetime.now().strftime("%H:%M") + "     " + message)
@@ -259,15 +346,19 @@ class Island(QWidget):
         if (v.identity, v.ready, v.assistant) != (old.identity, old.ready, old.assistant):
             if v.phase in ("listening", "review", "proposal", "reply", "speaking", "error"):
                 self.page = ""
-                if self.collapsed:
+                if self.collapsed and v.phase in ("review", "proposal", "error"):
                     self.toggle()
             if old.phase != v.phase and v.phase not in ("starting", "idle"):
                 self.record(v.phase.capitalize())
             self.sync()
+        if self.collapsed and self.drag is None:
+            self.reshape()
         self.update()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and (self.collapsed or event.position().y() < 75):
+        if not outline(self.width(), self.height()).contains(event.position()):
+            self.dismiss()
+        elif event.button() == Qt.LeftButton and (self.collapsed or event.position().y() < 75):
             self.drag = event.globalPosition().toPoint()-self.pos()
             self.dragged = False
 
@@ -279,6 +370,7 @@ class Island(QWidget):
                 area = self.screen().availableGeometry()
                 self.move(max(area.left(), min(pos.x(), area.right()-self.width()+1)),
                           max(area.top(), min(pos.y(), area.bottom()-self.height()+1)))
+                self.anchor = self.geometry().center().x()
 
     def mouseReleaseEvent(self, event):
         if self.drag is not None and not self.dragged and self.collapsed:
@@ -314,82 +406,78 @@ class Island(QWidget):
 
     def closeEvent(self, event):
         self.link.stop.set()
+        self.outside.stop()
         self.timer.stop()
         super().closeEvent(event)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF()))
+        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(), self.material))
         p.translate(14, 10)
         v = self.view
-        tint = {"paused": "#ffcd8a", "lost": "#ff998d"}.get(v.status, MINT)
-        live = monotonic() < self.until and not self.page
-        if self.anim.state().value or self.collapsed:
-            w = self.width()-28
-            wings(p, 19, 14, 32)
-            mode = v.mode.title()+" · "+v.status.capitalize() if v.phase in ("idle", "reply") else v.phase.capitalize()
-            if self.preview:
-                mode = "Demo · " + mode
-            label(p, self.last_event if live else mode, 63, 29, w-167, 14, INK, weight=600)
-            waveform(p, w-93, 29, self.t, self.energy)
-            icon(p, "expand", w-26, 29, MUTED)
-            return
-        wings(p, 23, 18, 31)
-        label(p, "GLIDE", 62, 32, 84, 15, INK, weight=700, spacing=2.4)
-        if self.preview:
-            label(p, "PREVIEW", 147, 32, 92, 10, MINT, spacing=1.4)
         phase = v.phase
-        if not self.page and phase in ("starting", "idle", "listening", "thinking"):
-            p.save()
-            p.translate(W/2, 146)
-            aurora(p, self.t, self.energy)
-            p.restore()
+        tint = {"paused": "#f0ca85", "lost": "#ff9f90"}.get(v.status, LIVE)
+        if self.collapsed or self.anim.state().value:
+            w, y = self.width()-28, (self.height()-28)/2
+            title = self.compact_text()
+            mood = v.status if phase in ("idle", "reply") else phase
+            # Keep the same companion in flight throughout the size transition.
+            opening = (self.height()-90)/(H+28-90)
+            glider(p, 42+(W/2-42)*opening, 31+89*opening, 52+82*opening,
+                   self.t, mood, self.energy)
+            p.setOpacity(max(0, 1-opening*5))
+            if title and w > 208:
+                label(p, title, 82, y, w-162, 14, INK, weight=600)
+                waveform(p, w-71, y, self.t, self.energy, mood)
+            else:
+                waveform(p, 76, y, self.t, self.energy, mood)
+                icon(p, v.mode, w-32, y, MUTED)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(tint))
+                p.drawEllipse(QPointF(w-20, y-9), 3, 3)
+            return
+
+        titles = {"keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
+                  "review": "Review your request", "speaking": "Speaking", "proposal": "Review action",
+                  "error": "Session stopped"}
+        title = titles.get(self.page or phase, "Glide")
+        label(p, title, 28, 33, W-105, 19, INK, weight=600, spacing=-.5)
+        if title == "Glide":
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(tint))
+            p.drawEllipse(QPointF(98, 33), 3, 3)
+            state = v.mode.title()+" · "+v.status.capitalize()
+            if phase == "idle" and self.until > monotonic() and self.last_event:
+                state = self.last_event
+            label(p, state, 110, 33, 177 if self.preview else 253, 12, MUTED)
+        if self.preview:
+            label(p, "PREVIEW", W-138, 33, 77, 10, MUTED, spacing=1.2)
+        if self.page or phase == "error":
+            return
+        if phase in ("starting", "idle", "listening", "thinking"):
+            flight(p, W/2, 120, self.t, phase, self.energy)
             title = {"starting": "Getting ready…", "idle": "How can I help?" if v.assistant else "Glide is ready",
                      "listening": "Listening…", "thinking": "Thinking…"}[phase]
             prompt = "Say “Hey Glide” or press A to talk" if v.assistant else "Local commands are available"
             sub = {"starting": "Starting local voice recognition",
                    "idle": "Press A to simulate voice or type below" if self.preview else prompt,
-                   "listening": v.detail,
-                   "thinking": "Waiting for your assistant"}[phase]
-            label(p, title, 12, 253, W-24, 27, INK, CENTER, 600, -.65)
-            label(p, sub, 15, 289, W-30, 14, MUTED, CENTER)
-        else:
-            title = {"keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
-                     "review": "Review your request", "speaking": "Speaking", "proposal": "Review action",
-                     "error": "Session stopped"}[self.page or phase]
-            label(p, title, 30, 88, W-58, 22, INK, weight=600)
-            if phase == "speaking" and not self.page:
-                waveform(p, W-76, 88, self.t, .9)
-        if not self.page and phase != "error":
-            input_rect = QRectF(23, 321, 402, 58)
-            p.setBrush(rgba("#abbcff", 14))
-            p.setPen(QPen(QBrush(gradient(24, 320, 424, 375,
-                "#648d95" if self.edit.hasFocus() else "#435565", "#544d70")), 1.2))
-            p.drawRoundedRect(input_rect, 21, 21)
-            if phase in ("listening", "starting"):
-                waveform(p, 203, 349, self.t, self.energy)
-            elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal"):
-                instruction = {"review": "Enter to simulate" if self.preview else "Enter to send to Groq", "proposal": "Y to confirm",
-                               "thinking": "X to cancel", "speaking": "X to stop speech"}.get(phase,
-                               "Say “hand mode” or “head mode”")
-                label(p, instruction, 42, 350, 280, 14, MINT)
-                if phase in ("review", "proposal"):
-                    seconds = max(0, int(v.expiry/1000-monotonic()+1))
-                    label(p, f"{seconds}s", 315, 350, 42, 13, MUTED, Qt.AlignRight | Qt.AlignVCenter)
-        p.setPen(QPen(rgba("#ccdfff", 26), 1))
-        p.drawLine(24, 395, W-24, 395)
-        icon(p, v.mode, 35, 415, MUTED)
-        label(p, v.mode.title(), 53, 415, 58, 13, INK, weight=600)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(tint))
-        p.drawEllipse(QPointF(114, 415), 3.4, 3.4)
-        label(p, v.status.capitalize(), 126, 415, 115, 13, tint)
-        if live:
-            label(p, self.last_event, 227, 415, 153, 12, MUTED, Qt.AlignRight | Qt.AlignVCenter)
-        else:
-            for left, width, text in ((254, 43, "Ctrl"), (302, 49, "Shift"), (356, 25, "G")):
-                p.setBrush(rgba("#ffffff", 12))
-                p.setPen(QPen(rgba("#ffffff", 24), 1))
-                p.drawRoundedRect(QRectF(left, 404, width, 22), 6, 6)
-                label(p, text, left, 415, width, 11, MUTED, CENTER, 600)
+                   "listening": v.detail, "thinking": "Waiting for your assistant"}[phase]
+            label(p, title, 12, 195, W-24, 27, INK, CENTER, 600, -.75)
+            label(p, sub, 15, 226, W-30, 14, MUTED, CENTER)
+        elif phase == "speaking":
+            waveform(p, W-207 if self.preview else W-130, 32, self.t, .9, phase)
+
+        p.setBrush(rgba("#ffffff", 18))
+        p.setPen(QPen(rgba("#ffffff", 125 if self.edit.hasFocus() else 48), 1.1))
+        p.drawRoundedRect(QRectF(20, 255, W-40, 64), 32, 32)
+        if phase in ("listening", "starting"):
+            waveform(p, W/2-24, 287, self.t, self.energy, phase)
+        elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal"):
+            instruction = {"review": "Enter to simulate" if self.preview else "Enter to send to Groq",
+                           "proposal": "Y to confirm", "thinking": "X to cancel",
+                           "speaking": "X to stop speech"}.get(phase, "Say “hand mode” or “head mode”")
+            label(p, instruction, 43, 287, 253, 14, INK)
+            if phase in ("review", "proposal"):
+                seconds = max(0, int(v.expiry/1000-monotonic()+1))
+                label(p, f"{seconds}s", 300, 287, 42, 13, MUTED, Qt.AlignRight | Qt.AlignVCenter)

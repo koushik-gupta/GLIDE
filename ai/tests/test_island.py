@@ -148,3 +148,111 @@ def test_session_failure_stays_visible(panel):
     assert panel.link.done.is_set()
     assert panel.isVisible()
     assert "Camera unavailable" in panel.readout.toPlainText()
+
+
+def test_outside_click_hides_without_sending_or_losing_text(panel, monkeypatch):
+    from island import platform_ui
+    from island.window import QCursor
+    from PySide6.QtCore import QPoint
+    held = False
+    point = panel.mapToGlobal(panel.rect().center())
+    monkeypatch.setattr(platform_ui, "mouse_down", lambda: held)
+    monkeypatch.setattr(QCursor, "pos", lambda: point)
+    panel.edit.setText("Unsent draft")
+    held = True
+    panel.check_outside()
+    point = panel.mapToGlobal(QPoint(-10, -10))
+    panel.check_outside()
+    assert not panel.collapsed  # A drag that began inside.
+    held = False
+    panel.check_outside()
+    held = True
+    panel.check_outside()
+    assert panel.collapsed
+    panel.anim.setCurrentTime(220)
+    panel.toggle()
+    panel.anim.setCurrentTime(220)
+    assert panel.edit.isVisible() and panel.edit.text() == "Unsent draft"
+    assert panel.link.read() == (-1, "")
+    assert not panel.link.stop.is_set()
+
+
+def test_focus_loss_and_menu(panel, app):
+    from PySide6.QtWidgets import QWidget
+    panel.activateWindow()
+    app.processEvents()
+    panel.more.click()
+    app.processEvents()
+    assert panel.menu.isVisible()
+    panel.dismiss()
+    assert not panel.collapsed
+    panel.menu.close()
+    panel.menu.actions()[0].trigger()
+    assert panel.page == "activity"
+    panel.more.click()
+    assert not panel.page
+    panel.activateWindow()
+    app.processEvents()
+    other = QWidget()
+    other.show()
+    other.activateWindow()
+    app.processEvents()
+    assert panel.collapsed and not panel.link.stop.is_set()
+    other.close()
+    panel.menu.actions()[-1].trigger()
+    assert panel.link.stop.is_set()
+
+
+def test_event_pill_grows_then_settles_without_drift(panel, monkeypatch):
+    import island.window as ui
+    monkeypatch.setattr(ui, "monotonic", lambda: 100.)
+    panel.toggle()
+    panel.anim.setCurrentTime(220)
+    panel.hovered = False
+    before = panel.geometry()
+    panel.link.view = replace(panel.view, message="Scroll down", event=1)
+    panel.tick()
+    panel.anim.setCurrentTime(220)
+    assert panel.compact_text() == "Scroll down"
+    assert panel.width() > before.width()
+    assert panel.geometry().center().x() == before.center().x()
+    monkeypatch.setattr(ui, "monotonic", lambda: 103.)
+    panel.tick()
+    panel.anim.setCurrentTime(220)
+    assert panel.geometry() == before
+
+
+@pytest.mark.parametrize("phase", ["listening", "thinking", "speaking", "reply"])
+def test_compact_assistant_does_not_take_over_desktop(panel, phase):
+    panel.toggle()
+    panel.anim.setCurrentTime(220)
+    panel.link.view = replace(panel.view, phase=phase, detail="Private request", level=.8)
+    panel.tick()
+    panel.anim.setCurrentTime(220)
+    assert panel.collapsed and panel.energy > 0
+    assert "Private" not in panel.compact_text()
+    assert not panel.grab().isNull()
+
+
+def test_dismissed_reviews_cannot_be_confirmed(panel):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    for phase, key in [("review", Qt.Key_Return), ("proposal", Qt.Key_Y)]:
+        panel.link.view = replace(panel.view, phase=phase, detail="click")
+        panel.tick()
+        panel.anim.setCurrentTime(220)
+        assert not panel.collapsed
+        panel.dismiss()
+        panel.anim.setCurrentTime(220)
+        panel.tick()
+        QTest.keyClick(panel, key)
+        assert panel.collapsed and panel.link.read() == (-1, "")
+
+
+def test_glass_material_and_silhouette(app):
+    from island.art import shell
+    for material in ("smoke", "solid", "acrylic"):
+        image = shell(206, 90, 1.5, material).toImage()
+        assert image.pixelColor(0, 0).alpha() == 0
+        alpha = image.pixelColor(154, 60).alpha()
+        assert 0 < alpha <= 255 and (alpha == 255) == (material == "solid")
