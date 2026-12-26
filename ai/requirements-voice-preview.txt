@@ -3,3 +3,4 @@ psutil>=6.0
 sounddevice>=0.5.1
 onnxruntime>=1.19.2
 faster-whisper>=1.2.1,<2
+-r requirements-desktop-audio.txt

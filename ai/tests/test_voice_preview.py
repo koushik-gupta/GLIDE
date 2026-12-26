@@ -25,7 +25,7 @@ def test_command(cmd):
     assert CommandFilter("whisper").check(event, 100, 400).command == cmd
 
 
-@pytest.mark.parametrize("text", ["please click", "do not click", "click click",
+@pytest.mark.parametrize("text", ["please do not click", "do not click", "click click",
                                   "click [unk]", "head", "", "pause and resume"])
 def test_no_substring_match(text):
     assert not CommandFilter("whisper").check(result(text), 100, 400).command
@@ -38,7 +38,7 @@ def test_filters_and_release():
     assert policy.check(result("hold", 900), 500, 800).reason == "duplicate"
     assert policy.check(result("release", 1200), 850, 1100).command == "release"
     assert policy.check(result("click", 5000), 1500, 1800).reason == "stale"
-    assert policy.check(result("click", 6000), 2000, 5500).reason == "too long"
+    assert policy.check(result("click", 7000), 2000, 6500).reason == "too long"
 
 
 @pytest.mark.parametrize("engine,metrics", [
@@ -83,7 +83,7 @@ def test_scoring_counts_misses_duplicates_and_negative_controls():
     report = trial.summary()
     assert report["a"]["correct"] == report["a"]["false_activations"] == 1
     assert report["b"]["correct"] == report["b"]["false_activations"] == 0
-    assert report["a"]["prompts"] == 13
+    assert report["a"]["prompts"] == 15
     assert report["a"]["median_latency_ms"] == 310
 
 

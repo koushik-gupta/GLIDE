@@ -127,10 +127,11 @@ def listen(args, stop, events):
                 raise RuntimeError(capture.last_error[1])
             send("ready", capture.device_name)
             segmenter = UtteranceManager(UtteranceConfig(
-                min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=4))
+                min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=5))
             question_segmenter = UtteranceManager(UtteranceConfig(
                 min_silence_duration_ms=700, max_utterance_seconds=12))
             question_until = 0
+            speaker = getattr(args, "speaker", None)
             last = None
             blocked = False
             quiet = 0
@@ -156,6 +157,12 @@ def listen(args, stop, events):
                     blocked, quiet = True, 0
                     send("notice", "Audio gap - waiting for quiet")
                 last = frame
+                if speaker and speaker.muted(frame.captured_monotonic_ms):
+                    segmenter.reset()
+                    question_segmenter.reset()
+                    vad.reset_states()
+                    blocked, quiet = True, 0
+                    continue
                 assessment = vad.evaluate_frame(frame)
                 if frame.frame_index % 4 == 0:
                     send("level", assessment.speech_probability)
@@ -189,7 +196,7 @@ def listen(args, stop, events):
                     continue
                 start = utterance.t_speech_start_monotonic_ms
                 end = utterance.t_speech_end_monotonic_ms
-                if end - start > 2500:
+                if end - start > 4000:
                     blocked, quiet = True, 0
                 for name, provider in providers.items():
                     if blocked or name in pending:

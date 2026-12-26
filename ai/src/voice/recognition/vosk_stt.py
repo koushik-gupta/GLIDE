@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from ..commands import VOCABULARY
+from ..commands import GRAMMAR
 from ..schemas import SttMetrics, now_monotonic_ms
 from .base import SttProvider, SttResult, normalize_transcript
 
@@ -23,7 +23,7 @@ class VoskProvider(SttProvider):
         except SystemExit as exc:
             raise RuntimeError("Vosk model unavailable. Supply --vosk-model PATH.") from exc
         self.decoder = KaldiRecognizer
-        self.grammar = json.dumps([*VOCABULARY, *(["hey glide"] if wake else []), "no", "not", "do not", "never", "[unk]"])
+        self.grammar = json.dumps([*GRAMMAR, *(["hey glide"] if wake else []), "[unk]"])
 
     def transcribe(self, audio_samples_16k, audio_duration_ms):
         start = time.perf_counter()

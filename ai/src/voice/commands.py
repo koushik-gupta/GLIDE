@@ -1,12 +1,62 @@
-"""Local preview policy. A decision never invokes a desktop action."""
+"""Local, whole-utterance command matching shared with the recognizer."""
 from dataclasses import dataclass
+import re
 
 COMMANDS = ("click", "double click", "right click", "hold", "release",
             "scroll up", "scroll down", "stop scrolling", "center",
-            "pause", "resume", "head mode", "hand mode")
-ALIASES = {"centre": "center", "recenter": "center", "re centre": "center",
-           "re center": "center", "stop scroll": "stop scrolling"}
-VOCABULARY = {**dict(zip(COMMANDS, COMMANDS)), **ALIASES}
+            "pause tracking", "resume tracking", "head mode", "hand mode",
+            "pause video", "play video")
+MEDIA = {"pause video", "play video"}
+PREFIXES = ("please", "can you", "could you", "would you", "will you",
+            "i want you to", "i need you to", "go ahead and", "just")
+SUFFIXES = ("please", "for me", "right now", "now", "a little", "a bit")
+PHRASES = {
+    "click": ("left click", "single click", "click here", "click there", "click this",
+              "click that", "click on this", "click on that", "click on it", "click it"),
+    "double click": ("click twice", "double click here", "double click on this", "double click it"),
+    "right click": ("right click here", "right click on this", "right click it", "right click there"),
+    "hold": ("click and hold", "hold it", "hold down the mouse button", "start dragging"),
+    "release": ("let go", "release it", "drop it", "stop dragging", "release the mouse"),
+    "stop scrolling": ("stop scroll", "stop the scroll", "stop scrolling the page"),
+    "center": ("centre", "recenter", "re centre", "re center", "center the cursor",
+               "move the cursor to the center", "bring the cursor back to the center"),
+    "pause tracking": ("pause the cursor", "pause glide", "stop tracking", "pause the tracking"),
+    "resume tracking": ("resume the cursor", "resume glide", "start tracking", "resume the tracking"),
+}
+for direction in ("up", "down"):
+    PHRASES["scroll " + direction] = (
+        f"scroll {direction} the page", f"scroll the page {direction}",
+        f"move the page {direction}", f"page {direction}", f"scroll a bit {direction}")
+for mode in ("hand", "head"):
+    PHRASES[mode + " mode"] = tuple(
+        f"{verb} {mode} {noun}" for verb in ("switch to", "use", "change to", "enable")
+        for noun in ("mode", "tracking"))
+for verb in ("play", "resume", "pause"):
+    target = "pause video" if verb == "pause" else "play video"
+    PHRASES[target] = PHRASES.get(target, ()) + (verb,) + tuple(
+        f"{verb} {obj}" for obj in ("it", "this", "that", "the video", "this video", "that video",
+                                    "video", "the music", "music", "playback", "the playback",
+                                    "youtube", "you tube", "the youtube video", "the you tube video"))
+
+VOCABULARY = {cmd: cmd for cmd in COMMANDS}
+VOCABULARY.update({phrase: cmd for cmd, phrases in PHRASES.items() for phrase in phrases})
+# Include connective words in Vosk's language model without making them actions.
+GRAMMAR = sorted({*VOCABULARY, *PREFIXES, *SUFFIXES, "please scroll down", "can you pause",
+                  "could you please", "do not", "don't", "never", "no", "not", "and", "or"})
+
+
+def interpret(text):
+    phrase = " ".join(re.sub(r"[,?!.-]+", " ", text.lower()).split())
+    for _ in range(3):
+        prefix = next((s for s in PREFIXES if phrase.startswith(s + " ")), None)
+        if prefix:
+            phrase = phrase[len(prefix)+1:]
+        suffix = next((s for s in SUFFIXES if phrase.endswith(" " + s)), None)
+        if suffix:
+            phrase = phrase[:-len(suffix)-1]
+        if not prefix and not suffix:
+            break
+    return VOCABULARY.get(phrase, "")
 
 
 @dataclass(frozen=True)
@@ -31,12 +81,11 @@ class CommandFilter:
     def check(self, result, start, end):
         m = result.metrics
         latency = result.t_stt_complete_monotonic_ms - end
-        phrase = " ".join(result.transcript_raw.lower().strip().strip(".,!?").replace("-", " ").split())
-        command = VOCABULARY.get(phrase)
+        command = interpret(result.transcript_raw)
         reason = ""
         if start < 0 or end <= start or end <= self.last_end or not 0 <= latency <= 1500:
             reason = "stale"
-        elif end - start > 2500:
+        elif end - start > 4000:
             reason = "too long"
         elif not command:
             reason = "unknown"

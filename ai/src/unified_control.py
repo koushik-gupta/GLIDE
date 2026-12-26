@@ -17,6 +17,8 @@ class UnifiedControl:
         self.head.source = "hand"
         self.mode = mode
         self.epoch = None
+        self.armed = False
+        self.armed_since = 0
         self.anchor = None
         self.paused = False
         self.held_until = 0
@@ -48,7 +50,9 @@ class UnifiedControl:
         info = self.hand.health()
         if not info.get("voice_controls"):
             raise RuntimeError("Rebuild gestureflow_core before using voice controls.")
+        self.armed = info["bridge_active"]
         if info["bridge_epoch"] != self.epoch:
+            self.armed_since = now
             self.reset(now)
             self.epoch = info["bridge_epoch"]
             self.paused = False
@@ -120,14 +124,14 @@ class UnifiedControl:
             if command in ("scroll up", "scroll down"):
                 self.message = "Scroll needs active tracking"
             return
-        if command == "pause":
+        if command in ("pause", "pause tracking"):
             self.reset(now)
             self.paused = True
             return
-        if not 0 <= now - start <= 3000:
+        if not 0 <= now - start <= 5000:
             return
         if self.paused:
-            if command == "resume":
+            if command in ("resume", "resume tracking"):
                 self.reset(now)
                 self.paused = False
             return
@@ -154,6 +158,7 @@ class UnifiedControl:
             self._tick(now)
             return
         if not anchor or anchor[0] != start:
+            self.message = "Target moved - hold still and repeat"
             return
         if command not in ("click", "right click", "double click", "hold"):
             return

@@ -10,13 +10,14 @@ From your existing project checkout on Windows, run the text launcher with the P
 
 On first launch this creates an ignored .env at the project root if absent. Open it in VS Code. Put your Groq key after the equals sign in GROQ_API_KEY= and save as UTF-8. Preserve any existing settings. Never commit the key or include it in screenshots. A process environment variable takes precedence. The default model is openai/gpt-oss-120b. Set GLIDE_LLM_MODEL in the same file to override it.
 
-Run the launcher again to ask a text question. Each question is sent individually to Groq. Blank input exits. No camera, native build, microphone or Groq SDK is required for this launcher.
+Run the launcher again to ask a text question. Each question is sent individually to Groq. Blank input exits. No camera, native build, microphone or Groq SDK is required for this launcher. Windows replies are spoken when pywin32 is installed. Pass --no-speech for text only.
 
 ## Combined Windows session
 
 Close previous GLIDE windows first. Use the existing preview dependencies, Vosk 0.3.45 and x64 CMake build. Rebuild the engine for the new scroll permission.
 
 ~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r ai/requirements-desktop-audio.txt
 cmake --build build --config Release --target gestureflow_core --parallel
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant
 ~~~
@@ -24,11 +25,19 @@ cmake --build build --config Release --target gestureflow_core --parallel
 The app starts paused on the primary display in head mode. Use --mode hand for PIP. Only the selected tracker runs inference. Omit --assistant for local controls without the cloud or wake phrase. A missing key also leaves local controls available. Model setup may require an initial download. Use --device INDEX for a specific input. The previously tested standalone launchers remain available.
 
 - Ctrl+Shift+G arms or pauses local pointer control. Physical mouse use pauses it. Voice cannot rearm the native gate. Ctrl+Shift+Q stops the engine. Q or Esc quits the focused panel.
-- Once armed, commands do not require a wake phrase. Practise in a blank drawing. Say head mode or hand mode and hold still to re-anchor. Pinch gestures work in hand mode. Center or C recentres. Voice pause can be reversed by voice resume.
+- Once armed, commands do not require a wake phrase. Practise in a blank drawing. Say head mode or hand mode and hold still to re-anchor. Pinch gestures work in hand mode. Center or C recentres. Say pause tracking or resume tracking for the pointer. Bare pause, play and resume now control media.
 - Aim steadily before saying click, double click, right click or hold. The first observed pointer position after speech onset is used. Drift above 0.035 normalized units cancels targeting. Release ends a hold. Holds time out after eight seconds. Scroll up or scroll down runs for up to three seconds. Stop scrolling ends it early.
 - For an assistant question, say Hey Glide separately or focus the panel and press A. Wait for the prompt, then ask a short question. Whisper loads on first use. Review the text in the terminal. Press Enter in the panel to send the draft to Groq, or X to discard. Drafts expire in 30 seconds. The full reply appears in the terminal. The microphone can still listen while cursor movement is paused. Exit the app to stop capture.
 
 Only confirmed question text and a fixed system instruction go to Groq. No audio, camera frames, screen images, clipboard, command history or local files are included. The model returns text only. Replies cannot issue input commands or edit code. The assistant has no conversation memory. The native gate permits only one vertical wheel step per valid scroll message from the active combined session. Bridge-only sessions reject wheel commands. The standalone hand launcher requires the optional --enable-scroll flag.
+
+## Voice, video and spoken replies
+
+Try “Could you please click on this?”, “Scroll down a little”, “Please switch to hand mode” or “Bring the cursor back to the center”. Speak one request at a time. The local parser accepts supported English phrasing. It rejects unrecognized transcripts, including negated or combined actions. Speech recognition can still make errors. Use a headset when other people or a video are speaking.
+
+Start a YouTube video once, arm GLIDE with Ctrl+Shift+G and say “pause the video” or “play”. These commands ask the current Windows media session to pause or play independently of the pointer and tracking quality. If multiple players are open, Windows chooses the current session, even when you say YouTube. Close competing players if needed. A browser that does not expose a session cannot be controlled this way. GLIDE reports missing or rejected sessions without sending a blind click or keystroke. If the cursor drifts during an ordinary click, the panel asks you to repeat it. Physical mouse activity disarms control.
+
+With --assistant, a confirmed Groq reply is displayed and read aloud using the local Windows voice. Press X in the panel to stop speech or start with --no-speech. Voice input is suppressed during speech and briefly afterward to prevent self-triggering. The emergency keyboard shortcut remains active. Only the assistant reply is read, never the command feedback.
 
 ## Scroll a document
 

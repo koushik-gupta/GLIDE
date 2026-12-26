@@ -16,6 +16,8 @@ import numpy as np
 
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import ask, settings, AssistantError
+from desktop_audio import Media, Speaker
+from voice.commands import MEDIA
 from input_client import InputClient
 from tracker import HybridTracker
 from unified_control import UnifiedControl
@@ -26,7 +28,8 @@ TITLE = "GLIDE | Desktop"
 
 
 class Dialogue:
-    def __init__(self, request, pool):
+    def __init__(self, request, pool, speaker=None):
+        self.speaker = speaker
         self.request, self.pool = request, pool
         self.waiting = False
         self.future = None
@@ -35,6 +38,8 @@ class Dialogue:
         self.expiry = 0
 
     def begin(self, control):
+        if self.speaker and self.speaker.muted():
+            return
         if self.request and not (self.waiting or self.future or self.draft):
             control.reset(clock())
             self.waiting = True
@@ -51,6 +56,8 @@ class Dialogue:
             print("Review before sending:", self.draft)
 
     def update(self, key):
+        if self.speaker and key in (88, 120):
+            self.speaker.cancel.set()
         if self.draft:
             if key in (ord("x"), ord("X")) or clock() >= self.expiry:
                 self.draft = ""
@@ -62,6 +69,8 @@ class Dialogue:
         if self.future and self.future.done():
             try:
                 self.text = self.future.result()
+                if self.speaker:
+                    self.speaker.say(self.text)
             except AssistantError as error:
                 self.text = str(error)
             print("GLIDE:", self.text)
@@ -105,7 +114,12 @@ def run(args):
         events, stop = Queue(maxsize=64), Event()
         pool = ThreadPoolExecutor(max_workers=1)
         stack.callback(pool.shutdown, wait=False, cancel_futures=True)
-        dialogue = Dialogue(args.question, pool)
+        media = Media()
+        stack.callback(media.close)
+        args.speaker = Speaker() if args.question and not args.no_speech else None
+        if args.speaker:
+            stack.callback(args.speaker.close)
+        dialogue = Dialogue(args.question, pool, args.speaker)
         worker = Thread(target=listen, args=(args, stop, events), daemon=True)
         worker.start()
         stack.callback(worker.join, timeout=1)
@@ -118,7 +132,13 @@ def run(args):
             head = control.mode == "head"
             frame = camera.read_with_status(run_face=head, run_hand=not head)
             control.step(frame, clock(), center=key in (67, 99))
-            dialogue.update(key)
+            # Keep release and stop available throughout a voice drag or scroll.
+            defer_reply = args.speaker and dialogue.future and (control.held_until or control.scroll_until)
+            if not defer_reply:
+                dialogue.update(key)
+            feedback = media.poll()
+            if feedback:
+                control.message = feedback
             if ready and key in (65, 97):
                 dialogue.begin(control)
             while True:
@@ -126,6 +146,8 @@ def run(args):
                     kind, *data = events.get_nowait()
                 except Empty:
                     break
+                if kind in ("result", "onset", "wake") and args.speaker and args.speaker.muted():
+                    continue
                 if kind == "ready":
                     ready = True
                     control.message = "Local voice ready"
@@ -145,7 +167,12 @@ def run(args):
                 elif kind == "result" and not (dialogue.waiting or dialogue.draft):
                     _, start, _, decision = data
                     control.message = decision.command or "Ignored: " + decision.reason
-                    control.command(decision.command, start, clock())
+                    if decision.reason == "too long":
+                        control.message = "Continuous audio - try a headset"
+                    if decision.command in MEDIA:
+                        control.message = media.submit(decision.command, control, start, clock())
+                    else:
+                        control.command(decision.command, start, clock())
             if stop.is_set() or not worker.is_alive():
                 raise RuntimeError("Audio worker stopped.")
             status = "voice hold" if control.held_until else control.pointer.status
@@ -154,6 +181,8 @@ def run(args):
             lines = [f"{control.mode.upper()} / {status.upper()} / {control.message}",
                      "Ctrl+Shift+G  Arm / pause     Ctrl+Shift+Q  Emergency stop",
                      "C  Center    Q  Quit    Say head mode or hand mode"]
+            if args.speaker and args.speaker.busy.is_set():
+                lines.append("Speaking - X stops speech. Voice commands muted.")
             lines += [line for para in dialogue.text.splitlines() for line in textwrap.wrap(para, 71)]
             panel = np.full((430, 820, 3), (32, 24, 18), np.uint8)
             if len(lines) > 14:
@@ -171,6 +200,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enable-cursor", action="store_true", required=True,
                         help="Enable real movement, pinch buttons and local voice actions")
+    parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--assistant", action="store_true", help="Enable confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--model", default="tiny.en")

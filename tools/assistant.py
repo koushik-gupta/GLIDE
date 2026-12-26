@@ -1,9 +1,11 @@
-"""Text-only GLIDE chat and first-run setup. No third-party packages required."""
+"""Optional spoken GLIDE chat and first-run setup. No third-party packages required."""
 from pathlib import Path
+from threading import Event
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ai/src"))
+from desktop_audio import speak
 from glide_assistant import AssistantError, ask, settings
 
 
@@ -25,7 +27,10 @@ def main():
             text = input("You > ").strip()
             if not text:
                 break
-            print("GLIDE >", ask(text))
+            reply = ask(text)
+            print("GLIDE >", reply)
+            if sys.platform == "win32" and "--no-speech" not in sys.argv:
+                speak(reply, Event())
         except AssistantError as exc:
             print(exc)
         except (KeyboardInterrupt, EOFError):
