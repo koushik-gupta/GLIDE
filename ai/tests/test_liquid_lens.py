@@ -86,7 +86,7 @@ def test_demo_never_samples_desktop(monkeypatch):
     assert not bent.isNull()
     QTest.keyClick(w, Qt.Key_B)
     assert not w.backdrop.bend and w.backdrop.frame != bent
-    QTest.keyClick(w, Qt.Key_B)
+    QTest.keyClick(stage, Qt.Key_B)
     assert w.backdrop.frame == bent
     w.move(w.x()+25, w.y())
     app.processEvents()

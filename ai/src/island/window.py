@@ -173,6 +173,8 @@ class Island(QWidget):
         self.anchor = self.geometry().center().x()
         self.backdrop = platform_ui.create_backdrop(self, liquid, stage)
         self.destroyed.connect(self.backdrop.close)
+        if stage is not None:
+            stage.compare.connect(self.toggle_lens)
         self.sync()
 
     def refresh_button(self):
@@ -397,15 +399,18 @@ class Island(QWidget):
             self.toggle()
         self.drag = None
 
+    def toggle_lens(self):
+        self.backdrop.bend = not self.backdrop.bend
+        self.backdrop.hide()
+        self.place_glass()
+        self.update()
+
     def keyPressEvent(self, event):
         if event.isAutoRepeat() or event.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
             return
         k = event.key()
         if k == Qt.Key_B and self.lens_demo:
-            self.backdrop.bend = not self.backdrop.bend
-            self.backdrop.hide()
-            self.place_glass()
-            self.update()
+            self.toggle_lens()
         elif k == Qt.Key_Escape:
             if self.edit.hasFocus():
                 self.edit.clearFocus()

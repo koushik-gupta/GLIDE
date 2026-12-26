@@ -4,7 +4,37 @@ Click outside the panel to fold it into a small floating island. Click the islan
 
 Open the **…** menu for recent activity, keyboard shortcuts, collapse and quit. Use the back arrow to leave a subpage.
 
-### Transparency check
+## Liquid lens
+
+The rim bends the image behind it while the text, microphone and glider stay sharp. The left half below uses blur alone. The right half uses the same blur with a displacement map. Follow the fine lines as they cross the top and right edges.
+
+![Blur and lens comparison on the same synthetic backdrop](images/glide-refraction.png)
+
+### Try it without reading the desktop
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r ai/requirements-island.txt
+.\.venv\Scripts\python.exe tools/island_preview.py --lens-demo
+~~~
+
+Drag the header across the test lettering or collapse and drag the pill. Press **B** outside the text box to toggle BLUR and LENS. The demo reads its own artwork only. Keep the panel inside the test scene. This is the best mode for recording a presentation.
+
+![GLIDE with the lens enabled in the test scene](images/glide-lens.png)
+
+### Use the lens over Windows apps
+
+Enable Windows transparency. Choose one of these launchers. This optical pass uses NumPy and OpenCV and needs no native library rebuild.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/island_preview.py --liquid
+.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid
+~~~
+
+**Privacy and recording.** Only the explicit --liquid option reads desktop pixels. It samples the rectangle immediately underneath the island, processes it locally, and keeps one filtered frame in memory. It does not save images or send them to the assistant. To prevent the lens from sampling itself, Windows excludes the overlay from supported screen captures. The overlay can therefore be missing in screenshots, recordings and screen sharing. Use --lens-demo or omit --liquid when recording. Closing the panel releases the frame. Without the display exclusion or with transparency disabled, the launcher falls back to the standard backdrop.
+
+The implementation adapts the supplied Code Boss liquid glass example. It uses a rounded signed distance field, a 25 px circular bezel and displacement scale 90. Red, green and blue use relative scales of 1, 1.12 and 1.24. A 1.2 px smoothing pass on the map, 3 px blur after displacement and 165% saturation reproduce the reference optics. Geometry maps are cached, with the foreground painted separately. GLIDE retains its own corner radius and dark tint.
+
+### Standard transparency check
 
 These offscreen Qt renders show the transparent fallback composited over a test pattern. The same checkerboard is visible at the corners and through both panels. These images do not simulate the Windows compositor's blur.
 
@@ -59,6 +89,6 @@ Focus the panel for single-key shortcuts. While typing, letters are text. Physic
 
 The header shows tracking and recent command feedback. The wave bars react to speech detection and animate during playback. The activity view keeps the last 30 observed transitions and command notices in memory. A recognized command is not proof that the target application accepted it. Review text and assistant replies are not stored in this activity list. The launcher still prints reviews and answers to its terminal.
 
-On Windows 11 the library puts a rounded host backdrop brush behind the Qt controls. The compositor handles the blur, constrained to the actual glass shape. Qt owns the tint, highlights, transparent margins and shadow. The library follows the window position and display scale. No desktop imagery is read by GLIDE. Blur strength depends on the system and is not a browser refraction shader. Without the optional library or compositor support the overlay stays transparent, with no native blur. The solid setting takes priority when Windows transparency is off.
+On Windows 11 the library puts a rounded host backdrop brush behind the Qt controls. The compositor handles the blur, constrained to the actual glass shape. Qt owns the tint, highlights, transparent margins and shadow. The library follows the window position and display scale. This default mode does not read desktop images. Blur strength depends on the system. Use --liquid for the refracting rim. Without the optional library or compositor support the overlay stays transparent, with no native blur. The solid setting takes priority when Windows transparency is off.
 
 Qt paints on the main thread. The desktop worker owns the camera, native connection, dialogue and input decisions. The panel samples the latest immutable state every 50 ms and drops expired or mismatched review keys. Repeated approvals cannot run the same proposal twice. Closing the panel signals the desktop loop to release input and shut down.

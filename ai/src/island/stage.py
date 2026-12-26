@@ -1,5 +1,5 @@
 """Synthetic movable lens demonstration. This mode never reads the desktop."""
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Signal, Qt, QPointF, QRectF
 from PySide6.QtGui import QImage, QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -7,6 +7,8 @@ from .art import font
 
 
 class Stage(QWidget):
+    compare = Signal()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("GLIDE  /  Lens test     •     Drag Glide across the lettering     •     B toggles bending")
@@ -32,6 +34,12 @@ class Stage(QWidget):
             p.setPen(QColor(255, 255, 241, 154 if i % 2 else 83))
             p.drawText(QRectF(-730, i*94-55, 1460, 110), Qt.AlignCenter, "Glide   Bend light   Glide")
         p.end()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_B and not event.isAutoRepeat():
+            self.compare.emit()
+        else:
+            super().keyPressEvent(event)
 
     def release(self):
         # The application owns this window and closes it on exit.
