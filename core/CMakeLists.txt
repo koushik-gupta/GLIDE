@@ -90,3 +90,10 @@ endif()
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+# Optional, input-free visual layer for the floating Qt assistant.
+if(WIN32 AND MSVC)
+    add_library(glide_glass SHARED src/platform/windows/IslandGlass.cpp)
+    target_link_libraries(glide_glass PRIVATE windowsapp CoreMessaging dwmapi user32)
+    target_compile_options(glide_glass PRIVATE /EHsc /bigobj)
+endif()
