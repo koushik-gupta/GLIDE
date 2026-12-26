@@ -76,3 +76,23 @@ def mouse_down():
         import ctypes
         return any(ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4))
     return False
+
+
+def create_backdrop(window, liquid=False, stage=None):
+    if stage is not None:
+        from .lens import Lens
+        return Lens(stage)
+    if liquid:
+        from PySide6.QtWidgets import QApplication
+        if (sys.platform == "win32" and QApplication.platformName() == "windows"
+                and windows_material() == "glass"):
+            from .lens import Lens, Desktop
+            try:
+                desktop = Desktop(window)
+            except OSError as error:
+                print("GLIDE:", error)
+            else:
+                print("GLIDE: Liquid lens enabled. Sampling the area under the panel locally.")
+                return Lens(desktop)
+        print("GLIDE: Liquid lens unavailable. Using standard backdrop.")
+    return Backdrop()

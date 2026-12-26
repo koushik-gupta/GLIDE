@@ -53,7 +53,7 @@ def shell(w, h, dpr, material, reading=False):
         p.drawRoundedRect(rect.adjusted(-n, 4-n, n, n+4), radius+n, radius+n)
     p.restore()
     # Preserve the desktop's colour. Only the text-heavy views need more shade.
-    alpha = {"solid": 255, "glass": 104, "clear": 132}[material]
+    alpha = {"solid": 255, "glass": 104, "clear": 132, "liquid": 82}[material]
     p.fillPath(path, QColor(9, 20, 29, max(alpha, 165) if reading else alpha))
     # Inner bevel and two opposing glints. No painted colour washes.
     p.setBrush(Qt.NoBrush)

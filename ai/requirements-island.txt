@@ -1,1 +1,4 @@
 PySide6-Essentials>=6.7,<6.10
+# Vectorized displacement maps for the liquid lens. Same versions as vision.
+numpy==1.26.4
+opencv-contrib-python==4.10.0.84

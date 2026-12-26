@@ -95,13 +95,14 @@ class Button(QAbstractButton):
 
 
 class Island(QWidget):
-    def __init__(self, link, *, preview=False):
+    def __init__(self, link, *, preview=False, liquid=False, stage=None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setWindowTitle("GLIDE Assistant")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.link = link
         self.preview = preview
+        self.lens_demo = stage is not None
         self.view = link.view
         self.collapsed = False
         self.drag = None
@@ -115,8 +116,7 @@ class Island(QWidget):
         self.setMouseTracking(True)
         self.hovered = False
         self.mouse_held = False
-        self.backdrop = platform_ui.Backdrop()
-        self.destroyed.connect(self.backdrop.close)
+        self.backdrop = None
         self.resize(W+28, H+28)
         self.body = QWidget(self)
         self.body.setGeometry(14, 10, W, H)
@@ -171,6 +171,8 @@ class Island(QWidget):
         area = QGuiApplication.primaryScreen().availableGeometry()
         self.move(area.center().x()-self.width()//2, area.top()+6)
         self.anchor = self.geometry().center().x()
+        self.backdrop = platform_ui.create_backdrop(self, liquid, stage)
+        self.destroyed.connect(self.backdrop.close)
         self.sync()
 
     def refresh_button(self):
@@ -250,7 +252,8 @@ class Island(QWidget):
         QTimer.singleShot(0, self, self.place_glass)
 
     def place_glass(self):
-        self.backdrop.place(self)
+        if self.backdrop:
+            self.backdrop.place(self)
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -368,6 +371,8 @@ class Island(QWidget):
             self.sync()
         if self.collapsed and self.drag is None:
             self.reshape()
+        if self.backdrop.material == "liquid":
+            self.place_glass()
         self.update()
 
     def mousePressEvent(self, event):
@@ -396,7 +401,12 @@ class Island(QWidget):
         if event.isAutoRepeat() or event.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
             return
         k = event.key()
-        if k == Qt.Key_Escape:
+        if k == Qt.Key_B and self.lens_demo:
+            self.backdrop.bend = not self.backdrop.bend
+            self.backdrop.hide()
+            self.place_glass()
+            self.update()
+        elif k == Qt.Key_Escape:
             if self.edit.hasFocus():
                 self.edit.clearFocus()
             elif self.page:
@@ -434,9 +444,18 @@ class Island(QWidget):
         p.setCompositionMode(QPainter.CompositionMode_Source)
         p.fillRect(self.rect(), Qt.transparent)
         reading = not self.collapsed and (bool(self.page) or self.readout.isVisible())
-        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(),
-                                  self.backdrop.material, reading))
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        material = self.backdrop.material
+        if material == "liquid":
+            if self.backdrop.frame.isNull():
+                material = "clear"
+            else:
+                p.save()
+                p.setClipPath(outline(self.width(), self.height()))
+                p.drawImage(14, 10, self.backdrop.frame)
+                p.restore()
+        p.drawPixmap(0, 0, shell(self.width(), self.height(), self.devicePixelRatioF(),
+                                  material, reading))
         p.translate(14, 10)
         v = self.view
         phase = v.phase
@@ -475,7 +494,10 @@ class Island(QWidget):
                 state = self.last_event
             label(p, state, 110, 33, 177 if self.preview else 253, 12, MUTED)
         if self.preview:
-            label(p, "PREVIEW", W-138, 33, 77, 10, MUTED, spacing=1.2)
+            badge = "PREVIEW"
+            if self.lens_demo:
+                badge = "LENS" if self.backdrop.bend else "BLUR"
+            label(p, badge, W-138, 33, 77, 10, MUTED, spacing=1.2)
         if self.page or phase == "error":
             return
         if phase in ("starting", "idle", "listening", "thinking"):

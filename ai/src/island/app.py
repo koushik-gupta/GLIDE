@@ -21,17 +21,26 @@ def serve(link, session):
         link.done.set()
 
 
-def launch(session, *, preview=False):
+def launch(session, *, preview=False, liquid=False, lens_demo=False):
     app = QApplication([sys.argv[0]])
     app.setApplicationName("GLIDE")
     link = Link()
-    window = Island(link, preview=preview)
+    stage = None
+    if lens_demo:
+        from .stage import Stage
+        stage = Stage()
+        stage.show()
+    window = Island(link, preview=preview, liquid=liquid, stage=stage)
+    if stage:
+        window.move(stage.geometry().center() - window.rect().center())
+        window.anchor = window.geometry().center().x()
     # Tool windows are excluded from Qt's last-primary-window logic.
     timer = QTimer(window)
     timer.timeout.connect(lambda: app.quit() if link.stop.is_set() else None)
     timer.start(60)
     previous = signal.signal(signal.SIGINT, lambda *_: window.close())
     worker = Thread(target=serve, args=(link, session), name="GLIDE desktop")
+    app.aboutToQuit.connect(window.close)
     window.show()
     worker.start()
     try:

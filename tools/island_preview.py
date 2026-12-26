@@ -1,4 +1,5 @@
 """Interactive island demo with synthetic activity and no device or network access."""
+import argparse
 from dataclasses import replace
 from math import sin
 from pathlib import Path
@@ -60,4 +61,10 @@ def demo(link):
 
 
 if __name__ == "__main__":
-    sys.exit(launch(demo, preview=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    lens = parser.add_mutually_exclusive_group()
+    lens.add_argument("--lens-demo", action="store_true", help="Move the lens over a local test pattern")
+    lens.add_argument("--liquid", action="store_true",
+                      help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
+    args = parser.parse_args()
+    sys.exit(launch(demo, preview=True, liquid=args.liquid, lens_demo=args.lens_demo))

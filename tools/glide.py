@@ -305,6 +305,8 @@ if __name__ == "__main__":
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--assistant", action="store_true", help="Enable confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
+    parser.add_argument("--liquid", action="store_true",
+                        help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
     parser.add_argument("--classic", action="store_true", help="Use the original OpenCV status window")
     parser.add_argument("--model", default="tiny.en")
     parser.add_argument("--vosk-model", type=Path)
@@ -319,7 +321,7 @@ if __name__ == "__main__":
             except ImportError as exc:
                 print("Island unavailable:", exc, "Install ai/requirements-island.txt. Using classic panel.")
             else:
-                sys.exit(launch(lambda link: run(args, link)))
+                sys.exit(launch(lambda link: run(args, link), liquid=args.liquid))
         run(args)
     except (RuntimeError, ValueError, OSError, cv2.error) as exc:
         parser.error(str(exc))
