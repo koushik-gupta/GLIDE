@@ -149,6 +149,8 @@ def run(args):
             if stop.is_set() or not worker.is_alive():
                 raise RuntimeError("Audio worker stopped.")
             status = "voice hold" if control.held_until else control.pointer.status
+            if control.scroll_until:
+                status = "voice scroll up" if control.direction > 0 else "voice scroll down"
             lines = [f"{control.mode.upper()} / {status.upper()} / {control.message}",
                      "Ctrl+Shift+G  Arm / pause     Ctrl+Shift+Q  Emergency stop",
                      "C  Center    Q  Quit    Say head mode or hand mode"]

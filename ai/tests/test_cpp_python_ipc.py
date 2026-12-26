@@ -1099,6 +1099,9 @@ def test_voice_scroll_gate():
         source = f"voice-{health['bridge_epoch']}"
         assert client.resume()
         assert client.scroll(vertical=1, source=source)
+        assert host.dump_state()["last_scroll_v"] == 1
+        assert client.scroll(vertical=-1, source=source)
+        assert host.dump_state()["last_scroll_v"] == -1
         assert not client.scroll(vertical=2, source=source)
         assert not client.scroll(horizontal=1, source=source)
         assert not client.scroll(vertical=1)

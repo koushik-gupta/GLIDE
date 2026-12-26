@@ -28,7 +28,13 @@ The app starts paused on the primary display in head mode. Use --mode hand for P
 - Aim steadily before saying click, double click, right click or hold. The first observed pointer position after speech onset is used. Drift above 0.035 normalized units cancels targeting. Release ends a hold. Holds time out after eight seconds. Scroll up or scroll down runs for up to three seconds. Stop scrolling ends it early.
 - For an assistant question, say Hey Glide separately or focus the panel and press A. Wait for the prompt, then ask a short question. Whisper loads on first use. Review the text in the terminal. Press Enter in the panel to send the draft to Groq, or X to discard. Drafts expire in 30 seconds. The full reply appears in the terminal. The microphone can still listen while cursor movement is paused. Exit the app to stop capture.
 
-Only confirmed question text and a fixed system instruction go to Groq. No audio, camera frames, screen images, clipboard, command history or local files are included. The model returns text only. Replies cannot issue input commands or edit code. The assistant has no conversation memory. The native gate permits only one vertical wheel step per valid scroll message from the active combined session. Existing bridge and hand sessions still reject wheel commands.
+Only confirmed question text and a fixed system instruction go to Groq. No audio, camera frames, screen images, clipboard, command history or local files are included. The model returns text only. Replies cannot issue input commands or edit code. The assistant has no conversation memory. The native gate permits only one vertical wheel step per valid scroll message from the active combined session. Bridge-only sessions reject wheel commands. The standalone hand launcher requires the optional --enable-scroll flag.
+
+## Scroll a document
+
+Open a long page and place the pointer over its content. Arm tracking after any physical mouse use. Say “scroll down” or “scroll up” while tracking. This sends the first wheel step immediately, followed by one step every 200 ms for up to three seconds. Say “stop scrolling” to end early. Voice scrolling uses the current pointer position in either mode. It does not require a stable click target.
+
+For hands only, use hand mode. Extend index and middle together, curl ring and little fingers, and keep your thumb away from both tips. Point both fingertips above the wrist for up or below it for down. Hold for about 160 ms to begin. The pointer stays in place. Curl the middle finger to stop. If you say “stop scrolling”, return to a single pointing finger before starting again. The panel indicates the current direction. Tracking loss, pausing and physical mouse activity interrupt scrolling. To test without a microphone use tools/hand_desktop.py --enable-cursor --enable-clicks --enable-scroll.
 
 ## Validation
 

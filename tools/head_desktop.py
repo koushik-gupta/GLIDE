@@ -65,6 +65,8 @@ def run(args):
         flags = ["--hand-only"] if hand else ["--bridge-only"]
         if hand and args.enable_clicks:
             flags.append("--enable-hand-buttons")
+        if hand and args.enable_scroll:
+            flags.append("--voice-controls")
         proc = subprocess.Popen([str(args.engine.resolve()), *flags, "--parent-pid",
                                  str(os.getpid()), "--endpoint", endpoint])
         stack.callback(stop_engine, proc)
@@ -74,7 +76,10 @@ def run(args):
             raise RuntimeError("Could not open a paused Windows session. Check global hotkey availability.")
         controller = (DesktopHand(client, settings, clicks=args.enable_clicks)
                       if hand else DesktopBridge(client, settings))
-        if controller.health()["bridge_active"]:
+        health = controller.health()
+        if hand and args.enable_scroll and not health.get("voice_controls"):
+            raise RuntimeError("Rebuild gestureflow_core for wheel support.")
+        if health["bridge_active"]:
             raise RuntimeError("Expected a paused bridge at startup.")
         cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
         stack.callback(cv2.destroyWindow, title)
@@ -103,6 +108,7 @@ def main(hand=False):
     parser = argparse.ArgumentParser(description="Windows PIP hand control" if hand else __doc__)
     parser.set_defaults(hand=hand)
     if hand:
+        parser.add_argument("--enable-scroll", action="store_true", help="Allow two-finger vertical scrolling")
         parser.add_argument("--enable-clicks", action="store_true", help="Allow left/right clicks and drag")
         parser.add_argument("--pinch-ratio", type=float, default=.28)
         parser.add_argument("--acceleration", type=float, default=.35)

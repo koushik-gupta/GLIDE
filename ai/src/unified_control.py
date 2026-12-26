@@ -41,6 +41,7 @@ class UnifiedControl:
         self.release()
         self.head.epoch = self.hand.epoch = None
         self.hand.pointer.reset()
+        self.hand.wheel = "NEUTRAL"
         self.since = now
 
     def step(self, frame, now, center=False):
@@ -74,6 +75,11 @@ class UnifiedControl:
                     p._move(p.pointer.xy)
         else:
             p.step(frame, center=center, info=info)
+        if p is self.hand and self.hand.wheel != "NEUTRAL" and not self.held_until:
+            # Finger scrolling owns the wheel but is still valid tracking.
+            self.anchor = None
+            self.scroll_until = 0
+            return
         if p.status not in ("tracking", "holding", "dragging") or p.epoch != self.epoch:
             self.release()
             self.since = now
@@ -81,12 +87,17 @@ class UnifiedControl:
         if self.anchor and (p.status != "tracking" or dist(p.sent, self.anchor[1]) > .035):
             self.anchor = None
         if self.scroll_until:
-            if now >= self.scroll_until or p.status != "tracking" or self.hand.down:
+            if (now >= self.scroll_until or p.status != "tracking" or self.hand.down
+                    or (self.mode == "hand" and (p.pointer.button or p.pointer.action))):
                 self.scroll_until = 0
             elif now >= self.next_scroll:
-                if not self.client.scroll(vertical=self.direction, source=f"voice-{self.epoch}", timeout=.35):
-                    self.scroll_until = 0
-                self.next_scroll = now + 200
+                self._tick(now)
+
+    def _tick(self, now):
+        if not self.client.scroll(vertical=self.direction, source=f"voice-{self.epoch}", timeout=.35):
+            self.scroll_until = 0
+            self.message = "Wheel rejected - check native session"
+        self.next_scroll = now + 200
 
     def onset(self, start):
         p = self.pointer
@@ -102,9 +113,12 @@ class UnifiedControl:
                 self.reset(now)
             return
         if command == "stop scrolling":
+            self.hand.stop_scroll()
             self.scroll_until = 0
             return
         if not command or not self.epoch or not (self.epoch & 1) or start < self.since:
+            if command in ("scroll up", "scroll down"):
+                self.message = "Scroll needs active tracking"
             return
         if command == "pause":
             self.reset(now)
@@ -125,14 +139,21 @@ class UnifiedControl:
             self.reset(now)
             self.pointer._prepare(True)
             return
-        if not anchor or anchor[0] != start or self.hand.down or self.held_until:
+        if self.hand.down or self.held_until:
+            self.message = "Release the button first"
             return
         if self.mode == "hand" and (self.hand.pointer.button or self.hand.pointer.action):
             return
         if command in ("scroll up", "scroll down"):
+            # Wheel commands use the current pointer, never a click target.
+            if self.pointer.status != "tracking" or self.pointer.epoch != self.epoch:
+                self.message = "Scroll needs active tracking"
+                return
             self.direction = 1 if command == "scroll up" else -1
-            self.next_scroll = now
             self.scroll_until = now + 3000
+            self._tick(now)
+            return
+        if not anchor or anchor[0] != start:
             return
         if command not in ("click", "right click", "double click", "hold"):
             return

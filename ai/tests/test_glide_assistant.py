@@ -173,3 +173,41 @@ def test_voice_scroll_stops_on_request(controller):
     c.command("stop scrolling", 600, 900)
     c.step(None, 1000)
     c.client.scroll.assert_called_once_with(vertical=-1, source="voice-5", timeout=.35)
+
+
+@pytest.mark.parametrize("direction,sign", [("up", 1), ("down", -1)])
+def test_voice_wheel_immediate_after_drift(controller, direction, sign):
+    c = controller
+    c.head.sent = (.8, .8)
+    c.step(None, 400)
+    assert c.anchor is None
+    c.command("scroll " + direction, 100, 500)
+    c.client.scroll.assert_called_once_with(vertical=sign, source="voice-5", timeout=.35)
+    c.step(None, 710)
+    assert c.client.scroll.call_count == 2
+    c.head.status = "lost"
+    c.step(None, 940)
+    assert c.client.scroll.call_count == 2 and not c.scroll_until
+    c.client.move.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["paused", "lost", "hold", "old"])
+def test_no_voice_scroll_outside_valid_session(controller, state):
+    c = controller
+    if state == "paused":
+        c.paused = True
+    elif state == "lost":
+        c.head.status = "lost"
+    elif state == "hold":
+        c.held_until = 5000
+    else:
+        c.since = 300
+    c.command("scroll down", 100, 500)
+    c.client.scroll.assert_not_called()
+
+
+def test_rejected_wheel_stops(controller):
+    controller.client.scroll.return_value = False
+    controller.command("scroll up", 100, 500)
+    assert not controller.scroll_until
+    assert "rejected" in controller.message

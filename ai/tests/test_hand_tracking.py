@@ -318,7 +318,7 @@ def test_desktop_gesture_sequence(monkeypatch, gesture, end, expected):
     client.paused = False
     client.query_cursor.return_value = CursorInfo(ok=True, fresh=True)
     client.query_health.return_value = dict(backend_ready=True, bridge_epoch=5,
-        bridge_active=True, bridge_center=False, hand_mode=True, hand_buttons=bool(expected))
+        bridge_active=True, bridge_center=False, hand_mode=True, hand_buttons=bool(expected), voice_controls=True)
     controller = native.DesktopHand(client, clicks=bool(expected))
     clock = [0.]
     monkeypatch.setattr(native, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
@@ -345,3 +345,38 @@ def test_desktop_gesture_sequence(monkeypatch, gesture, end, expected):
         client.release_all.assert_called_once()
     else:
         client.set_button.assert_not_called()
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_two_finger_scroll_freezes_pointer_and_stops(monkeypatch, direction):
+    import hand_desktop_controller as desktop
+    from input_client import CursorInfo
+    client = Mock(paused=False)
+    client.query_cursor.return_value = CursorInfo(ok=True, fresh=True)
+    client.query_health.return_value = dict(backend_ready=True, bridge_epoch=5,
+        bridge_active=True, bridge_center=False, hand_mode=True, hand_buttons=True,
+        voice_controls=True)
+    c = desktop.DesktopHand(client, clicks=True)
+    monkeypatch.setattr(desktop, "time", SimpleNamespace(perf_counter=lambda: t))
+    for i in range(45):
+        t = i/15
+        f = frame(t)
+        if direction == -1:
+            for pt in f.hand_landmarks:
+                pt.y = 1 - pt.y
+        if 15 <= i < 39:
+            for idx in (16, 20):
+                f.hand_landmarks[idx].y = (300 if direction == 1 else 180)/480
+        if i == 32:
+            c.stop_scroll()
+            count = client.scroll.call_count
+            assert 2 <= count <= 6
+        c.step(f)
+        if i < 17:
+            client.scroll.assert_not_called()
+    assert client.scroll.call_count == count
+    for tick in client.scroll.call_args_list:
+        assert tick.kwargs == dict(vertical=direction, source="voice-5", timeout=.35)
+    assert c.wheel == "NEUTRAL"
+    client.move.assert_not_called()
+    client.set_button.assert_not_called()
