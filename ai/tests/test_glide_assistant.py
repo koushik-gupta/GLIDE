@@ -399,3 +399,24 @@ def test_calibration_blockers_are_visible(controller, reason, expected):
     assert c.message.startswith(expected)
     assert c.calibration_start is None
     c.client.move.assert_not_called()
+
+
+def test_followup_payload_has_two_bounded_turns_and_no_tools(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test_key_0123456789")
+    connect = Mock()
+    monkeypatch.setattr(gateway.http.client, "HTTPSConnection", connect)
+    conn = connect.return_value
+    response = conn.getresponse.return_value
+    response.status = 200
+    response.read.return_value = b'{"choices":[{"message":{"content":"reply"}}]}'
+    history = (("old", "old answer"), ("q" * 400, "a" * 900), ("why", "because"))
+    gateway.ask("simplify that", history=history)
+    payload = json.loads(conn.request.call_args.args[2])
+    assert "tools" not in payload
+    assert payload["messages"][1:] == [
+        {"role": "user", "content": "q" * 300},
+        {"role": "assistant", "content": "a" * 800},
+        {"role": "user", "content": "why"},
+        {"role": "assistant", "content": "because"},
+        {"role": "user", "content": "simplify that"},
+    ]

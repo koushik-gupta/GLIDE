@@ -91,7 +91,7 @@ def metric(kind, started, **fields):
         pass  # Losing a console must not turn a completed action into a failure.
 
 
-def ask(question, *, system=SYSTEM, response_format=None, tier=None):
+def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=()):
     question = question.strip()
     if not 1 <= len(question) <= 4000:
         raise AssistantError("Use 1 to 4000 characters.")
@@ -101,8 +101,12 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None):
     started = perf_counter()
     tokens = {}
     success = False
-    request = {"model": model, "max_completion_tokens": 1600, "messages": [
-        {"role": "system", "content": system}, {"role": "user", "content": question}]}
+    messages = [{"role": "system", "content": system}]
+    for prompt, answer in history[-2:]:
+        messages.extend(({"role": "user", "content": prompt[:300]},
+                         {"role": "assistant", "content": answer[:800]}))
+    messages.append({"role": "user", "content": question})
+    request = {"model": model, "max_completion_tokens": 1600, "messages": messages}
     if response_format is not None:
         request["response_format"] = response_format
     conn = http.client.HTTPSConnection("api.groq.com", timeout=18)

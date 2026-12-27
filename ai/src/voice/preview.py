@@ -181,7 +181,7 @@ def _listen_once(args, stop, events, recovering=False):
         if not recovering:
             send("ready", capture.device_name)
         config = UtteranceConfig(
-            min_speech_duration_ms=128 if ambient else 96,
+            min_speech_duration_ms=96,
             min_silence_duration_ms=448 if ambient else 224,
             max_utterance_seconds=8 if ambient else 5)
         segmenter = UtteranceManager(config)
@@ -192,6 +192,7 @@ def _listen_once(args, stop, events, recovering=False):
         last = None
         blocked = recovering or ambient
         sleeping = False
+        playback = False
         quiet = 0
         while not stop.is_set():
             for name, future in list(pending.items()):
@@ -218,11 +219,16 @@ def _listen_once(args, stop, events, recovering=False):
                     question_until = 0
                 vad.reset_states()
                 blocked, quiet = True, 0
+                playback = False
                 send("notice", "Audio gap - waiting for quiet")
             last = frame
             muted = speaker and speaker.muted(frame.captured_monotonic_ms)
+            if muted:
+                playback = True
             if muted or (ambient and not recovering and not args.ambient_enabled.is_set()
                          and not question_until and not request.is_set()):
+                if not muted:
+                    playback = False
                 if not sleeping:
                     generation += 1
                     segmenter.reset()
@@ -231,6 +237,12 @@ def _listen_once(args, stop, events, recovering=False):
                     sleeping = True
                 blocked, quiet = True, 0
                 continue
+            if playback and ambient and not recovering and args.ambient_enabled.is_set():
+                # SAPI's capture-time tail already excluded playback. Waiting for
+                # seven more silent blocks here swallowed the entire next turn.
+                blocked = False
+                gate = QuietGate()
+            playback = False
             sleeping = False
             assessment = (gate.evaluate(vad, frame, segmenter.in_speech)
                           if ambient and not question_until else vad.evaluate_frame(frame))

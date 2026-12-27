@@ -23,7 +23,7 @@ from agent_runner import Runner
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
-from voice.questions import ordinary_question
+from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk
 from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
@@ -39,6 +39,9 @@ TITLE = "GLIDE | Desktop"
 class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
         self.last_answer = None
+        self.history = ()
+        self.current_question = ""
+        self.follow_session = None
         self.voice_offline = False
         self.hands_free = False
         self.ambient_ready = False
@@ -111,12 +114,24 @@ class Dialogue:
             self.session = None
             return False
         previous = self.text
+        self.follow_session = None
         self.review(turn.text, control, media)
-        if self.task or self.draft or self.future:
+        if self.task or self.draft or self.future or self.follow_session:
             return True
         if self.text.startswith(("No exact match", "I couldn't match", "Request blocked")):
             self.text = previous
         return False
+
+    def refresh_followup(self, args, control, now):
+        # Start the conversation window when the user can actually respond.
+        if not self.follow_session:
+            return
+        if self.follow_session != self._session(control) or not control.assistant_active:
+            self.follow_session = None
+            return
+        if not self.speaker or not self.speaker.muted():
+            args.follow_until = now + 12000
+            self.follow_session = None
 
     def begin(self, control):
         if self.voice_offline:
@@ -146,6 +161,9 @@ class Dialogue:
         self.review(text, control)
 
     def interrupt(self):
+        self.history = ()
+        self.current_question = ""
+        self.follow_session = None
         self.last_answer = None
         if self.running:
             self.runner.cancel()
@@ -169,6 +187,7 @@ class Dialogue:
                     and (control.mode != "hand" or control.hand.wheel == "NEUTRAL"))
 
     def _stage(self, workflow, now):
+        self.history = ()
         if not self.session:
             self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
             return
@@ -320,6 +339,15 @@ class Dialogue:
             self.text = control.message
             self.session = None
             return
+        social = small_talk(text)
+        if social:
+            if self.session and not self._authorized(control, self.session):
+                return
+            self.text = social
+            self.follow_session = self.session
+            if self.speaker:
+                self.speaker.say(social)
+            return
         if self.runner and text.strip():
             try:
                 intent = normalize_request(text).lower()
@@ -349,11 +377,23 @@ class Dialogue:
             return
         if not self.planning and not self.review_questions and ordinary_question(text):
             if self.session and self._authorized(control, self.session):
-                self._ask(text.strip(), clock(), automatic=True)
+                now = clock()
+                recent = (self.last_answer and self.last_answer[0] == self.session
+                          and now < self.last_answer[1] and self.history)
+                if not recent or not refers_back(text.strip()):
+                    self.history = ()
+                if not self.history and FOLLOW.fullmatch(text.strip()):
+                    self.text = "Which topic should I explain?"
+                    self.follow_session = self.session
+                    if self.speaker:
+                        self.speaker.say(self.text)
+                    return
+                self._ask(text.strip(), now, automatic=True)
                 return
             if self.session or self.stopping.is_set():
                 self.text = "Session changed. No request sent."
                 return
+        self.history = ()
         self.draft = text.strip()
         self.expiry = clock() + 30000
         self.text = ("ENTER sends text to Groq. X discards.\n" + self.draft
@@ -363,18 +403,23 @@ class Dialogue:
 
     def _ask(self, question, now, *, automatic=False):
         self.answer_only = automatic
+        self.current_question = question if automatic else ""
         self.sent_at = now
         fast = route(question) == "fast"
         self.activity = "Thinking" if fast else "Reasoning"
         self.fast_request = question if fast else ""
-        self.future = self.pool.submit(resolve, question)
+        self.future = self.pool.submit(resolve, question, **self._context())
         self.expiry = now + 20000
         self.text = "Asking Groq..."
+
+    def _context(self):
+        return {"history": self.history} if self.answer_only and self.history else {}
 
     def update(self, key, control=None, media=None):
         now = clock()
         if self.last_answer and (self.last_answer[0] != self._session(control) or now >= self.last_answer[1]):
             self.last_answer = None
+            self.history = ()
         if self.task or self.running:
             return self._update_tool(key, control, now)
         cancel = key in (88, 120)
@@ -399,6 +444,7 @@ class Dialogue:
             return
         if self.future and (cancel or now >= self.expiry):
             self.future.cancel()
+            self.current_question = ""
             self.future = None
             self.fast_request = ""
             self.activity = ""
@@ -451,7 +497,7 @@ class Dialogue:
                     # Only the original question can be sent again.
                     # Keep the original deadline and allow at most one upgrade.
                     self.activity = "Reasoning"
-                    self.future = self.pool.submit(resolve, original, deep=True)
+                    self.future = self.pool.submit(resolve, original, deep=True, **self._context())
                     return
                 elif reply.action and self.answer_only:
                     raise AssistantError("Expected an answer. No action taken.")
@@ -469,11 +515,15 @@ class Dialogue:
                     self.text = reply.text
                     if self.session and self.session == self._session(control):
                         self.last_answer = (self.session, now + 120000, reply.text)
+                        self.follow_session = self.session
+                        if self.answer_only and self.current_question:
+                            self.history = (*self.history[-1:], (self.current_question, reply.text[:800]))
                     # Keep spoken release and stop available during an active drag or scroll.
                     if self.speaker and not (control and (control.held_until or control.scroll_until)):
                         self.speaker.say(self.text)
             except (AssistantError, Refused) as error:
                 self.text = str(error)
+            self.current_question = ""
             if not planning:
                 print("GLIDE:", self.text)
             self.future = None
@@ -636,6 +686,7 @@ def run(args, link=None):
                     args.ambient_enabled.clear()
                 if not control.assistant_active or control.armed_since > args.follow_until - 12000:
                     args.follow_until = 0
+                dialogue.refresh_followup(args, control, clock())
             if link and (ready or offline) and typed:
                 dialogue.typed(typed, control)
             if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):

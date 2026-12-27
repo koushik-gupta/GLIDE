@@ -86,8 +86,10 @@ def speak(text, cancel):
             voice = Dispatch("SAPI.SpVoice")
             text = re.sub(r"```.*?```", " Code shown on screen. ", text, flags=re.S)
             voice.Speak(text.replace("**", "").replace("`", ""), 1 | 16)
+            # Never leave the microphone muted indefinitely on a stalled SAPI voice.
+            deadline = monotonic() + min(90, 8 + len(text) / 8)
             while not voice.WaitUntilDone(60):
-                if cancel.is_set():
+                if cancel.is_set() or monotonic() >= deadline:
                     voice.Speak("", 2 | 16)
                     break
         finally:
@@ -113,7 +115,7 @@ class Speaker:
         try:
             speak(text, self.cancel)
         finally:
-            self.quiet_until = monotonic() + .45
+            self.quiet_until = monotonic() + .16
             self.busy.clear()
 
     def muted(self, capture_ms=None):

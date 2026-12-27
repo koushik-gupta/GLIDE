@@ -6,7 +6,7 @@ import numpy as np
 
 from .audio.vad import VadFrameAssessment
 from .commands import interpret
-from .questions import QUESTION
+from .questions import FOLLOW, QUESTION, small_talk
 
 SILENT = VadFrameAssessment(0., False, False, False, 0, 0.)
 
@@ -62,11 +62,23 @@ def addressed(raw, followup=False):
         return ""
     if NEGATIVE.search(text):
         return ""
+    if small_talk(text):
+        # Common Whisper silence hallucinations should not start a conversation.
+        if not followup and text.lower() in {"thank you", "thanks", "bye", "goodbye"}:
+            return ""
+        return text
     named = re.match(r"^(?:hey |okay |ok )?glide\b[, ]*", text, re.I)
     if named:
         text = text[named.end():]
-    polite = re.match(r"^(?:(?:please|could you|can you|would you|will you|i need you to|i want you to)[, ]+){1,3}", text, re.I)
+    # Normalize only complete, explicitly directed requests before normal validation.
+    gerund = re.fullmatch(r"(?:would|do) you mind (opening|launching|finding|searching) (.+)", text, re.I)
+    if gerund:
+        verb = {"opening": "open", "launching": "launch", "finding": "find", "searching": "search"}
+        text = verb[gerund[1].lower()] + " " + gerund[2]
+    polite = re.match(r"^(?:(?:please|could you|can you|would you|will you|i need you to|i want you to|i'd like you to|i would like you to)[, ]+){1,3}", text, re.I)
     body = text[polite.end():] if polite else text
+    if small_talk(body) or (followup and FOLLOW.fullmatch(body)):
+        return body
     if not body or body.casefold() in {"yes", "confirm", "approve", "okay", "ok", "thank you"}:
         return ""
     command = interpret(body)
@@ -84,9 +96,9 @@ def addressed(raw, followup=False):
     # Delivery and sensitive-content checks are separate from addressee detection.
     if named or (polite and re.match(r"^(?:tell me|help me|explain|summarize|describe|compare|give me)\b", body, re.I)):
         return body
-    if QUESTION.match(body) and not re.match(r"^(?:and )?what about\b", body, re.I):
+    if QUESTION.match(body) and not re.match(r"^(?:and )?(?:what|how) about\b", body, re.I):
         return body
-    if followup and re.match(r"^(?:and what about|what about|explain that|tell me more|make it shorter)\b", body, re.I):
+    if followup and re.match(r"^(?:and what about|what about|how about|explain that|tell me more|make it shorter)\b", body, re.I):
         return body
     return ""
 
@@ -98,14 +110,16 @@ class TurnFilter:
 
     def accept(self, result, start, end, followup=False):
         m = result.metrics
-        if start < self.last_end or not 128 <= end-start <= 7600:
+        # A short "hi" may span only three 32 ms blocks. Never lower the
+        # duration floor for desktop commands or cloud-bound transcripts.
+        if start < self.last_end or not 96 <= end-start <= 7600:
             return None
         self.last_end = end
         if not (0 <= result.t_stt_complete_monotonic_ms-end <= 2200
                 and -.72 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .4):
             return None
         text = addressed(result.transcript_raw, followup)
-        if not text:
+        if not text or (end-start < 128 and not small_talk(text)):
             return None
         command = interpret(text)
         if command in DANGEROUS and (m.avg_logprob < -.5 or m.no_speech_prob >= .2):

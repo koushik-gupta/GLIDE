@@ -65,7 +65,7 @@ def test_silence_skips_inference_and_speech_reopens_gate():
     assert gate.evaluate(vad, frame, False).is_speech_onset_candidate
 
 
-@pytest.mark.parametrize("muted", [True, False])
+@pytest.mark.parametrize("muted", [True, False, "two turns"])
 def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
     emitted = Event()
 
@@ -92,11 +92,15 @@ def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
 
         def pop_frame(self):
             self.index += 1
-            if self.index > 52:
+            if self.index == 53 and muted == "two turns":
+                emitted.wait(2)
+                emitted.clear()
+            if self.index > (110 if muted == "two turns" else 52):
                 done.set()
                 stop.wait(.01)
                 return None
-            samples = np.full(512, .1 if 11 <= self.index <= 26 else 0, dtype=np.float32)
+            active = 11 <= self.index <= 26 or 53 <= self.index <= 81
+            samples = np.full(512, .1 if active else 0, dtype=np.float32)
             return AudioFrame(samples, 16000, 32*self.index, self.index)
 
     def assess(frame):
@@ -112,15 +116,19 @@ def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
     monkeypatch.setattr(preview, "VoskProvider", vosk)
     monkeypatch.setattr(preview, "FasterWhisperSttProvider", whisper)
     speaker = Mock()
-    speaker.muted.return_value = muted
+    if muted == "two turns":
+        provider.transcribe.side_effect = [result("What is Python"), result("Why", 3400)]
+        speaker.muted.side_effect = lambda stamp: 53 * 32 <= stamp < 66 * 32
+    else:
+        speaker.muted.return_value = muted
     args = SimpleNamespace(desktop=True, hands_free=True, engines=["vosk"], device=None,
                            ambient_enabled=enabled, question=Event(), model="tiny.en",
-                           speaker=speaker, follow_until=0)
+                           speaker=speaker, follow_until=5000 if muted == "two turns" else 0)
     thread = Thread(target=preview._listen_once, args=(args,stop,events), daemon=True)
     thread.start()
     try:
         assert done.wait(2)
-        if not muted:
+        if muted is not True:
             assert emitted.wait(2)
     finally:
         stop.set()
@@ -130,6 +138,11 @@ def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
     whisper.assert_called_once()
     provider.close.assert_called_once()
     turns = [e for e in events.queue if e[0] == "turn"]
+    if muted == "two turns":
+        assert [event[1].text for event in turns] == ["What is Python", "Why"]
+        assert turns[1][1].start == 66 * 32
+        assert provider.transcribe.call_count == 2
+        return
     assert len(turns) == int(not muted)
     assert provider.transcribe.call_count == len(turns)
     if turns:
@@ -218,3 +231,95 @@ def test_optional_manual_review():
     d.pool.submit.assert_not_called()
     d.update(13, c)
     d.pool.submit.assert_called_once_with(glide.resolve, "What is Python")
+
+
+@pytest.mark.parametrize("raw", ["Hi", "Hello!", "Hey Glide", "Hi, Glide!", "Hello, how are you?",
+                                 "Good morning", "Are you there?", "Thank you", "Thanks, Glide!"])
+def test_greetings_local_even_without_cloud(raw):
+    d, c = session()
+    d.cloud = False
+    d.speaker = Mock()
+    d.speaker.muted.return_value = False
+    text = addressed(raw, followup=True)
+    assert text and d.ambient(Turn(text, 300, 700, ""), c, Mock(), 1300)
+    d.speaker.say.assert_called_once_with(d.text)
+    assert not d.draft and not d.task and not d.future
+    d.pool.submit.assert_not_called()
+
+
+def test_long_reply_followup_window():
+    d, c = session()
+    d.speaker = Mock()
+    d.speaker.muted.return_value = False
+    args = SimpleNamespace(follow_until=0)
+    assert d.ambient(Turn("Hello", 300, 700, ""), c, Mock(), 1300)
+    d.speaker.muted.return_value = True
+    d.refresh_followup(args, c, 15000)
+    assert not args.follow_until
+    d.speaker.muted.return_value = False
+    d.refresh_followup(args, c, 18000)
+    d.refresh_followup(args, c, 19000)
+    assert args.follow_until == 30000
+
+
+def test_consecutive_questions_and_tool(monkeypatch):
+    d, c = session()
+    monkeypatch.setattr(glide, "clock", lambda: 10000)
+    for index, raw in enumerate(["What is recursion?", "Why?", "Make it simpler",
+                                 "Give me another example", "What is the capital of India?"]):
+        text = addressed(raw, followup=True)
+        assert text and d.ambient(Turn(text, 300, 700, ""), c, Mock(), 1300)
+        assert d.future and not d.draft
+        kwargs = d.pool.submit.call_args.kwargs
+        if 0 < index < 4:
+            assert len(kwargs["history"]) == min(index, 2)
+            assert kwargs["history"][-1][1] == str(index - 1)
+        else:
+            assert not kwargs
+        d.future.result.return_value = glide.Reply(str(index))
+        d.update(-1, c)
+        assert d.text == str(index) and not d.future
+    assert d.pool.submit.call_count == 5
+    assert d.ambient(Turn(addressed("Would you mind opening Calculator?"), 300, 700, ""), c, Mock(), 1300)
+    assert d.task and not d.history
+    assert d.pool.submit.call_count == 5
+
+
+@pytest.mark.parametrize("change", ["expired", "epoch", "reviewed", "interrupt"])
+def test_context_never_crosses_boundary(monkeypatch, change):
+    d, c = session()
+    now = 10000
+    monkeypatch.setattr(glide, "clock", lambda: now)
+    d.typed("What is a compiler?", c)
+    d.future.result.return_value = glide.Reply("Prior answer")
+    d.update(-1, c)
+    assert d.history
+    if change == "expired":
+        now += 120001
+    elif change == "epoch":
+        c.epoch += 1
+    elif change == "interrupt":
+        d.interrupt()
+    else:
+        d.typed("What is my address?", c)
+        assert d.draft
+        d.pool.submit.return_value.result.return_value = glide.Reply("Private")
+        d.update(13, c)
+    d.update(-1, c)
+    d.typed("How does it work?", c)
+    d.pool.submit.assert_called_with(glide.resolve, "How does it work?")
+    assert not d.history
+
+
+@pytest.mark.parametrize("raw", ["Hi, delete everything", "Hello, click here", "He said hello",
+                                 "Don't open Calculator", "Would you mind not opening Notepad?"])
+def test_no_greeting_or_polite_prefix_bypass(raw):
+    assert not addressed(raw, True)
+
+
+def test_three_frame_hi_is_local_only():
+    assert TurnFilter().accept(result("Hi"), 900, 996).text == "Hi"
+    for raw in ("click here", "Open Calculator", "What is Python", "Thank you"):
+        assert not TurnFilter().accept(result(raw), 900, 996)
+    assert not addressed("Thank you.")
+    assert addressed("Thank you.", followup=True)
