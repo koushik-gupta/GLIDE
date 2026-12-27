@@ -331,3 +331,71 @@ def test_stationary_command_can_finish_after_calibration(controller):
     c.command("click", 300, 700)
     c.client.set_button.assert_called_once()
     c.client.move.assert_not_called()
+
+
+def test_wake_calibration_uses_fresh_pose_and_waits_for_lock(monkeypatch):
+    from types import SimpleNamespace
+    from head.pose import Pose
+    from input_client import CursorInfo
+    import glide
+    import unified_control
+    from head import desktop
+
+    client = Mock(paused=False)
+    client.query_health.return_value = dict(bridge_epoch=5, bridge_active=True, bridge_center=False,
+        backend_ready=True, hand_mode=True, hand_buttons=True, voice_controls=True)
+    client.query_cursor.return_value = CursorInfo(x=.8, y=.1, ok=True, fresh=True)
+    c = UnifiedControl(client)
+    t = [10.]
+    timer = SimpleNamespace(perf_counter=lambda: t[0])
+    monkeypatch.setattr(unified_control, "time", timer)
+    monkeypatch.setattr(desktop, "time", timer)
+    monkeypatch.setattr(glide, "clock", lambda: 10200)
+    monkeypatch.setattr(unified_control, "estimate", lambda f, **k: f.pose)
+
+    def tick(ts, span=100):
+        t[0] = ts
+        pose = Pose(ts, 0, 0, 0, .8, .5, .5, 345, 200, span) if span else None
+        return c.step(SimpleNamespace(capture_t=ts, pose=pose), round(1000*ts))
+
+    tick(10.)
+    c.head.pointer.calibrated_span = 100
+    d = Dialogue(Event(), Mock(), runner=Mock())
+    d.begin(c)
+    t[0] = 10.2
+    d.review("Please calibrate.", c)
+    assert c.message == "Calibrating"
+    assert c.head.pointer.calibrated_span is None
+    assert c.head.sent == (.5, .5)
+    tick(10.2)
+    assert c.head.pointer.seed is None
+    assert tick(11., None) == "Show your face"
+    assert tick(11.05, 120) == "Hold still"
+    assert tick(11.15, 120) is None
+    assert tick(11.28, 120) == "Calibrated"
+    assert c.head.pointer.calibrated_span == 120
+    assert c.head.pointer.reference == pytest.approx((90*345/120, 75*200/120))
+    assert tick(11.36, 120) is None
+    client.move.assert_called_once()
+    d.pool.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("paused", "Paused"), ("camera", "Voice only"), ("stale", "Repeat"),
+    ("epoch", "Session changed"), ("drag", "Release")])
+def test_calibration_blockers_are_visible(controller, reason, expected):
+    c = controller
+    if reason == "paused":
+        c.armed = False
+    if reason == "camera":
+        c.voice_only = True
+    if reason == "stale":
+        c.voice_since = 450
+    if reason == "epoch":
+        c.client.query_health.return_value.update(bridge_epoch=9)
+    if reason == "drag":
+        c.hand.down = True
+    c.command("calibrate", 300, 600)
+    assert c.message.startswith(expected)
+    assert c.calibration_start is None
+    c.client.move.assert_not_called()

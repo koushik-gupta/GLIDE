@@ -393,3 +393,33 @@ def test_reuse_noise_estimate_without_carrying_a_grip():
     p.reset()
     drive(p, 34, side="Left")
     assert p.state == "calibrating"
+
+
+def test_voice_calibration_cancels_pending_pinch_and_remeasures(monkeypatch):
+    import unified_control
+    import hand_desktop_controller
+    from input_client import CursorInfo
+    client = Mock(paused=False)
+    client.query_health.return_value = dict(bridge_epoch=5, bridge_active=True, bridge_center=False,
+        backend_ready=True, hand_mode=True, hand_buttons=True, voice_controls=True)
+    client.query_cursor.return_value = CursorInfo(x=.7, y=.3, ok=True, fresh=True)
+    c = unified_control.UnifiedControl(client, "hand")
+    t = [10.]
+    timer = SimpleNamespace(perf_counter=lambda: t[0])
+    monkeypatch.setattr(unified_control, "time", timer)
+    monkeypatch.setattr(hand_desktop_controller, "time", timer)
+    c.step(frame(10.), 10000)
+    p = c.hand.pointer
+    p.button = "left"
+    p.calibration = ("Right", 100., .045)
+    c.command("calibrate", 10100, 10500)
+    assert p.button is None and p.calibration is None
+    assert c.message == "Calibrating"
+    updates = []
+    for i in range(11):
+        t[0] = 10.6 + i/15
+        updates.append(c.step(frame(t[0]), round(t[0]*1000)))
+    assert updates.count("Calibrated") == 1
+    assert p.calibration and p.calibration[2] != .045 and p.xy == (.5, .5)
+    client.set_button.assert_not_called()
+    client.move.assert_called_once()

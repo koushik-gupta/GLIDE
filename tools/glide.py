@@ -171,6 +171,9 @@ class Dialogue:
         if control is not None and (local or (media is not None and command in MEDIA)):
             if not self.session or self.session != self._session(control):
                 self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
+                if command == "calibrate":
+                    control.message = "Paused · Ctrl+Shift+G to arm" if not control.armed else "Session changed · Try again"
+                    self.text = control.message
                 return
             now = clock()
             if command in MEDIA:
@@ -410,7 +413,12 @@ def run(args, link=None):
                 if link.stop.is_set():
                     break
                 key, typed = link.read()
-            control.step(frame, clock(), center=key in (67, 99))
+            progress = control.step(frame, clock(), center=key in (67, 99))
+            if progress:
+                control.message = progress
+                event += 1
+                if dialogue.text in ("Calibrating", "Show your face", "Show your hand", "Hold still"):
+                    dialogue.text = progress
             if link and (ready or offline) and typed:
                 dialogue.typed(typed, control)
             if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):
@@ -462,9 +470,13 @@ def run(args, link=None):
                     event += 1
                 elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
-                elif kind == "result" and not (dialogue.waiting or dialogue.draft):
-                    event += 1
+                elif kind == "result" and not dialogue.waiting:
                     _, start, _, decision = data
+                    # Calibration is local and independent of a cloud draft.
+                    # Keep that draft untouched and never approve it by voice.
+                    if dialogue.draft and decision.candidate != "calibrate":
+                        continue
+                    event += 1
                     if decision.command and dialogue.future:
                         dialogue.session = None
                     if (dialogue.task or dialogue.running) and decision.command:
@@ -472,12 +484,16 @@ def run(args, link=None):
                         # substitute click on the newly opened application.
                         dialogue.interrupt()
                         dialogue.text = "Tool interrupted by a local command."
-                        if decision.command not in ("release", "stop scrolling"):
+                        if decision.command not in ("release", "stop scrolling", "calibrate"):
                             continue
                     if dialogue.proposal and decision.command:
                         dialogue.interrupt()
                         dialogue.text = "Proposal cancelled by a local command."
                     control.message = decision.command or "Ignored: " + decision.reason
+                    if decision.candidate == "calibrate" and not decision.command:
+                        if decision.reason == "duplicate":
+                            continue
+                        control.message = "Repeat calibrate"
                     if decision.reason == "too long":
                         control.message = "Continuous audio - try a headset"
                     if decision.command in MEDIA:

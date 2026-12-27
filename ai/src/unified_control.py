@@ -29,6 +29,8 @@ class UnifiedControl:
         self.message = "Waiting for microphone"
         self.since = 0
         self.voice_since = 0
+        self.calibration_start = None
+        self.calibration_hint = ""
         self.stationary = None
 
     @property
@@ -46,6 +48,8 @@ class UnifiedControl:
 
     def reset(self, now):
         self.release()
+        self.calibration_start = None
+        self.calibration_hint = ""
         self.head.epoch = self.hand.epoch = None
         self.hand.pointer.reset()
         self.hand.wheel = "NEUTRAL"
@@ -61,6 +65,20 @@ class UnifiedControl:
         self.release()
         self.stationary = None
         self.voice_since = now
+
+    def _calibration_progress(self, now):
+        p = self.pointer
+        if p.status == "tracking" and (p.pointer.reference is not None if self.mode == "head"
+                                       else p.pointer.calibration is not None):
+            self.calibration_start = None
+            self.calibration_hint = ""
+            return "Calibrated"
+        if now - self.calibration_start[0] < 750:
+            return
+        hint = ("Show your face" if self.mode == "head" else "Show your hand") if p.status == "lost" else "Hold still"
+        if hint != self.calibration_hint:
+            self.calibration_hint = hint
+            return hint
 
     def step(self, frame, now, center=False):
         info = self.hand.health()
@@ -80,6 +98,10 @@ class UnifiedControl:
             self.reset(now)
         if self.held_until and now >= self.held_until:
             self.reset(now)
+        if self.calibration_start is not None and frame is not None:
+            # A camera read may have completed while the centering IPC was in flight.
+            if frame.capture_t <= self.calibration_start[1]:
+                return
         # A voice drag owns the left button until release or loss.
         if frame is None and self.voice_only:
             if p._prepare(center, info):
@@ -94,6 +116,9 @@ class UnifiedControl:
                     p._move(p.pointer.xy)
         else:
             p.step(frame, center=center, info=info)
+        if self.calibration_start is not None:
+            self.since = now
+            return self._calibration_progress(now)
         if p is self.hand and self.hand.wheel != "NEUTRAL" and not self.held_until:
             # Finger scrolling owns the wheel but is still valid tracking.
             self.anchor = self.stationary = None
@@ -145,7 +170,12 @@ class UnifiedControl:
 
     def command(self, command, start, now):
         # Only the native keyboard gate may change the session state.
-        if command not in POINTER_COMMANDS or not self.armed:
+        if command not in POINTER_COMMANDS:
+            return
+        calibrating = command == "calibrate"
+        if not self.armed:
+            if calibrating:
+                self.message = "Paused · Ctrl+Shift+G to arm"
             return
         anchor, self.anchor = self.anchor, None
         stationary, self.stationary = self.stationary, None
@@ -157,9 +187,10 @@ class UnifiedControl:
             self.hand.stop_scroll()
             self.scroll_until = 0
             return
-        if not self.epoch or not (self.epoch & 1) or start < max(self.armed_since, self.voice_since):
-            return
-        if not 0 <= now - start <= 5000:
+        if (not self.epoch or not (self.epoch & 1) or start < max(self.armed_since, self.voice_since)
+                or not 0 <= now - start <= 5000):
+            if calibrating:
+                self.message = "Repeat calibrate"
             return
         if command in ("head mode", "hand mode"):
             if self.voice_only:
@@ -174,20 +205,31 @@ class UnifiedControl:
         if self.hand.down or self.held_until:
             self.message = "Release the button first"
             return
-        if self.mode == "hand" and (self.hand.pointer.button or self.hand.pointer.action):
-            return
         if command in ("center", "calibrate"):
-            if self.voice_only and command == "calibrate":
-                self.message = "Voice needs no calibration"
+            if self.voice_only and calibrating:
+                self.message = "Voice only · Camera off"
                 return
+            p = self.pointer
+            info = p.health()
+            if not info["bridge_active"] or info["bridge_epoch"] != self.epoch:
+                self.message = "Session changed · Try again"
+                return
+            # Cancel an uncommitted pinch instead of letting it swallow the
+            # request. A real held button is still protected above.
             self.reset(now)
-            if command == "calibrate":
+            p._prepare(True, info)
+            if p.status != "calibrating":
+                self.message = "Session changed · Try again"
+                return
+            if calibrating:
                 if self.mode == "head":
-                    self.head.pointer.calibrated_span = None
+                    p.pointer.calibrated_span = None
                 else:
-                    self.hand.pointer.calibration = None
-            self.pointer._prepare(True)
-            self.message = "Calibrating" if command == "calibrate" else "Centered"
+                    p.pointer.calibration = None
+                self.calibration_start = now, time.perf_counter()
+            self.message = "Calibrating" if calibrating else "Centered"
+            return
+        if self.mode == "hand" and (self.hand.pointer.button or self.hand.pointer.action):
             return
         if command in ("scroll up", "scroll down"):
             if self.pointer.epoch != self.epoch:

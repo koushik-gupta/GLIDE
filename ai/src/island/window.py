@@ -155,6 +155,13 @@ def bounded(pos, width, height, area):
                   max(area.top(), min(pos.y(), area.bottom()-height+1)))
 
 
+CALIBRATION_FEEDBACK = frozenset({
+    "Calibrating", "Calibrated", "Hold still", "Show your face", "Show your hand",
+    "Paused · Ctrl+Shift+G to arm", "Voice only · Camera off", "Repeat calibrate",
+    "Session changed · Try again", "Release the button first",
+})
+
+
 class Thought(QWidget):
     """Small, input-transparent companion window. The glider never resizes."""
     def __init__(self, owner):
@@ -169,8 +176,8 @@ class Thought(QWidget):
         self.last = {}
         self.above = True
 
-    def pulse(self, text, now):
-        if now - self.last.get(text, -10.) < 4:
+    def pulse(self, text, now, *, explicit=False):
+        if not explicit and now - self.last.get(text, -10.) < 4:
             return
         self.last[text] = self.started = now
         self.text = text
@@ -213,6 +220,8 @@ class Thought(QWidget):
 
 def thought_text(old, v):
     # Only display short local labels, never search text, transcripts or replies.
+    if v.event != old.event and v.message in CALIBRATION_FEEDBACK:
+        return "Calibrating…" if v.message == "Calibrating" else v.message
     if v.activity and v.activity != old.activity:
         return v.activity
     if v.phase != old.phase and v.phase in ("review", "proposal"):
@@ -556,7 +565,7 @@ class Island(QWidget):
         if self.collapsed and self.isVisible() and self.progress == 0:
             text = thought_text(old, v)
             if text:
-                self.thought.pulse(text, now)
+                self.thought.pulse(text, now, explicit=v.event != old.event and v.message in CALIBRATION_FEEDBACK)
             if self.thought.isVisible():
                 if now - self.thought.started >= 2.1 or v.phase == "listening":
                     self.thought.hide()

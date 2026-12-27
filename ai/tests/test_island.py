@@ -616,3 +616,14 @@ def test_minimized_thought_expires_without_focus_or_resize(panel, monkeypatch):
     assert bubble.text == "Opening VS Code" and bubble.isVisible()
     panel.toggle()
     assert not bubble.isVisible()
+
+
+def test_repeat_calibration_is_visible_even_within_cooldown(panel):
+    panel.toggle()
+    settle(panel)
+    for i, message in enumerate(("Calibrating", "Calibrated", "Calibrating",
+                                 "Paused · Ctrl+Shift+G to arm"), 1):
+        panel.link.view = replace(panel.view, event=i, message=message)
+        panel.tick()
+        assert panel.thought.isVisible()
+        assert panel.thought.text.startswith(message)
