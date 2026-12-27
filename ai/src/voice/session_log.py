@@ -1,0 +1,113 @@
+"""Local assistant diagnostics. No raw room speech, audio, or screen content."""
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from queue import Full, Queue, Empty
+import re
+from threading import Event, Thread
+from time import monotonic
+import unicodedata
+from uuid import uuid4
+
+from agent_policy import SENSITIVE
+
+
+PRIVATE = re.compile(
+    r"https?://|www\.|[\\/]|@|\b(?:gsk_|sk-|ghp_|github_pat_|bearer\b)|"
+    r"\b[\w-]{28,}\b|\b(?:api[ _-]?key|secret|password|token|authorization|passphrase|"
+    r"private|credential|otp|pin|clipboard|read|watch|inspect|draft|note|save|paste|type)\b", re.I)
+
+
+def protected(text):
+    text = unicodedata.normalize("NFKC", text)
+    return bool(SENSITIVE.search(text) or PRIVATE.search(text)
+                or re.search(r"\d{5}|(?:\d[ .-]*){6}|\b(?:bank|credit|debit|account|medical|health|"
+                             r"passcode|address|phone|salary|aadhaar|passport|confidential|personal)\b", text, re.I))
+
+
+class ConversationLog:
+    """One writer. Producers never wait for disk on the desktop or audio loop."""
+    def __init__(self, folder=None):
+        if folder is None:
+            folder = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GLIDE" / "Conversations"
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.path = folder / f"glide_{stamp}_{uuid4().hex[:8]}.jsonl"
+        self.start = monotonic()
+        self.queue = Queue(maxsize=256)
+        self.closed = Event()
+        self.dropped = 0
+        self.last_state = None
+        self.next_pulse = 0
+        self.stream = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                                "w", encoding="utf-8", buffering=1)
+        self.worker = Thread(target=self._write, daemon=True, name="GLIDE session log")
+        self.worker.start()
+        self.emit("start", utc=datetime.now(timezone.utc).isoformat())
+
+    def emit(self, event, **data):
+        if self.closed.is_set():
+            return
+        try:
+            self.queue.put_nowait({"ms": round((monotonic()-self.start)*1000), "event": event, **data})
+        except Full:
+            self.dropped += 1
+
+    def conversation(self, role, text, *, source, private=False):
+        if text:
+            self.emit(role, source=source, text="[redacted]" if private or protected(text) else text[:6000])
+
+    def state(self, view, online, ui=None):
+        state = (view.phase, view.status, view.ambient, online, ui[1:] if ui else None)
+        now = monotonic()
+        if state != self.last_state or now >= self.next_pulse:
+            self.emit("state", phase=view.phase, status=view.status, listening=view.ambient,
+                      online=online, ui_delay_ms=round((now-ui[0])*1000) if ui else None,
+                      collapsed=ui[1] if ui else None, ui_phase=ui[2] if ui else None)
+            self.last_state = state
+            self.next_pulse = now + 5
+
+    def _write(self):
+        try:
+            with self.stream:
+                old = sorted((p for p in self.path.parent.glob("glide_*.jsonl")
+                              if re.fullmatch(r"glide_\d{8}_\d{6}_[0-9a-f]{8}\.jsonl", p.name)
+                              and p != self.path), reverse=True)
+                for path in old[9:]:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                size = 0
+                while True:
+                    try:
+                        item = self.queue.get(timeout=.5)
+                    except Empty:
+                        if self.closed.is_set():
+                            break
+                        continue
+                    if item is None:
+                        break
+                    line = json.dumps(item, ensure_ascii=True) + "\n"
+                    size += len(line)
+                    if size > 8 * 1024 * 1024:
+                        self.stream.write('{"event":"size_limit"}\n')
+                        print("GLIDE: Conversation log reached its size limit.")
+                        break
+                    self.stream.write(line)
+        except OSError:
+            print("GLIDE: Conversation log unavailable. Continuing without logging.")
+        finally:
+            self.closed.set()
+
+    def close(self):
+        if self.closed.is_set():
+            return
+        self.emit("end", dropped=self.dropped)
+        self.closed.set()
+        try:
+            self.queue.put_nowait(None)
+        except Full:
+            pass
+        self.worker.join(timeout=1)

@@ -20,6 +20,7 @@ class View:
     activity: str = ""
     ambient: bool = False
     hands_free: bool = False
+    mic_state: str = ""
 
     @property
     def identity(self):
@@ -53,13 +54,15 @@ def snapshot(dialogue, control, ready, level, event):
     return View(phase, detail, control.mode, status, control.message, ready,
                 dialogue.request is not None, level, dialogue.expiry, event, dialogue.activity,
                 ready and dialogue.ambient_ready and not dialogue.voice_offline and
-                not (dialogue.speaker and dialogue.speaker.muted()), dialogue.hands_free)
+                dialogue.mic_state in ("", "ready", "speech") and
+                not (dialogue.speaker and dialogue.speaker.muted()), dialogue.hands_free, dialogue.mic_state)
 
 
 class Link:
     """Drop old frames. Never replay a key intended for another review."""
     def __init__(self):
         self.view = View()
+        self.ui_pulse = None
         self.stop = Event()
         self.done = Event()
         self.actions = Queue(maxsize=4)

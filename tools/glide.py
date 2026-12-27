@@ -31,6 +31,7 @@ from island.state import snapshot
 from tracker import FrameStatus, HybridTracker, TrackerFrame
 from unified_control import UnifiedControl
 from voice.preview import listen
+from voice.session_log import ConversationLog, protected
 from voice.schemas import now_monotonic_ms as clock
 
 TITLE = "GLIDE | Desktop"
@@ -38,6 +39,13 @@ TITLE = "GLIDE | Desktop"
 
 class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
+        self.log = None
+        self.capture_ticket = None
+        self.private_turn = False
+        self.mic_state = ""
+        self.capture_deadline = 0
+        self.displayed = None
+        self.dismiss_at = 0
         self.last_answer = None
         self.history = ()
         self.current_question = ""
@@ -90,6 +98,31 @@ class Dialogue:
                           and control.pointer.epoch == control.epoch
                           and control.since <= self.sent_at)))
 
+    def record_input(self, text, source):
+        self.private_turn = protected(text)
+        self.displayed = None
+        if self.log:
+            self.log.conversation("user", text, source=source, private=self.private_turn)
+
+    def record_reply(self, source, private=False):
+        if self.log:
+            self.log.conversation("assistant", self.text, source=source,
+                                  private=private or self.private_turn)
+
+    def settle_display(self, now):
+        # A completed turn is transient. Never expire a live review or proposal.
+        if (self.draft or self.proposal or self.task or self.running or self.future
+                or self.waiting or self.voice_offline or self.text == self.welcome
+                or (self.speaker and self.speaker.muted())):
+            self.displayed = None
+            return
+        if self.text != self.displayed:
+            self.displayed = self.text
+            self.dismiss_at = now + min(90000, max(7000, len(self.text) * 55))
+        elif now >= self.dismiss_at:
+            self.text = self.welcome
+            self.displayed = None
+
     def ambient(self, turn, control, media, now):
         """Only finalized local requests may enter the existing session and approval flow."""
         session = self._session(control)
@@ -100,6 +133,7 @@ class Dialogue:
                 or turn.start < max(control.armed_since, control.voice_since)
                 or not 0 <= now - turn.end <= 2400):
             return False
+        self.record_input(turn.text, "hands_free")
         if turn.command:
             if turn.command in MEDIA:
                 control.message = media.submit(turn.command, control, turn.start, now)
@@ -145,8 +179,10 @@ class Dialogue:
                 return
             self.session = self._session(control)
             self.waiting = True
+            self.capture_deadline = clock() + 25000
             self.transcribing = False
             self.text = "Preparing microphone..."
+            self.request.ticket = self.capture_ticket = uuid.uuid4().hex
             self.request.set()
 
     def typed(self, text, control):
@@ -158,6 +194,7 @@ class Dialogue:
         if self.speaker and self.speaker.busy.is_set():
             return
         self.session = self._session(control)
+        self.record_input(text, "typed")
         self.review(text, control)
 
     def interrupt(self):
@@ -170,6 +207,7 @@ class Dialogue:
         if self.future:
             self.future.cancel()
         if self.request:
+            self.request.ticket = self.capture_ticket = None
             self.request.clear()
         self.future = self.task = self.session = self.workflow = None
         self.planning = False
@@ -230,9 +268,11 @@ class Dialogue:
     def _finish_tool(self, message):
         private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "answer", "files")
         self.running = False
+        self.follow_session = self.session
         self.session = self.workflow = self.task = None
         self.activity = self.proposal = ""
         self.text = message
+        self.record_reply("tool", private)
         if self.speaker and not private:
             self.speaker.say(message)
 
@@ -254,6 +294,8 @@ class Dialogue:
                 return
             self.running = False
             verified = type(result) is Outcome and result.verified is True
+            if self.log:
+                self.log.emit("tool_end", step=self.index + 1, verified=verified)
             message = result.message if type(result) is Outcome else str(result)
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
@@ -290,6 +332,8 @@ class Dialogue:
                     and clock() < self.deadline and self._authorized(control, session))
 
         task.validate()
+        if self.log:
+            self.log.emit("tool_start", tool=task.tool, step=self.index + 1)
         self.running = self.runner.submit(task, authorized)
         if not self.running:
             self._finish_tool("Another tool is still busy. No further steps started.")
@@ -344,6 +388,7 @@ class Dialogue:
             if self.session and not self._authorized(control, self.session):
                 return
             self.text = social
+            self.record_reply("local")
             self.follow_session = self.session
             if self.speaker:
                 self.speaker.say(social)
@@ -384,6 +429,7 @@ class Dialogue:
                     self.history = ()
                 if not self.history and FOLLOW.fullmatch(text.strip()):
                     self.text = "Which topic should I explain?"
+                    self.record_reply("local")
                     self.follow_session = self.session
                     if self.speaker:
                         self.speaker.say(self.text)
@@ -394,6 +440,7 @@ class Dialogue:
                 self.text = "Session changed. No request sent."
                 return
         self.history = ()
+        self.private_turn = True
         self.draft = text.strip()
         self.expiry = clock() + 30000
         self.text = ("ENTER sends text to Groq. X discards.\n" + self.draft
@@ -403,6 +450,8 @@ class Dialogue:
 
     def _ask(self, question, now, *, automatic=False):
         self.answer_only = automatic
+        if self.log:
+            self.log.emit("question_start", automatic=automatic, context=len(self.history))
         self.current_question = question if automatic else ""
         self.sent_at = now
         fast = route(question) == "fast"
@@ -423,6 +472,11 @@ class Dialogue:
         if self.task or self.running:
             return self._update_tool(key, control, now)
         cancel = key in (88, 120)
+        if self.waiting and (cancel or now >= self.capture_deadline):
+            self.interrupt()
+            if self.log:
+                self.log.emit("capture_cancelled", timeout=not cancel)
+            return "Listening cancelled." if cancel else "Microphone timed out. Try again."
         if self.session and (self.session != self._session(control) or control.hand.down
                              or control.held_until or control.scroll_until):
             self.session = None
@@ -513,6 +567,7 @@ class Dialogue:
                         self.text = "Session changed or tracking unavailable. No action taken."
                 else:
                     self.text = reply.text
+                    self.record_reply("cloud", private=not self.answer_only)
                     if self.session and self.session == self._session(control):
                         self.last_answer = (self.session, now + 120000, reply.text)
                         self.follow_session = self.session
@@ -523,6 +578,8 @@ class Dialogue:
                         self.speaker.say(self.text)
             except (AssistantError, Refused) as error:
                 self.text = str(error)
+                if self.log:
+                    self.log.emit("request_failed", error=type(error).__name__)
             self.current_question = ""
             if not planning:
                 print("GLIDE:", self.text)
@@ -599,6 +656,14 @@ def run(args, link=None):
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
+        log = args.session_log = None
+        if args.assistant and not getattr(args, "no_conversation_log", False):
+            try:
+                log = args.session_log = ConversationLog()
+                stack.callback(log.close)
+                print(f"GLIDE: Local conversation log {log.path} (--no-conversation-log to disable)")
+            except OSError:
+                print("GLIDE: Cannot open local conversation log. Continuing without logging.")
         camera = None
         if not args.voice_only:
             camera = CameraFeed(args.camera, args.mode)
@@ -626,7 +691,7 @@ def run(args, link=None):
         stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         media = Media()
         stack.callback(media.close)
-        args.speaker = Speaker() if args.question and not args.no_speech else None
+        args.speaker = Speaker(log) if args.question and not args.no_speech else None
         if args.speaker:
             stack.callback(args.speaker.close)
         runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
@@ -635,6 +700,7 @@ def run(args, link=None):
             runner.start_discovery()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
+        dialogue.log = log
         dialogue.review_questions = getattr(args, "review_questions", False)
         dialogue.hands_free = args.hands_free
         if args.hands_free:
@@ -699,8 +765,13 @@ def run(args, link=None):
                     break
                 if offline and kind not in ("ready", "offline", "error"):
                     continue
+                if kind in ("listening", "transcribing", "draft") and (
+                        not dialogue.waiting or not data or data[-1] != dialogue.capture_ticket):
+                    continue
                 if kind in ("result", "onset", "wake") and args.speaker and args.speaker.muted():
                     continue
+                if log and kind in ("ready", "notice", "offline", "onset", "wake", "transcribing"):
+                    log.emit(kind)
                 if kind in ("ready", "notice"):
                     event += 1
                 if kind == "level":
@@ -726,7 +797,14 @@ def run(args, link=None):
                     control.audio_gap(clock())
                     control.message = data[0]
                 elif kind == "turn":
-                    if dialogue.ambient(data[0], control, media, clock()):
+                    now = clock()
+                    handled = dialogue.ambient(data[0], control, media, now)
+                    if log:
+                        log.emit("dispatch", handled=bool(handled), age_ms=now-data[0].end,
+                                 active=control.assistant_active, ready=dialogue.ambient_ready,
+                                 stale=data[0].start < max(control.armed_since, control.voice_since),
+                                 command=data[0].command)
+                    if handled:
                         args.follow_until = clock() + 12000
                         key = -1
                         event += 1
@@ -738,7 +816,10 @@ def run(args, link=None):
                     dialogue.transcribing = True
                     dialogue.text = "Transcribing..."
                 elif kind == "draft" and dialogue.waiting:
+                    if key in (88, 120) or clock() >= dialogue.capture_deadline:
+                        continue
                     key = -1
+                    dialogue.record_input(data[0], "explicit")
                     dialogue.review(data[0], control, media)
                     event += 1
                 elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
@@ -762,6 +843,8 @@ def run(args, link=None):
                     if dialogue.proposal and decision.command:
                         dialogue.interrupt()
                         dialogue.text = "Proposal cancelled by a local command."
+                    if log:
+                        log.emit("local_command", command=decision.command, reason=decision.reason)
                     control.message = decision.command or "Ignored: " + decision.reason
                     if decision.candidate == "calibrate" and not decision.command:
                         if decision.reason == "duplicate":
@@ -785,9 +868,15 @@ def run(args, link=None):
                 event += 1
             if (ready or offline) and key in (65, 97):
                 dialogue.begin(control)
-            if link:
-                link.view = snapshot(dialogue, control, ready or offline, level, event)
-                continue
+            dialogue.mic_state = getattr(args, "mic_state", "")
+            dialogue.settle_display(clock())
+            if link or log:
+                view = snapshot(dialogue, control, ready or offline, level, event)
+                if log:
+                    log.state(view, ready and not offline, link.ui_pulse if link else None)
+                if link:
+                    link.view = view
+                    continue
             status = "voice hold" if control.held_until else control.pointer.status
             if control.scroll_until:
                 status = "voice scroll up" if control.direction > 0 else "voice scroll down"
@@ -814,6 +903,7 @@ if __name__ == "__main__":
     parser.add_argument("--enable-cursor", action="store_true", required=True,
                         help="Enable real movement, pinch buttons and local voice actions")
     parser.add_argument("--voice-only", action="store_true", help="Skip the camera and use voice without tracking")
+    parser.add_argument("--no-conversation-log", action="store_true", help="Disable local assistant transcripts and diagnostics")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")

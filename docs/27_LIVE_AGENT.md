@@ -49,6 +49,16 @@ Greetings and common social replies work locally. For related ordinary questions
 - Physical mouse activity stops cursor injection and invalidates pending work. New app and media requests remain available. Ctrl+Shift+G restores cursor control after mouse takeover. From active cursor control, Ctrl+Shift+G pauses both input and ambient recognition. The local microphone stream stays open during pause. Ctrl+Shift+Q exits and closes it. A reconnect or watchdog pause never automatically rearms.
 - Test on your own headset before relying on hands-free actions. With a harmless window focused, try “I told him to open Calculator”, “Do not click here”, “Open Calculator”, and “Check system status”. Only the final two should act. Verify a physical mouse movement cancels pending work and voice cannot approve a proposal.
 
+## Diagnosing a quiet assistant
+
+During this debugging period, each launch with --assistant creates a local JSONL file in %LOCALAPPDATA%\GLIDE\Conversations. Add --no-conversation-log to disable it. The terminal prints the path. The newest ten sessions are retained, up to 8 MiB each. Files are plain text. Review them before sharing. Filters can miss private information.
+
+The log includes accepted assistant transcripts, typed requests, replies, tool outcomes and timing. Recognized sensitive fields and private tool results are redacted. Audio, camera frames, screen captures and words from rejected ambient speech are excluded. For a failing session check the last playback_start and playback_end, mic state and peak signal, decode_end reason, dispatch, and the state record with ui_delay_ms. The mic and panel report at least every five seconds while running. A zero peak over multiple ready intervals suggests a silent input device. A growing UI delay means the panel stopped polling the desktop worker.
+
+Windows speech runs in a separate process. Press X on the focused panel to stop playback. Replies longer than 540 characters get a shorter spoken preview. Playback failures or timeouts switch that session to on-screen replies while keeping microphone input available. An unanswered explicit microphone request times out after 25 seconds. Completed replies return to idle after a reading interval. Review and approval prompts keep their own timeouts.
+
+To test, ask “What is Python?”, wait for listening, say “Okay, now open Notepad”, then ask “What is the capital of India?” Keep the panel expanded for one run. If speech stops, wait five seconds before closing GLIDE so the log can capture the last state. Compare with --no-speech to isolate playback.
+
 ## Try these commands
 
 | Request | Result or safety check |

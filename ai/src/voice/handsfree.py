@@ -67,6 +67,11 @@ def addressed(raw, followup=False):
         if not followup and text.lower() in {"thank you", "thanks", "bye", "goodbye"}:
             return ""
         return text
+    # Short conversational bridges after a completed turn, never a new
+    # authorization for an unqualified click, approval or destructive command.
+    if followup:
+        text = re.sub(r"^(?:okay|ok|alright|now|next|thanks)[, ]+(?:now )?(?=open |launch |"
+                      r"search |what |who |how |why |explain |tell me |can you )", "", text, flags=re.I)
     named = re.match(r"^(?:hey |okay |ok )?glide\b[, ]*", text, re.I)
     if named:
         text = text[named.end():]
@@ -107,8 +112,10 @@ class TurnFilter:
     def __init__(self):
         self.previous = None
         self.last_end = -1
+        self.reason = ""
 
     def accept(self, result, start, end, followup=False):
+        self.reason = "duration_or_overlap"
         m = result.metrics
         # A short "hi" may span only three 32 ms blocks. Never lower the
         # duration floor for desktop commands or cloud-bound transcripts.
@@ -117,15 +124,20 @@ class TurnFilter:
         self.last_end = end
         if not (0 <= result.t_stt_complete_monotonic_ms-end <= 2200
                 and -.72 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .4):
+            self.reason = "late" if result.t_stt_complete_monotonic_ms-end > 2200 else "confidence"
             return None
         text = addressed(result.transcript_raw, followup)
         if not text or (end-start < 128 and not small_talk(text)):
+            self.reason = "not_addressed" if not text else "too_short"
             return None
         command = interpret(text)
         if command in DANGEROUS and (m.avg_logprob < -.5 or m.no_speech_prob >= .2):
+            self.reason = "pointer_confidence"
             return None
         identity = command or text.casefold()
         if self.previous and self.previous[0] == identity and start-self.previous[1] < 750:
+            self.reason = "duplicate"
             return None
+        self.reason = "accepted"
         self.previous = identity, end
         return Turn(text, start, end, command)

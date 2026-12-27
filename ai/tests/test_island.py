@@ -627,3 +627,22 @@ def test_repeat_calibration_is_visible_even_within_cooldown(panel):
         panel.tick()
         assert panel.thought.isVisible()
         assert panel.thought.text.startswith(message)
+
+
+def test_expanded_panel_after_voice_and_task(panel):
+    for detail in ("A spoken answer", "Notepad opened"):
+        for phase in ("thinking", "speaking", "reply", "idle"):
+            panel.link.view = View(phase, detail, ready=True, assistant=True,
+                                   hands_free=True, ambient=phase in ("reply", "idle"),
+                                   mic_state="ready")
+            panel.tick()
+            panel.grab()
+            assert panel.link.ui_pulse[1:] == (False, phase)
+            assert panel.edit.isVisible() == (phase in ("reply", "idle"))
+            if phase == "reply":
+                assert panel.readout.toPlainText() == detail
+            if phase == "idle":
+                assert not panel.readout.isVisible()
+    panel.edit.setText("Next question")
+    panel.submit()
+    assert panel.link.read() == (0, "Next question")

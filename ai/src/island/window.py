@@ -562,6 +562,7 @@ class Island(QWidget):
         self.view = v
         now = monotonic()
         self.t = now * .86
+        self.link.ui_pulse = (now, self.collapsed, v.phase)
         if self.collapsed and self.isVisible() and self.progress == 0:
             text = thought_text(old, v)
             if text:
@@ -583,8 +584,11 @@ class Island(QWidget):
             if old.phase != v.phase and v.phase not in ("starting", "idle"):
                 self.record(v.phase.capitalize())
             self.sync()
-        if not self.collapsed and self.backdrop.material == "liquid":
+        if (not self.collapsed and self.backdrop.material == "liquid"
+                and now >= getattr(self, "next_sample", 0)):
+            # Limit desktop capture independently of animation and input polling.
             self.place_glass()
+            self.next_sample = monotonic() + .09
         self.update()
 
     def mousePressEvent(self, event):
@@ -730,7 +734,17 @@ class Island(QWidget):
             p.setBrush(QColor(tint))
             p.drawEllipse(QPointF(98, 33), 3, 3)
             state = v.mode.title()+" · "+v.status.capitalize()
-            if phase == "idle" and self.until > monotonic() and self.last_event:
+            if phase in ("idle", "reply") and v.hands_free:
+                if v.ambient:
+                    state = "Listening · Ask another" if phase == "reply" else "Listening locally"
+                    if v.mic_state == "speech":
+                        state = "Listening…"
+                elif v.mic_state in ("quiet_wait", "decoding", "playback"):
+                    state = {"quiet_wait": "Waiting for quiet", "decoding": "Recognizing…",
+                             "playback": "Finishing speech…"}[v.mic_state]
+                else:
+                    state = "Voice paused or unavailable"
+            elif phase == "idle" and self.until > monotonic() and self.last_event:
                 state = self.last_event
             label(p, state, 110, 33, 177 if self.preview else 253, 12, MUTED)
         if self.preview:
@@ -752,7 +766,7 @@ class Island(QWidget):
                      "listening": "Listening…", "thinking": "Thinking…"}[phase]
             prompt = "Say “Hey Glide” or press A to talk" if v.assistant else "Local commands are available"
             if v.hands_free:
-                prompt = "Listening locally · Just ask" if v.ambient else "Voice paused or unavailable"
+                prompt = "Listening locally · Just ask" if v.ambient else state
             sub = {"starting": "Starting local voice recognition",
                    "idle": "Press A to simulate voice or type below" if self.preview else prompt,
                    "listening": v.detail, "thinking": v.activity or "Waiting for your assistant"}[phase]
