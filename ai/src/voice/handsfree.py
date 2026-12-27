@@ -6,7 +6,7 @@ import numpy as np
 
 from .audio.vad import VadFrameAssessment
 from .commands import interpret
-from .questions import FOLLOW, QUESTION, small_talk
+from .questions import FOLLOW, QUESTION, ordinary_question, small_talk
 
 SILENT = VadFrameAssessment(0., False, False, False, 0, 0.)
 
@@ -108,13 +108,28 @@ def addressed(raw, followup=False):
     return ""
 
 
+def retry_candidate(result, start, end, followup):
+    """A second local pass is only for plausible addressed non-action turns."""
+    m = result.metrics
+    if not (128 <= end-start <= 7600 and 0 <= result.t_stt_complete_monotonic_ms-end <= 1300
+            and .4 <= m.no_speech_prob <= .65 and -.45 <= m.avg_logprob <= 0):
+        return ""
+    text = addressed(result.transcript_raw, followup)
+    if not text or interpret(text) or DIRECT.match(text):
+        return ""
+    if small_talk(text) or ordinary_question(text) or re.fullmatch(
+            r"(?:what is|what's|what changed) on (?:my |the )?(?:main |second )?screen", text, re.I):
+        return text
+    return ""
+
+
 class TurnFilter:
     def __init__(self):
         self.previous = None
         self.last_end = -1
         self.reason = ""
 
-    def accept(self, result, start, end, followup=False):
+    def accept(self, result, start, end, followup=False, *, second=None):
         self.reason = "duration_or_overlap"
         m = result.metrics
         # A short "hi" may span only three 32 ms blocks. Never lower the
@@ -122,11 +137,21 @@ class TurnFilter:
         if start < self.last_end or not 96 <= end-start <= 7600:
             return None
         self.last_end = end
-        if not (0 <= result.t_stt_complete_monotonic_ms-end <= 2200
+        if second is not None:
+            original = retry_candidate(result, start, end, followup)
+            other = second.metrics
+            if not (original and addressed(second.transcript_raw, followup).casefold() == original.casefold()
+                    and 0 <= second.t_stt_complete_monotonic_ms-end <= 2200
+                    and -.45 <= other.avg_logprob <= 0 and 0 <= other.no_speech_prob <= .65):
+                self.reason = "retry_unconfirmed"
+                return None
+            text = original
+        elif not (0 <= result.t_stt_complete_monotonic_ms-end <= 2200
                 and -.72 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .4):
             self.reason = "late" if result.t_stt_complete_monotonic_ms-end > 2200 else "confidence"
             return None
-        text = addressed(result.transcript_raw, followup)
+        else:
+            text = addressed(result.transcript_raw, followup)
         if not text or (end-start < 128 and not small_talk(text)):
             self.reason = "not_addressed" if not text else "too_short"
             return None
@@ -138,6 +163,6 @@ class TurnFilter:
         if self.previous and self.previous[0] == identity and start-self.previous[1] < 750:
             self.reason = "duplicate"
             return None
-        self.reason = "accepted"
+        self.reason = "accepted" if second is None else "confirmed_question"
         self.previous = identity, end
         return Turn(text, start, end, command)

@@ -227,7 +227,7 @@ def thought_text(old, v):
     if v.phase != old.phase and v.phase in ("review", "proposal"):
         return "Review request" if v.phase == "review" else "Confirm action"
     if v.event != old.event:
-        label = {"centered": "Centered", "calibrating": "Calibrating…",
+        label = {"please repeat": "Please repeat", "centered": "Centered", "calibrating": "Calibrating…",
                  "scroll up": "Scrolling up", "scroll down": "Scrolling down",
                  "stop scrolling": "Scrolling stopped", "contacting windows media": "Media control",
                  "release the button first": "Release the button first"}.get(v.message.lower())
@@ -737,6 +737,8 @@ class Island(QWidget):
             if phase in ("idle", "reply") and v.hands_free:
                 if v.ambient:
                     state = "Listening · Ask another" if phase == "reply" else "Listening locally"
+                    if self.until > monotonic() and self.last_event == "Please repeat":
+                        state = "Please repeat · Listening"
                     if v.mic_state == "speech":
                         state = "Listening…"
                 elif v.mic_state in ("quiet_wait", "decoding", "playback"):

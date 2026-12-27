@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
+import re
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
@@ -399,6 +400,19 @@ class Dialogue:
                 self.speaker.say(social)
             return
         if self.runner and text.strip():
+            # A near match to a private screen read must never fall through to cloud chat.
+            inspection = re.fullmatch(
+                r"(?:check|find|explain) (?:the )?(?:errors?|alerts?) (?:in|on) (?:the )?(.+)",
+                " ".join(text.lower().split()).rstrip("?!."))
+            if inspection:
+                if inspection[1] not in ("notepad", "note pad"):
+                    self.text = "I couldn't identify the window. Try ‘Check Notepad for errors’."
+                    self.follow_session = self.session
+                    self.record_reply("local")
+                    if self.speaker:
+                        self.speaker.say(self.text)
+                    return
+                text = "Check Notepad for errors"
             try:
                 intent = normalize_request(text).lower()
                 if intent in ("save last answer", "save the last answer", "check last python answer"):
@@ -445,6 +459,10 @@ class Dialogue:
                 self.text = "Session changed. No request sent."
                 return
         self.history = ()
+        if self.log:
+            reason = ("planner" if self.planning else "manual_mode" if self.review_questions else
+                      "no_session" if not self.session else "sensitive" if self.private_turn else "ambiguous")
+            self.log.emit("review_required", reason=reason)
         self.private_turn = True
         self.draft = text.strip()
         self.expiry = clock() + 30000
@@ -801,6 +819,9 @@ def run(args, link=None):
                         offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")
                     control.audio_gap(clock())
                     control.message = data[0]
+                elif kind == "unclear" and dialogue.ambient_ready:
+                    control.message = "Please repeat"
+                    event += 1
                 elif kind == "turn":
                     now = clock()
                     handled = dialogue.ambient(data[0], control, media, now)

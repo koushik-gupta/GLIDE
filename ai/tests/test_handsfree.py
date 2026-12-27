@@ -323,3 +323,35 @@ def test_three_frame_hi_is_local_only():
         assert not TurnFilter().accept(result(raw), 900, 996)
     assert not addressed("Thank you.")
     assert addressed("Thank you.", followup=True)
+
+
+@pytest.mark.parametrize("confidence,silence", [(-.254,.503),(-.323,.641),(-.238,.464)])
+def test_borderline_question_needs_two_matching_decodes(confidence, silence):
+    raw = result("What is recursion?", confidence=confidence, silence=silence)
+    assert TurnFilter().accept(raw, 300, 1000) is None
+    assert TurnFilter().accept(raw, 300, 1000, second=result("Open Notepad")) is None
+    assert TurnFilter().accept(raw, 300, 1000, second=result("What is recursion", 3900)) is None
+    accepted = TurnFilter().accept(raw, 300, 1000, second=result("What is recursion.", 1800, -.31, .51))
+    assert accepted.text == "What is recursion" and not accepted.command
+
+
+@pytest.mark.parametrize("text", ["Open Notepad", "Click here", "Scroll down", "Check Notepad for errors",
+                                  "What is my password", "I said what is recursion"])
+def test_retry_never_relaxes_action_thresholds(text):
+    raw = result(text, silence=.53)
+    assert not preview.retry_candidate(raw, 300, 1000, False)
+    assert not TurnFilter().accept(raw, 300, 1000, second=raw)
+
+
+def test_retry_trims_only_tail_and_limits_gain():
+    original = np.full(16000, .01, dtype=np.float32)
+    wave = preview.retry_audio(original)
+    assert wave.size == 12416 and np.allclose(wave, .04) and np.allclose(original, .01)
+
+
+def test_uncertain_window_stays_local():
+    d, c = session()
+    assert d.ambient(Turn("Check the errors in an unknown app",300,700,""),c,Mock(),1300)
+    assert not d.draft and not d.task and not d.future
+    assert "identify the window" in d.text
+    d.pool.submit.assert_not_called()

@@ -12,7 +12,7 @@ import numpy as np
 from .audio.capture import AudioCapture, AudioCaptureConfig
 from .audio.utterance_manager import UtteranceConfig, UtteranceManager
 from .audio.vad import SileroVadDetector
-from .handsfree import QuietGate, TurnFilter
+from .handsfree import QuietGate, TurnFilter, retry_candidate
 from .commands import COMMANDS, CommandFilter, Decision
 from .recognition import FasterWhisperSttProvider, SttConfig
 from .recognition.vosk_stt import VoskProvider
@@ -61,6 +61,14 @@ class Trial:
                 p95_latency_ms=round(float(np.percentile(latencies, 95)), 1) if latencies else None,
                 median_inference_ms=median(inference) if inference else None)
         return report
+
+
+def retry_audio(samples):
+    # The segmenter already observed at least 352 ms of trailing silence.
+    # Retain the beginning and at least 128 ms of the tail. Limit gain to 4x.
+    wave = samples[:-3584] if samples.size > 8192 else samples
+    peak = float(np.max(np.abs(wave)))
+    return wave * min(4., .8 / max(peak, .001))
 
 
 def listen(args, stop, events):
@@ -154,14 +162,27 @@ def _listen_once(args, stop, events, recovering=False):
                     if log:
                         log.emit("decode_end", reason="superseded")
                     return
-                turn = turn_filter.accept(result, start, end, start < args.follow_until)
+                followup = start < args.follow_until
+                second = None
+                if retry_candidate(result, start, end, followup):
+                    wave = retry_audio(clip.audio_samples)
+                    second = whisper.transcribe(wave, round(wave.size / 16))
+                    if ticket != generation or not args.ambient_enabled.is_set() or stop.is_set():
+                        if log:
+                            log.emit("decode_end", reason="superseded")
+                        return
+                turn = turn_filter.accept(result, start, end, followup, second=second)
                 if log:
                     log.emit("decode_end", reason=turn_filter.reason,
-                             elapsed_ms=int(result.t_stt_complete_monotonic_ms-end),
+                             elapsed_ms=int((second or result).t_stt_complete_monotonic_ms-end),
+                             retry_silence=round(float(second.metrics.no_speech_prob), 3) if second else None,
                              logprob=round(float(result.metrics.avg_logprob), 3),
                              silence=round(float(result.metrics.no_speech_prob), 3))
                 if turn:
                     send("turn", turn)
+                elif turn_filter.reason in ("confidence", "late", "retry_unconfirmed") and (
+                        followup or retry_candidate(result, start, end, followup)):
+                    send("unclear")
 
             def transcribe_question(clip, ticket):
                 nonlocal whisper
