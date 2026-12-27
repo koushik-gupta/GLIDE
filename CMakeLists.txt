@@ -80,3 +80,10 @@ install(TARGETS gestureflow_core
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib
 )
+
+if(WIN32 AND MSVC)
+    add_executable(glide_perception core/src/perception.cpp)
+    target_link_libraries(glide_perception PRIVATE windowsapp d3d11 ole32 oleaut32 uiautomationcore)
+    add_executable(glide_browser browser/relay.cpp)
+    target_link_libraries(glide_browser PRIVATE advapi32)
+endif()
