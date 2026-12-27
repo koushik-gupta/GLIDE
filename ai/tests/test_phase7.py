@@ -127,7 +127,8 @@ def test_no_process_after_cancel_or_unknown_tool(monkeypatch):
     launch.assert_not_called()
 
 
-@pytest.mark.parametrize("bad", [b'{}\n', b'x'*270000, b'{"id":1,"id":1}\n', b''])
+@pytest.mark.parametrize("bad", [b'{}\n', b'x'*270000, b'{"id":1,"id":1}\n', b''],
+                         ids=["missing", "oversized", "duplicate", "eof"])
 def test_malformed_stdio(bad):
     proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(bad))
     with pytest.raises(ValueError):
