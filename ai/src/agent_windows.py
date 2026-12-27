@@ -1,0 +1,171 @@
+"""Windows adapters. The only launch arguments are generated here."""
+import ctypes
+import os
+from pathlib import Path
+import subprocess
+from time import sleep
+from uuid import UUID
+
+from agent_policy import APPS, FOLDERS, Plan, Refused, BLOCKED
+
+# Known folders allow redirection to a different local disk without accepting
+# a spoken path. Never pass a folder to a shell or interpret it as a command.
+FOLDER_IDS = {
+    "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "pictures": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+    "music": "4BD8D571-6D19-48D3-BE97-422220080E43",
+    "videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
+    "programs": "905E63B6-C1BF-494E-B29C-65B732D3D21A",
+    "programs86": "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E",
+    "local": "F1B32785-6FBA-4FCF-9D55-7B8E7F157091",
+}
+INSTALL = {"chrome": "Google/Chrome/Application/chrome.exe",
+           "edge": "Microsoft/Edge/Application/msedge.exe",
+           "firefox": "Mozilla Firefox/firefox.exe",
+           "code": "Microsoft VS Code/Code.exe"}
+
+
+def known(name):
+    guid = (ctypes.c_ubyte * 16).from_buffer_copy(UUID(FOLDER_IDS[name]).bytes_le)
+    ptr = ctypes.c_wchar_p()
+    try:
+        # KF_FLAG_DONT_VERIFY: reject network locations before checking existence.
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0x4000, None,
+                                                       ctypes.byref(ptr))
+        if hr or not ptr.value:
+            raise OSError("Folder unavailable")
+        path = Path(ptr.value)
+        if (not path.is_absolute() or len(path.drive) != 2
+                or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3):
+            raise OSError("Local fixed drive required")
+        return path
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(ptr)
+
+
+def browser():
+    import winreg
+    key = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            prog = winreg.QueryValueEx(handle, "ProgId")[0].lower()
+    except OSError:
+        raise Refused("Set Edge, Chrome or Firefox as your default browser first.") from None
+    for prefix, app in (("chromehtml", "chrome"), ("msedgehtm", "edge"), ("firefoxurl", "firefox")):
+        if prog.startswith(prefix):
+            return app
+    raise Refused("Choose a supported default browser (Edge, Chrome or Firefox).")
+
+
+def executable(app):
+    import win32api
+    if app in ("notepad", "calculator"):
+        return Path(win32api.GetSystemDirectory()) / ("notepad.exe" if app == "notepad" else "calc.exe")
+    if app == "explorer":
+        return Path(win32api.GetWindowsDirectory()) / "explorer.exe"
+    for base in ("programs", "programs86"):
+        root = known(base)
+        candidate = root / INSTALL[app]
+        if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
+            return candidate
+    raise Refused(f"I couldn't find a system installation of {APPS[app]}.")
+
+
+def find_window(app, exe):
+    import psutil
+    import win32gui
+    import win32process
+
+    windows = []
+    packages = {"notepad": ("Microsoft.WindowsNotepad_", "notepad.exe"),
+                "calculator": ("Microsoft.WindowsCalculator_", "calculatorapp.exe")}
+    package_root = known("programs") / "WindowsApps" if app in packages else None
+
+    def visit(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd) or not win32gui.GetWindowTextLength(hwnd):
+            return
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            path = Path(psutil.Process(pid).exe())
+            packaged = (package_root and path.is_relative_to(package_root)
+                        and path.relative_to(package_root).parts[0].startswith(packages[app][0])
+                        and path.name.lower() == packages[app][1])
+            if path == exe or packaged:
+                windows.append(hwnd)
+        except (psutil.Error, OSError):
+            pass
+
+    win32gui.EnumWindows(visit, None)
+    return windows[0] if windows else None
+
+
+def focus(hwnd, valid):
+    import win32gui
+    if win32gui.IsIconic(hwnd) and valid():
+        win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if valid():
+        win32gui.SetForegroundWindow(hwnd)
+    return win32gui.GetForegroundWindow() == hwnd
+
+
+def spawn(exe, args):
+    # In particular do not forward GROQ_API_KEY, PYTHONPATH or Electron flags.
+    allowed = {"systemroot", "windir", "temp", "tmp", "userprofile", "appdata",
+               "localappdata", "programfiles", "programfiles(x86)", "programw6432",
+               "homedrive", "homepath", "username", "systemdrive", "path"}
+    env = {k: v for k, v in os.environ.items() if k.lower() in allowed}
+    return subprocess.Popen([str(exe), *args], cwd=str(exe.parent), env=env,
+                            shell=False, close_fds=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def execute(plan, valid):
+    if type(plan) is not Plan:
+        raise Refused(BLOCKED)
+    plan.validate()
+    if not valid():
+        return "Cancelled before launch."
+    web = plan.tool in ("visit", "search")
+    folder = plan.tool == "folder"
+    app = "explorer" if folder else browser() if web or plan.target == "browser" else plan.target
+    args = []
+    if web:
+        args = [plan.url]
+    elif folder:
+        path = known(plan.target)
+        if not path.is_dir():
+            return "Folder unavailable."
+        args = [str(path)]
+    try:
+        exe = executable(app)
+    except Refused:
+        # User installs may be focused but never started from a writable path.
+        if plan.tool != "focus" or app != "code":
+            raise
+        exe = known("local") / "Programs/Microsoft VS Code/Code.exe"
+    if not exe.is_absolute() or not exe.is_file():
+        return "Application unavailable."
+    if plan.tool == "focus":
+        hwnd = find_window(app, exe)
+        if not hwnd:
+            return f"No matching {APPS[app]} window found."
+        if valid() and focus(hwnd, valid):
+            return f"Switched to {APPS[app]}."
+        return "Windows did not confirm the focus change."
+    if not valid():
+        return "Cancelled before launch."
+    proc = spawn(exe, args)
+    # Some launchers forward to an existing process and immediately exit.
+    for _ in range(12):
+        if proc.poll() not in (None, 0):
+            return "Windows reported a launch error."
+        if find_window(app, exe):
+            if web:
+                return f"Sent the {'search' if plan.tool == 'search' else 'link'} to {APPS[app]}. Page loading is unverified."
+            if folder:
+                return f"Asked File Explorer to open {FOLDERS[plan.target]}."
+            return f"A {APPS[app]} window is available."
+        sleep(.1)
+    return "Launch requested. I couldn't verify a window."

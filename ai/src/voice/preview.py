@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from queue import Full
 from statistics import median
+from time import monotonic
+from threading import Event
 
 import numpy as np
 
@@ -61,12 +63,44 @@ class Trial:
 
 
 def listen(args, stop, events):
-    """Capture and segment on a worker. At most one pending decode per engine."""
+    """Desktop recovery is bounded. A broken microphone cannot kill the cursor."""
+    desktop = getattr(args, "desktop", False)
+    failures = 0
+    while not stop.is_set():
+        started = monotonic()
+        try:
+            _listen_once(args, stop, events, recovering=bool(failures))
+            return
+        except Exception as exc:
+            if stop.is_set():
+                return
+            if monotonic()-started > 60:
+                failures = 0
+            failures += 1
+            try:
+                if not desktop:
+                    events.put(("error", str(exc) or type(exc).__name__), timeout=.25)
+                    return
+                if failures > 2:
+                    events.put(("offline", "Voice offline. Restart GLIDE to retry."), timeout=.25)
+                    return
+                events.put(("offline", "Voice interrupted. Reconnecting microphone..."), timeout=.25)
+            except Full:
+                stop.set()
+                return
+            if stop.wait(.5*failures):
+                return
 
+
+def _listen_once(args, stop, events, recovering=False):
+    """A fresh stream, segmenter and decoder generation per attempt."""
+    desktop = getattr(args, "desktop", False)
+    failed = Event()
     request = getattr(args, "question", None)
 
     def send(*event):
-        events.put(event, timeout=.25)
+        if not failed.is_set() and not stop.is_set():
+            events.put(event, timeout=.25)
 
     def decode(name, provider, utterance):
         result = provider.transcribe(utterance.audio_samples, utterance.audio_duration_ms)
@@ -80,132 +114,135 @@ def listen(args, stop, events):
         decision = filters[name].check(result, start, end)
         send("result", name, start, result.transcript_raw, decision)
 
-    try:
-        with ExitStack() as stack:
-            vad = SileroVadDetector()
-            if not vad.using_onnx:
-                raise RuntimeError(vad.backend_error)
-            providers = {}
-            for name in args.engines:
-                if name == "vosk":
-                    provider = (VoskProvider(args.vosk_model, wake=True) if request is not None
-                                else VoskProvider(args.vosk_model))
-                else:
-                    provider = FasterWhisperSttProvider(SttConfig(
-                        model_name=args.model, cpu_threads=2, short_commands=True,
-                        initial_prompt="Computer voice commands. " + ". ".join(COMMANDS) + "."))
-                providers[name] = provider
-                stack.callback(provider.close)
-            if request is not None:
-                whisper = None
+    with ExitStack() as stack:
+        vad = SileroVadDetector()
+        if not vad.using_onnx:
+            raise RuntimeError(vad.backend_error)
+        providers = {}
+        for name in args.engines:
+            if name == "vosk":
+                provider = (VoskProvider(args.vosk_model, wake=True) if request is not None
+                            else VoskProvider(args.vosk_model))
+            else:
+                provider = FasterWhisperSttProvider(SttConfig(
+                    model_name=args.model, cpu_threads=2, short_commands=True,
+                    initial_prompt="Computer voice commands. " + ". ".join(COMMANDS) + "."))
+            providers[name] = provider
+            stack.callback(provider.close)
+        if request is not None:
+            whisper = None
 
-                def transcribe_question(clip):
-                    nonlocal whisper
-                    try:
-                        if whisper is None:
-                            whisper = FasterWhisperSttProvider(SttConfig(
-                                model_name=args.model, cpu_threads=2, initial_prompt=""))
-                        result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
-                        send("draft", result.transcript_raw.strip())
-                    except Exception:
-                        send("draft", "")
+            def transcribe_question(clip):
+                nonlocal whisper
+                try:
+                    if whisper is None:
+                        whisper = FasterWhisperSttProvider(SttConfig(
+                            model_name=args.model, cpu_threads=2, initial_prompt=""))
+                    result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
+                    send("draft", result.transcript_raw.strip())
+                except Exception:
+                    send("draft", "")
 
-            filters = {name: CommandFilter(name) for name in providers}
-            def close_whisper():
-                if request is not None and whisper is not None:
-                    whisper.close()
+        filters = {name: CommandFilter(name) for name in providers}
+        def close_whisper():
+            if request is not None and whisper is not None:
+                whisper.close()
 
-            stack.callback(close_whisper)
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(providers)))
-            pending = {}
-            capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6),
-                                   start_stream=False)
-            stack.callback(capture.stop)
-            if stop.is_set():
-                return
-            if not capture.start():
-                raise RuntimeError(capture.last_error[1])
+        stack.callback(close_whisper)
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(providers)))
+        pending = {}
+        capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6,
+                                                   callback_stall_ms=1500 if desktop else 500),
+                               start_stream=False)
+        stack.callback(capture.stop)
+        if stop.is_set():
+            return
+        if not capture.start():
+            raise RuntimeError(capture.last_error[1])
+        if not recovering:
             send("ready", capture.device_name)
-            segmenter = UtteranceManager(UtteranceConfig(
-                min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=5))
-            question_segmenter = UtteranceManager(UtteranceConfig(
-                min_silence_duration_ms=700, max_utterance_seconds=12))
-            question_until = 0
-            speaker = getattr(args, "speaker", None)
-            last = None
-            blocked = False
-            quiet = 0
-            while not stop.is_set():
-                for name, future in list(pending.items()):
-                    if future.done():
-                        future.result()
-                        del pending[name]
-                ok, error = capture.check_callback_health()
-                if not ok:
-                    raise RuntimeError(error)
-                frame = capture.pop_frame()
-                if frame is None:
-                    continue
-                if last and (frame.frame_index != last.frame_index + 1 or
-                             frame.captured_monotonic_ms - last.captured_monotonic_ms > 200):
-                    segmenter.reset()
-                    question_segmenter.reset()
-                    if question_until:
-                        send("draft", "")
-                        question_until = 0
-                    vad.reset_states()
-                    blocked, quiet = True, 0
-                    send("notice", "Audio gap - waiting for quiet")
-                last = frame
-                if speaker and speaker.muted(frame.captured_monotonic_ms):
-                    segmenter.reset()
-                    question_segmenter.reset()
-                    vad.reset_states()
-                    blocked, quiet = True, 0
-                    continue
-                assessment = vad.evaluate_frame(frame)
-                if frame.frame_index % 4 == 0:
-                    send("level", assessment.speech_probability)
-                if blocked:
-                    quiet = 0 if assessment.is_speech_continuing else quiet + 1
-                    blocked = quiet < 7
-                    continue
-                if request is not None and request.is_set():
-                    request.clear()
-                    segmenter.reset()
-                    question_segmenter.reset()
-                    question_until = frame.captured_monotonic_ms + 7000
-                    send("listening")
+        segmenter = UtteranceManager(UtteranceConfig(
+            min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=5))
+        question_segmenter = UtteranceManager(UtteranceConfig(
+            min_silence_duration_ms=700, max_utterance_seconds=12))
+        question_until = 0
+        speaker = getattr(args, "speaker", None)
+        last = None
+        blocked = recovering
+        quiet = 0
+        while not stop.is_set():
+            for name, future in list(pending.items()):
+                if future.done():
+                    future.result()
+                    del pending[name]
+            ok, error = capture.check_callback_health()
+            if not ok:
+                # Release held inputs before PortAudio or a slow decoder drains.
+                if desktop:
+                    failed.set()
+                    events.put(("offline", "Microphone stalled. Resetting voice..."), timeout=.25)
+                raise RuntimeError(error)
+            frame = capture.pop_frame()
+            if frame is None:
+                continue
+            if last and (frame.frame_index != last.frame_index + 1 or
+                         frame.captured_monotonic_ms - last.captured_monotonic_ms > 200):
+                segmenter.reset()
+                question_segmenter.reset()
                 if question_until:
-                    if frame.captured_monotonic_ms > question_until and not question_segmenter.in_speech:
-                        question_until = 0
-                        send("draft", "")
-                        continue
-                    _, clip = question_segmenter.process_frame(frame, assessment)
-                    if clip is not None:
-                        question_until = 0
-                        pending["question"] = pool.submit(transcribe_question, clip)
-                        blocked, quiet = True, 0
+                    send("draft", "")
+                    question_until = 0
+                vad.reset_states()
+                blocked, quiet = True, 0
+                send("notice", "Audio gap - waiting for quiet")
+            last = frame
+            if speaker and speaker.muted(frame.captured_monotonic_ms):
+                segmenter.reset()
+                question_segmenter.reset()
+                vad.reset_states()
+                blocked, quiet = True, 0
+                continue
+            assessment = vad.evaluate_frame(frame)
+            if frame.frame_index % 4 == 0:
+                send("level", assessment.speech_probability)
+            if blocked:
+                quiet = 0 if assessment.is_speech_continuing else quiet + 1
+                blocked = quiet < 7
+                if recovering and not blocked:
+                    recovering = False
+                    send("ready", capture.device_name)
+                continue
+            if request is not None and request.is_set():
+                request.clear()
+                segmenter.reset()
+                question_segmenter.reset()
+                question_until = frame.captured_monotonic_ms + 7000
+                send("listening")
+            if question_until:
+                if frame.captured_monotonic_ms > question_until and not question_segmenter.in_speech:
+                    question_until = 0
+                    send("draft", "")
                     continue
-                if "question" in pending:
-                    continue
-                onset, utterance = segmenter.process_frame(frame, assessment)
-                if onset and getattr(args, "desktop", False):
-                    send("onset", onset.t_speech_start_monotonic_ms)
-                if utterance is None:
-                    continue
-                start = utterance.t_speech_start_monotonic_ms
-                end = utterance.t_speech_end_monotonic_ms
-                if end - start > 4000:
+                _, clip = question_segmenter.process_frame(frame, assessment)
+                if clip is not None:
+                    question_until = 0
+                    pending["question"] = pool.submit(transcribe_question, clip)
                     blocked, quiet = True, 0
-                for name, provider in providers.items():
-                    if blocked or name in pending:
-                        reason = "too long" if blocked else "busy"
-                        send("result", name, start, "", Decision("", reason, 0, -1, speech_ms=end-start))
-                    else:
-                        pending[name] = pool.submit(decode, name, provider, utterance)
-    except Exception as exc:
-        try:
-            send("error", str(exc) or type(exc).__name__)
-        except Full:
-            stop.set()
+                continue
+            if "question" in pending:
+                continue
+            onset, utterance = segmenter.process_frame(frame, assessment)
+            if onset and getattr(args, "desktop", False):
+                send("onset", onset.t_speech_start_monotonic_ms)
+            if utterance is None:
+                continue
+            start = utterance.t_speech_start_monotonic_ms
+            end = utterance.t_speech_end_monotonic_ms
+            if end - start > 4000:
+                blocked, quiet = True, 0
+            for name, provider in providers.items():
+                if blocked or name in pending:
+                    reason = "too long" if blocked else "busy"
+                    send("result", name, start, "", Decision("", reason, 0, -1, speech_ms=end-start))
+                else:
+                    pending[name] = pool.submit(decode, name, provider, utterance)

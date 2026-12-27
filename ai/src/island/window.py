@@ -305,7 +305,7 @@ class Island(QWidget):
             else:
                 text = v.detail
                 if v.phase == "proposal":
-                    text = v.detail.capitalize() + "\n\nPress Y to approve or X to cancel."
+                    text = v.detail[:1].upper() + v.detail[1:] + "\n\nPress Y to approve or X to cancel."
                     if v.detail in ("click", "double click", "right click", "hold"):
                         text += " Aim first. This uses your current cursor position."
             if self.readout.toPlainText() != text:

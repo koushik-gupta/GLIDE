@@ -14,6 +14,8 @@ import uuid
 import cv2
 import numpy as np
 
+from agent_policy import plan, Refused
+from agent_runner import Runner
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
@@ -30,7 +32,13 @@ TITLE = "GLIDE | Desktop"
 
 
 class Dialogue:
-    def __init__(self, request, pool, speaker=None):
+    def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
+        self.voice_offline = False
+        self.runner = runner
+        self.cloud = cloud
+        self.stopping = stopping or Event()
+        self.task = None
+        self.running = False
         self.speaker = speaker
         self.request, self.pool = request, pool
         self.waiting = False
@@ -59,9 +67,12 @@ class Dialogue:
                           and control.since <= self.sent_at)))
 
     def begin(self, control):
+        if self.voice_offline:
+            self.text = "Microphone offline. You can still type a request."
+            return
         if self.speaker and self.speaker.muted():
             return
-        if self.request and not (self.waiting or self.future or self.draft or self.proposal):
+        if self.request and not (self.running or self.waiting or self.future or self.draft or self.proposal):
             if control.held_until or control.hand.down or control.scroll_until:
                 self.text = "Finish the drag or scroll before asking."
                 return
@@ -71,7 +82,7 @@ class Dialogue:
             self.request.set()
 
     def typed(self, text, control):
-        if not self.request or self.waiting or self.future or self.draft or self.proposal:
+        if not self.request or self.running or self.waiting or self.future or self.draft or self.proposal:
             return
         if control.hand.down or control.held_until or control.scroll_until:
             self.text = "Finish the drag or scroll before asking."
@@ -81,8 +92,80 @@ class Dialogue:
         self.session = self._session(control)
         self.review(text)
 
+    def interrupt(self):
+        if self.running:
+            self.runner.cancel()
+        if self.future:
+            self.future.cancel()
+        if self.request:
+            self.request.clear()
+        self.future = self.task = self.session = None
+        self.running = self.waiting = False
+        self.proposal = self.draft = ""
+        self.expiry = 0
+        self.text = self.welcome
+
+    def _authorized(self, control, session):
+        return bool(session and session == self.session == self._session(control)
+                    and not self.stopping.is_set() and not control.hand.down
+                    and not control.held_until and not control.scroll_until
+                    and (control.mode != "hand" or control.hand.wheel == "NEUTRAL"))
+
+    def _update_tool(self, key, control, now):
+        session = self.session
+        if key in (88, 120) or not self._authorized(control, session) or (
+                not self.running and now >= self.expiry):
+            was_running = self.running
+            self.interrupt()
+            return "Stopped waiting. A launch may have started." if was_running else "Action cancelled."
+        if self.running:
+            result = self.runner.poll()
+            if result is not None:
+                self.running = False
+                self.session = None
+                self.text = result
+                if self.speaker:
+                    self.speaker.say(result)
+            return
+        if key not in (89, 121):
+            return
+        task, self.task = self.task, None
+        self.proposal = ""
+        self.expiry = 0
+
+        def authorized():
+            if not self._authorized(control, session) or not control.client.connected:
+                return False
+            # Ask the native gate again immediately before dispatch. A physical
+            # override or emergency stop can happen between camera frames.
+            info = control.hand.health()
+            return (info["bridge_active"] and info["bridge_epoch"] == session[0]
+                    and self._authorized(control, session))
+
+        self.running = self.runner.submit(task, authorized)
+        self.text = "Working..." if self.running else "Another tool is still busy."
+
     def review(self, text):
         self.waiting = False
+        if self.runner and text.strip():
+            try:
+                task = plan(text)
+            except Refused as exc:
+                self.session = None
+                self.text = str(exc)
+                return
+            if task:
+                if not self.session:
+                    self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
+                    return
+                self.task = task
+                self.proposal = task.label
+                self.text = self.proposal + " — Y to confirm or X to cancel."
+                self.expiry = clock() + 15000
+                return
+            if not self.cloud:
+                self.text = "Local tools only. Configure Groq for general questions."
+                return
         self.draft = text.strip()
         self.expiry = clock() + 30000
         self.text = ("ENTER sends text to Groq. X discards.\n" + self.draft
@@ -92,6 +175,8 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
+        if self.task or self.running:
+            return self._update_tool(key, control, now)
         cancel = key in (88, 120)
         if self.session and (self.session != self._session(control) or control.hand.down
                              or control.held_until or control.scroll_until):
@@ -166,13 +251,14 @@ def run(args, link=None):
         raise RuntimeError("Build gestureflow_core first.")
     args.desktop = True
     args.engines = ("vosk",)
-    args.question = None
+    cloud = False
+    args.question = Event() if args.assistant else None
     if args.assistant:
         try:
             settings()
-            args.question = Event()
+            cloud = True
         except AssistantError as exc:
-            print(exc, "Continuing with local controls.")
+            print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
         camera = HybridTracker(camera_index=args.camera, enable_face=True, enable_hands=True,
                                hand_edge_padding=True, refine_landmarks=False)
@@ -201,17 +287,23 @@ def run(args, link=None):
         args.speaker = Speaker() if args.question and not args.no_speech else None
         if args.speaker:
             stack.callback(args.speaker.close)
-        dialogue = Dialogue(args.question, pool, args.speaker)
+        runner = Runner()
+        stack.callback(runner.close)
+        dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
+                            stopping=link.stop if link else stop)
         worker = Thread(target=listen, args=(args, stop, events), daemon=True)
         worker.start()
         stack.callback(worker.join, timeout=1)
         stack.callback(stop.set)
         stack.callback(control.release)
+        stack.callback(dialogue.interrupt)
         if link is None:
             cv2.namedWindow(TITLE, cv2.WINDOW_AUTOSIZE)
             stack.callback(cv2.destroyWindow, TITLE)
         level, event = 0., 0
         key, ready = -1, False
+        offline = False
+        offline_message = ""
         while proc.poll() is None and client.connected:
             if link and link.stop.is_set():
                 break
@@ -222,26 +314,18 @@ def run(args, link=None):
                     break
                 key, typed = link.read()
             control.step(frame, clock(), center=key in (67, 99))
-            if link and ready and typed:
+            if link and (ready or offline) and typed:
                 dialogue.typed(typed, control)
             if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):
                 control.message = control.hand.pointer.action.replace("_", " ")
                 event += 1
-            notice = dialogue.update(key, control, media)
-            if notice:
-                control.message = notice
-                event += 1
-            feedback = media.poll()
-            if feedback:
-                control.message = feedback
-                event += 1
-            if ready and key in (65, 97):
-                dialogue.begin(control)
             while True:
                 try:
                     kind, *data = events.get_nowait()
                 except Empty:
                     break
+                if offline and kind not in ("ready", "offline", "error"):
+                    continue
                 if kind in ("result", "onset", "wake") and args.speaker and args.speaker.muted():
                     continue
                 if kind in ("ready", "notice"):
@@ -249,18 +333,31 @@ def run(args, link=None):
                 if kind == "level":
                     level = data[0]
                 elif kind == "ready":
+                    offline = dialogue.voice_offline = False
                     ready = True
+                    if offline_message and dialogue.text == offline_message:
+                        dialogue.text = dialogue.welcome
                     control.message = "Local voice ready"
                 elif kind == "error":
                     raise RuntimeError(data[0])
-                elif kind == "notice":
+                elif kind in ("notice", "offline"):
+                    if kind == "offline":
+                        dialogue.voice_offline = True
+                        offline, ready, level = True, False, 0.
+                        event += 1
+                    key = -1
+                    if dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.future or dialogue.running:
+                        dialogue.interrupt()
+                    if offline:
+                        offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")
                     control.reset(clock())
                     control.message = data[0]
                 elif kind == "wake":
                     dialogue.begin(control)
-                elif kind == "listening":
+                elif kind == "listening" and dialogue.waiting:
                     dialogue.text = "Speak your question or command now..."
-                elif kind == "draft":
+                elif kind == "draft" and dialogue.waiting:
+                    key = -1
                     dialogue.review(data[0])
                 elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
@@ -269,8 +366,15 @@ def run(args, link=None):
                     _, start, _, decision = data
                     if decision.command and dialogue.future:
                         dialogue.session = None
+                    if (dialogue.task or dialogue.running) and decision.command:
+                        # An unrelated recognition is never an approval or a
+                        # substitute click on the newly opened application.
+                        dialogue.interrupt()
+                        dialogue.text = "Tool interrupted by a local command."
+                        if decision.command not in ("release", "stop scrolling"):
+                            continue
                     if dialogue.proposal and decision.command:
-                        dialogue.proposal = ""
+                        dialogue.interrupt()
                         dialogue.text = "Proposal cancelled by a local command."
                     control.message = decision.command or "Ignored: " + decision.reason
                     if decision.reason == "too long":
@@ -279,10 +383,20 @@ def run(args, link=None):
                         control.message = media.submit(decision.command, control, start, clock())
                     else:
                         control.command(decision.command, start, clock())
-            if stop.is_set() or not worker.is_alive():
+            if stop.is_set() or (not worker.is_alive() and not offline and events.empty()):
                 raise RuntimeError("Audio worker stopped.")
+            notice = dialogue.update(key, control, media)
+            if notice:
+                control.message = notice
+                event += 1
+            feedback = media.poll()
+            if feedback:
+                control.message = feedback
+                event += 1
+            if (ready or offline) and key in (65, 97):
+                dialogue.begin(control)
             if link:
-                link.view = snapshot(dialogue, control, ready, level, event)
+                link.view = snapshot(dialogue, control, ready or offline, level, event)
                 continue
             status = "voice hold" if control.held_until else control.pointer.status
             if control.scroll_until:
@@ -310,7 +424,7 @@ if __name__ == "__main__":
     parser.add_argument("--enable-cursor", action="store_true", required=True,
                         help="Enable real movement, pinch buttons and local voice actions")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
-    parser.add_argument("--assistant", action="store_true", help="Enable confirmed Groq questions")
+    parser.add_argument("--assistant", action="store_true", help="Enable local tools and optional confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
