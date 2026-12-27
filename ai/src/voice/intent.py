@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from glide_assistant import ask, AssistantError
+from glide_assistant import ask, AssistantError, route, routing
 from .commands import COMMANDS
 
 SYSTEM = """You are GLIDE. Interpret the entire spoken request in the user's own words.
@@ -44,6 +44,7 @@ DENY = re.compile(r"\b(?:no|not|never|don't|dont|cannot|can't|unless|if|then|ins
 class Reply:
     text: str
     action: str = ""
+    needs_reasoning: bool = False
 
 
 def _unique(items):
@@ -52,11 +53,16 @@ def _unique(items):
     return dict(items)
 
 
-def resolve(question):
+def resolve(question, *, deep=False):
     question = question.strip().replace("’", "'")
     if SESSION.search(question):
         return Reply(KEYS)
-    raw = ask(question, system=SYSTEM, response_format=FORMAT)
+    tier = "reasoning" if deep else route(question)
+    prompt = SYSTEM
+    if tier == "fast":
+        prompt += ("\nIf a question requires substantially more reasoning, return action=none "
+                   "and the exact reply NEEDS_REASONING. Never escalate an ambiguous command.")
+    raw = ask(question, system=prompt, response_format=FORMAT, tier=tier)
     try:
         data = json.loads(raw, object_pairs_hook=_unique)
         if (not isinstance(data, dict) or set(data) != {"action", "reply"}
@@ -65,6 +71,10 @@ def resolve(question):
     except (ValueError, TypeError, RecursionError):
         raise AssistantError("Invalid assistant response. No action taken.") from None
     action, text = data["action"], data["reply"].strip()
+    if action == "none" and text == "NEEDS_REASONING":
+        config = routing()
+        retry = tier == "fast" and config.fast != config.reasoning and config.retries > 0
+        return Reply("Please narrow the question.", needs_reasoning=retry)
     if action == "none":
         return Reply(text or "Could you clarify your request?")
     if (action not in COMMANDS or text or DENY.search(question)

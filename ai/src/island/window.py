@@ -744,7 +744,7 @@ class Island(QWidget):
             prompt = "Say “Hey Glide” or press A to talk" if v.assistant else "Local commands are available"
             sub = {"starting": "Starting local voice recognition",
                    "idle": "Press A to simulate voice or type below" if self.preview else prompt,
-                   "listening": v.detail, "thinking": "Waiting for your assistant"}[phase]
+                   "listening": v.detail, "thinking": v.activity or "Waiting for your assistant"}[phase]
             label(p, title, 12, 195, W-24, 27, INK, CENTER, 600, -.75)
             label(p, sub, 15, 226, W-30, 14, MUTED, CENTER)
         elif phase == "speaking":

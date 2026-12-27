@@ -1,4 +1,4 @@
-# GLIDE 5.0–5.1 · Local desktop tools
+# GLIDE Phase 6 · Desktop workflows and model routing
 
 On Windows, use the [combined session setup](24_UNIFIED_AND_GROQ.md). Rebuild the engine once for extended displays. No new keys are required. If the engine was built in build-windows, run
 
@@ -25,13 +25,51 @@ Supported applications include Notepad, Calculator, File Explorer, Edge, Chrome,
 
 Known folders include Desktop, Documents, Downloads, Pictures, Music and Videos. Website shortcuts include Google, YouTube, GitHub, Stack Overflow and Wikipedia. Searches support Google and YouTube. Search text is limited to 150 printable characters. The privacy check uses patterns such as personal wording, many digits and unusual punctuation. It can miss sensitive text. Keep confidential information out of search requests. Searches can appear in browser history and go to the selected provider. A visible browser window does not establish that a page loaded successfully. GLIDE does not read results, choose videos or click links in this phase.
 
+## Try a workflow
+
+Say Hey Glide, wait for the waveform and speak the complete request, or type it into the assistant.
+
+| Request | Expected behavior |
+| --- | --- |
+| Open Notepad and Calculator | Local. Checks for a Notepad window before launching Calculator. |
+| Open Notepad then search YouTube for Python tutorials | Local. Checks Notepad, then requests the encoded search. GLIDE cannot verify the resulting page. |
+| Open Notepad then open VS Code | Local. Shows both steps for approval before either runs. |
+| Set up Notepad and Calculator for studying | Groq planner. Enter shares the transcript. Review all numbered steps and press Y to approve once. |
+| Open Notepad then delete Downloads | Blocked locally before opening anything. |
+| Compare recursion and iteration | Reviewed cloud question routed to the reasoning model. |
+
+The minimized glider shows short progress labels. Open the panel to check a plan or see the result. X in the panel cancels future steps. An already dispatched operation may still finish. Disarming, switching modes or starting a drag invalidates pending work. Do not use the physical mouse to approve a plan while armed because it pauses automation.
+
+### Routing and limits
+
+The existing GROQ_API_KEY is sufficient. These optional root .env settings show the defaults.
+
+~~~dotenv
+GLIDE_FAST_MODEL=openai/gpt-oss-20b
+GLIDE_REASONING_MODEL=openai/gpt-oss-120b
+GLIDE_MAX_AGENT_STEPS=10
+GLIDE_MAX_RETRIES=2
+~~~
+
+If GLIDE_LLM_MODEL is set, it supplies the fallback for **both** tiers. Remove that legacy entry or set the two tier variables explicitly to use separate models. Choose models that accept strict JSON schemas. Restart GLIDE after editing .env. Local operations work without a key.
+
+Clear tool commands use zero LLM calls. A local length and keyword check selects the cloud tier. Routine questions use the fast tier. Code, planning and complex analysis use the reasoning tier. The voice assistant can escalate an unanswered fast question once with the same reviewed text inside the original 20-second deadline. The terminal logs the tier, model, elapsed milliseconds and token usage when reported. Tool metrics include the tool category and verification status. The metrics exclude transcripts, queries and credentials. Normal assistant replies may still be printed.
+
+Steps can be limited to 1–10. Retries can be set to 0–2 and apply to checking for windows, never repeating launches. Zero also disables model escalation. The plan has a 60-second deadline, each tool has four seconds and a cloud request has 20 seconds.
+
+### What GLIDE verifies
+
+A newly observed app window or a matching foreground window satisfies an open step. A focus step checks the foreground window. The check does not establish that a new process was created. GLIDE stops on missing evidence. Searches, website visits and folder opens can only be last because GLIDE cannot inspect page or folder contents. GLIDE reports an unverified destination separately from verified steps.
+
+The cloud planner is for setup requests naming at least two supported targets, such as “Set up Notepad and Calculator”. Each model step is checked against the registry, the reviewed wording and the limits. Searches must match an explicit search clause. Plans cannot include arbitrary mouse input, installation, file changes, unlisted URLs, scripts or messaging. Browser content inspection and MCP connections are outside this phase.
+
 ## Authorization boundary
 
-The local parser handles common English phrases and returns one validated plan. The local registry fixes tool names, apps, known folders and sites. A search supplies only an encoded query value. The runner accepts one job at a time, checks the current session and native epoch before dispatch and times out after four seconds. A timed-out job cannot build up a backlog. Launches are never automatically retried.
+The local parser validates every step before GLIDE dispatches a workflow. The local registry fixes tool names, apps, known folders and sites. A search supplies only an encoded query value. The runner accepts one job at a time, checks the current session and native epoch before dispatch and times out after four seconds. A timed-out job cannot build up a backlog. Launches are never automatically retried.
 
 There are no agent tools to delete or edit files, send messages, make purchases, run shell commands, type arbitrary text or open user-supplied paths or URLs. Pressing Y cannot enable them. A conservative local filter can also reject harmless queries containing sensitive words. This heuristic cannot understand every paraphrase. The restricted set of executable operations is the primary safeguard.
 
-Ordinary unrecognized questions still follow the existing Enter-to-send Groq review when configured. The model may propose existing pointer or media commands for a separate confirmation. It cannot select new tools or supply executable arguments. Check transcripts before sharing text. Spoken answers use the existing Windows voice unless --no-speech is set.
+Ordinary unrecognized questions still follow the existing Enter-to-send Groq review when configured. Single-action chat can propose existing pointer or media commands for a separate confirmation. The workflow planner can select only registered tools and targets. It cannot add tools or supply executable arguments. Check transcripts before sharing text. Spoken answers use the existing Windows voice unless --no-speech is set.
 
 The agent does not inspect buttons in third-party apps. Existing direct commands like “click” and pinches can still activate whatever is under the pointer, including Send or Delete. Pause tracking with Ctrl+Shift+G before handling sensitive screens. Windows, installed apps, browser profiles and their extensions remain trusted on this device.
 
@@ -42,7 +80,7 @@ The combined desktop session tolerates up to 1,500 ms between microphone callbac
 Run the same device-independent tests as CI with
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pytest ai/tests/test_agent_tools.py ai/tests/test_island.py ai/tests/test_freeform.py ai/tests/test_voice_preview.py -q
+.\.venv\Scripts\python.exe -m pytest ai/tests/test_agent_workflow.py ai/tests/test_agent_tools.py ai/tests/test_island.py ai/tests/test_freeform.py ai/tests/test_voice_preview.py -q
 ~~~
 
 For a live check, say Open Notepad and check that it opens once without approval. Try Open VS Code and cancel with X. Test a YouTube search, an expired proposal and a pause before approval. Use a dummy phrase such as “send a message” to check the local refusal. No real message recipient or file is needed.

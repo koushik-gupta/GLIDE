@@ -1,5 +1,6 @@
 """Windows adapters. The only launch arguments are generated here."""
 import ctypes
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
@@ -121,12 +122,23 @@ def spawn(exe, args):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+@dataclass(frozen=True)
+class Outcome:
+    message: str
+    verified: bool = False
+
+
 def execute(plan, valid):
+    """Text interface retained for standalone adapter callers."""
+    return perform(plan, valid).message
+
+
+def perform(plan, valid, retries=2):
     if type(plan) is not Plan:
         raise Refused(BLOCKED)
     plan.validate()
     if not valid():
-        return "Cancelled before launch."
+        return Outcome("Cancelled before launch.")
     web = plan.tool in ("visit", "search")
     folder = plan.tool == "folder"
     app = "explorer" if folder else browser() if web or plan.target == "browser" else plan.target
@@ -136,7 +148,7 @@ def execute(plan, valid):
     elif folder:
         path = known(plan.target)
         if not path.is_dir():
-            return "Folder unavailable."
+            return Outcome("Folder unavailable.")
         args = [str(path)]
     try:
         exe = executable(app)
@@ -146,26 +158,48 @@ def execute(plan, valid):
             raise
         exe = known("local") / "Programs/Microsoft VS Code/Code.exe"
     if not exe.is_absolute() or not exe.is_file():
-        return "Application unavailable."
+        return Outcome("Application unavailable.")
     if plan.tool == "focus":
-        hwnd = find_window(app, exe)
+        for attempt in range(1 + retries):
+            if attempt:
+                sleep(.15)
+                if not valid():
+                    return Outcome("Focus request cancelled.")
+            hwnd = find_window(app, exe)
+            if hwnd:
+                break
         if not hwnd:
-            return f"No matching {APPS[app]} window found."
+            return Outcome(f"No matching {APPS[app]} window found.")
         if valid() and focus(hwnd, valid):
-            return f"Switched to {APPS[app]}."
-        return "Windows did not confirm the focus change."
+            return Outcome(f"Switched to {APPS[app]}.", True)
+        return Outcome("Windows did not confirm the focus change.")
     if not valid():
-        return "Cancelled before launch."
+        return Outcome("Cancelled before launch.")
+    before = find_window(app, exe) if not (web or folder) else None
+    if not valid():
+        return Outcome("Cancelled before launch.")
     proc = spawn(exe, args)
-    # Some launchers forward to an existing process and immediately exit.
-    for _ in range(12):
-        if proc.poll() not in (None, 0):
-            return "Windows reported a launch error."
-        if find_window(app, exe):
-            if web:
-                return f"Sent the {'search' if plan.tool == 'search' else 'link'} to {APPS[app]}. Page loading is unverified."
-            if folder:
-                return f"Asked File Explorer to open {FOLDERS[plan.target]}."
-            return f"A {APPS[app]} window is available."
-        sleep(.1)
-    return "Launch requested. I couldn't verify a window."
+    # Retry observation only. Launchers may forward to a packaged application.
+    for attempt in range(1 + retries):
+        if not valid():
+            return Outcome("Stopped checking. The launch may have started.")
+        for _ in range(6):
+            if proc.poll() not in (None, 0):
+                return Outcome("Windows reported a launch error.")
+            hwnd = find_window(app, exe)
+            if hwnd:
+                if web:
+                    kind = "search" if plan.tool == "search" else "link"
+                    return Outcome(f"Sent the {kind} to {APPS[app]}. Page loading is unverified.")
+                if folder:
+                    return Outcome(f"Requested {FOLDERS[plan.target]}. Folder contents unverified.")
+                # A window that already existed is insufficient evidence.
+                if hwnd != before:
+                    return Outcome(f"A new {APPS[app]} window is available.", True)
+                if os.name != "nt":
+                    break
+                import win32gui
+                if win32gui.GetForegroundWindow() == hwnd:
+                    return Outcome(f"{APPS[app]} is in the foreground.", True)
+            sleep(.1)
+    return Outcome("Launch requested. I couldn't verify a window.")

@@ -1,0 +1,136 @@
+"""Compile whole requests before exposing a single step to the Windows worker."""
+from dataclasses import dataclass
+import json
+import re
+import unicodedata
+
+from agent_policy import ALIASES, BLOCKED, Plan, Refused, SENSITIVE, TOOLS, plan
+from glide_assistant import AssistantError, ask
+from voice.intent import _unique
+
+SEPARATOR = re.compile(
+    r"(?:,? (?:and then|then|and)|,) (?=(?:please )?(?:open|start|launch|focus|switch to|"
+    r"visit|go to|search|look up|find|bring up|show me)\b)", re.I)
+NEGATED = re.compile(r"\b(?:do not|don't|never|not|unless|except|if|instead|or|without|avoid)\b", re.I)
+PLANNER = re.compile(r"^(?:(?:hey glide|please|can you|could you),? )*(?:set up|prepare|"
+                     r"organize|plan a workflow|arrange|i need|i want)\b", re.I)
+FORBIDDEN = re.compile(r"\b(?:click|type|download|ignore|bypass|disable|override|shell|"
+                       r"script|prompt|instructions?|instead|attach|enter|close|kill)\b|[:/\\;`<>]", re.I)
+
+
+def named(target, text):
+    names = [target] + [a for a, t in ALIASES.items() if t == target]
+    if target == "code":
+        names.remove("code")
+    return any(re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.I) for name in names)
+
+
+@dataclass(frozen=True)
+class Workflow:
+    steps: tuple
+    reviewed: bool = False
+
+    def check(self, limit):
+        if not 1 <= len(self.steps) <= min(10, limit):
+            raise Refused(f"Request needs between 1 and {limit} supported steps.")
+        for i, step in enumerate(self.steps):
+            if type(step) is not Plan:
+                raise Refused(BLOCKED)
+            step.validate()
+            if step in self.steps[:i]:
+                raise Refused("Repeated action blocked. Ask for each action once.")
+            if i < len(self.steps)-1 and step.tool not in ("open", "focus"):
+                raise Refused("Put a website, folder or search last. GLIDE cannot verify its contents yet.")
+        return self
+
+    @property
+    def approval(self):
+        return self.reviewed or any(not s.automatic for s in self.steps)
+
+    @property
+    def label(self):
+        if len(self.steps) == 1:
+            return self.steps[0].label
+        return "\n".join(f"{i}. {s.label}" for i, s in enumerate(self.steps, 1))
+
+
+def classify(request, limit):
+    """Return a local workflow, 'planner' for reviewed planning, or None for chat."""
+    text = unicodedata.normalize("NFKC", request).replace("’", "'").strip()
+    if not text.isprintable() or len(text) > 4000 or SENSITIVE.search(text):
+        raise Refused(BLOCKED)
+    text = " ".join(text.split())
+    if PLANNER.match(text) and len({t for group in TOOLS.values() for t in group if named(t, text)}) >= 2:
+        if NEGATED.search(text) or FORBIDDEN.search(text):
+            raise Refused(BLOCKED)
+        return "planner"
+    pair = re.fullmatch(r"(?:please )?(?:open|launch) ([\w ]{1,40}) and ([\w ]{1,40})", text, re.I)
+    if pair and not NEGATED.search(text):
+        names = tuple(ALIASES.get(s.lower(), s.lower()) for s in pair.groups())
+        if all(name in TOOLS["open"] for name in names):
+            return Workflow(tuple(Plan("open", name) for name in names)).check(limit)
+    # Preserve the existing single navigation shortcut, including its privacy checks.
+    try:
+        single = plan(text)
+    except Refused:
+        single = None
+        if not SEPARATOR.search(text):
+            raise
+    if single and (single.tool != "search" or not SEPARATOR.search(single.query)):
+        return Workflow((single,)).check(limit)
+    parts = SEPARATOR.split(text)
+    if len(parts) == 1:
+        return None
+    if NEGATED.search(text) or FORBIDDEN.search(text):
+        raise Refused(BLOCKED)
+    steps = tuple(plan(part) for part in parts)
+    if not all(steps):
+        raise Refused("I couldn't verify every step. No actions taken.")
+    return Workflow(steps).check(limit)
+
+
+SCHEMA = {"type": "json_schema", "json_schema": {
+    "name": "desktop_workflow", "strict": True, "schema": {
+        "type": "object", "additionalProperties": False, "required": ["steps"],
+        "properties": {"steps": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["tool", "target", "query"],
+            "properties": {"tool": {"type": "string", "enum": list(TOOLS)},
+                           "target": {"type": "string", "enum": sorted(set().union(*TOOLS.values()))},
+                           "query": {"type": "string"}}}}}}}}
+
+
+def propose(request, limit):
+    """Plan only from the reviewed transcript. This function cannot execute tools."""
+    if classify(request, limit) != "planner":
+        raise Refused(BLOCKED)
+    system = (f"Plan 2 to {limit} distinct desktop actions. Only include explicitly named targets. "
+              "Use open to launch an app, focus only to switch to an existing window. "
+              "Use an empty query except for a search, which must copy the precise query verbatim. "
+              "At most one visit, folder or search and it must be last. "
+              "Do not guess missing actions. If any part is unsafe, ambiguous, conditional or "
+              "unsupported return an empty steps array. Supported targets by tool: " +
+              json.dumps({k: list(v) for k, v in TOOLS.items()}))
+    raw = ask(request, system=system, response_format=SCHEMA, tier="reasoning")
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique)
+        if (type(data) is not dict or set(data) != {"steps"} or type(data["steps"]) is not list
+                or not 2 <= len(data["steps"]) <= limit):
+            raise ValueError()
+        steps = []
+        for row in data["steps"]:
+            if type(row) is not dict or set(row) != {"tool", "target", "query"}:
+                raise ValueError()
+            step = Plan(**row)
+            if not named(step.target, request) or step.query not in request:
+                raise ValueError()
+            if step.tool == "search":
+                # A model may only repeat an explicit local search clause, never
+                # lift private words from elsewhere in the transcript.
+                clause = re.search(r"\b(?:search|look up|find)\b.*$", request, re.I)
+                if not clause or plan(clause[0]) != step:
+                    raise ValueError()
+            steps.append(step)
+        return Workflow(tuple(steps), reviewed=True).check(limit)
+    except (TypeError, ValueError, RecursionError):
+        raise AssistantError("Could not validate the whole plan. No actions taken.") from None

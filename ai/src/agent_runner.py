@@ -1,10 +1,11 @@
 """Single flight. No waiting backlog, automatic retries or shell fallback."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from time import monotonic
+from time import monotonic, perf_counter
 
 from agent_policy import Refused
-from agent_windows import execute
+from agent_windows import perform
+from glide_assistant import metric, routing
 
 
 class Runner:
@@ -13,6 +14,7 @@ class Runner:
         self.job = None
         self.cancelled = Event()
         self.closed = False
+        self.retries = routing().retries
 
     def submit(self, plan, authorized):
         if self.closed or (self.job and not self.job.done()):
@@ -25,10 +27,23 @@ class Runner:
             return (not token.is_set() and monotonic() < deadline and authorized()
                     and not token.is_set() and not self.closed and monotonic() < deadline)
 
-        self.job = self.pool.submit(execute, plan, valid)
+        def run(step, check):
+            started = perf_counter()
+            verified = False
+            try:
+                outcome = perform(step, check, self.retries)
+                verified = outcome.verified
+                return outcome
+            finally:
+                metric("tool", started, tool=step.tool, verified=verified)
+
+        self.job = self.pool.submit(run, plan, valid)
         return True
 
     def poll(self):
+        if monotonic() >= self.deadline:
+            self.cancel()
+            return "Timed out. A launch already requested may still finish."
         if self.job.done():
             try:
                 return self.job.result()
@@ -36,9 +51,6 @@ class Runner:
                 return str(exc)
             except Exception:
                 return "Windows could not complete the request."
-        if monotonic() >= self.deadline:
-            self.cancel()
-            return "Timed out. A launch already requested may still finish."
 
     def cancel(self):
         self.cancelled.set()

@@ -15,7 +15,10 @@ import uuid
 import cv2
 import numpy as np
 
-from agent_policy import APPS, FOLDERS, plan, Refused
+from agent_policy import APPS, FOLDERS, Refused
+from agent_windows import Outcome
+from agent_workflow import Workflow, classify, propose
+from glide_assistant import routing, route
 from agent_runner import Runner
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import settings, AssistantError
@@ -38,6 +41,12 @@ class Dialogue:
         self.runner = runner
         self.cloud = cloud
         self.stopping = stopping or Event()
+        self.limit = routing().steps if runner else 10
+        self.workflow = None
+        self.index = 0
+        self.deadline = 0
+        self.planning = False
+        self.fast_request = ""
         self.task = None
         self.activity = ""
         self.running = False
@@ -103,7 +112,9 @@ class Dialogue:
             self.future.cancel()
         if self.request:
             self.request.clear()
-        self.future = self.task = self.session = None
+        self.future = self.task = self.session = self.workflow = None
+        self.planning = False
+        self.fast_request = ""
         self.activity = ""
         self.running = self.waiting = False
         self.proposal = self.draft = ""
@@ -116,55 +127,100 @@ class Dialogue:
                     and not control.held_until and not control.scroll_until
                     and (control.mode != "hand" or control.hand.wheel == "NEUTRAL"))
 
+    def _stage(self, workflow, now):
+        if not self.session:
+            self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
+            return
+        self.workflow = workflow.check(self.limit)
+        self.index = 0
+        self.task = workflow.steps[0]
+        self.deadline = now + 60000
+        self.activity = ""
+        self.proposal = workflow.label if workflow.approval else ""
+        self.expiry = now + (15000 if self.proposal else 1500)
+        self.text = (self.proposal + " — Y to confirm or X to cancel."
+                     if self.proposal else "Working...")
+
+    def _finish_tool(self, message):
+        self.running = False
+        self.session = self.workflow = self.task = None
+        self.activity = self.proposal = ""
+        self.text = message
+        if self.speaker:
+            self.speaker.say(message)
+
     def _update_tool(self, key, control, now):
         session = self.session
-        if key in (88, 120) or not self._authorized(control, session) or (
-                not self.running and now >= self.expiry):
+        if (key in (88, 120) or not self._authorized(control, session)
+                or now >= self.deadline or (not self.running and now >= self.expiry)):
             was_running = self.running
+            completed = self.index
             self.interrupt()
-            return "Stopped waiting. A launch may have started." if was_running else "Action cancelled."
+            self.text = "Stopped waiting. A launch may have started." if was_running else "Action cancelled."
+            if completed:
+                self.text += f" {completed} earlier steps verified."
+            return self.text
+        total = len(self.workflow.steps)
         if self.running:
             result = self.runner.poll()
-            if result is not None:
-                self.running = False
-                self.session = None
-                self.activity = ""
-                self.text = result
-                if self.speaker:
-                    self.speaker.say(result)
+            if result is None:
+                return
+            self.running = False
+            verified = type(result) is Outcome and result.verified is True
+            message = result.message if type(result) is Outcome else str(result)
+            if total == 1:
+                self._finish_tool(message)
+            elif not verified:
+                self._finish_tool(f"{self.index}/{total} verified. Step {self.index+1}: {message}")
+            elif self.index + 1 == total:
+                self._finish_tool(f"All {total} steps verified. {message}")
+            else:
+                self.index += 1
+                self.task = self.workflow.steps[self.index]
+                self.expiry = now + 1500
+                self.activity = f"Verified {self.index}/{total}"
             return
-        if not self.task.automatic and key not in (89, 121):
+        if self.proposal and key not in (89, 121):
             return
         task, self.task = self.task, None
         self.proposal = ""
         self.expiry = 0
 
+        workflow, index = self.workflow, self.index
+
         def authorized():
-            if not self._authorized(control, session) or not control.client.connected:
+            if (self.workflow is not workflow or self.index != index or clock() >= self.deadline
+                    or not self._authorized(control, session) or not control.client.connected):
                 return False
             # Ask the native gate again immediately before dispatch. A physical
             # override or emergency stop can happen between camera frames.
             info = control.hand.health()
             return (info["bridge_active"] and info["bridge_epoch"] == session[0]
-                    and self._authorized(control, session))
+                    and clock() < self.deadline and self._authorized(control, session))
 
+        task.validate()
         self.running = self.runner.submit(task, authorized)
-        self.text = "Working..." if self.running else "Another tool is still busy."
-        if self.running:
-            if task.tool == "search":
-                self.activity = "Searching " + ("YouTube" if task.target == "youtube" else "Google")
-            elif task.tool == "visit":
-                self.activity = "Opening " + {"youtube": "YouTube", "github": "GitHub"}.get(
-                    task.target, task.target.title())
-            elif task.tool == "folder":
-                self.activity = "Opening " + FOLDERS[task.target]
-            else:
-                self.activity = ("Switching to " if task.tool == "focus" else "Opening ") + APPS[task.target]
+        if not self.running:
+            self._finish_tool("Another tool is still busy. No further steps started.")
+            return
+        self.text = "Working..."
+        if task.tool == "search":
+            self.activity = "Searching " + ("YouTube" if task.target == "youtube" else "Google")
+        elif task.tool == "visit":
+            self.activity = "Opening " + {"youtube": "YouTube", "github": "GitHub"}.get(
+                task.target, task.target.title())
+        elif task.tool == "folder":
+            self.activity = "Opening " + FOLDERS[task.target]
+        else:
+            self.activity = ("Switching to " if task.tool == "focus" else "Opening ") + APPS[task.target]
+        if total > 1:
+            self.activity = f"{self.index+1}/{total} · {self.activity}"
 
     def review(self, text, control=None, media=None):
         self.waiting = False
         # Wake-word dictation uses the same whole-phrase local commands.
         # Never turn a transcription into an unreviewed click or drag.
+        self.planning = False
         command = interpret(text)
         local = command in {"center", "calibrate", "head mode", "hand mode",
                             "scroll up", "scroll down", "stop scrolling"}
@@ -187,24 +243,19 @@ class Dialogue:
             return
         if self.runner and text.strip():
             try:
-                task = plan(text)
+                task = classify(text, self.limit)
             except Refused as exc:
                 self.session = None
                 self.text = str(exc)
                 return
-            if task:
+            if isinstance(task, Workflow):
+                self._stage(task, clock())
+                return
+            if task == "planner":
                 if not self.session:
                     self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
                     return
-                self.task = task
-                if task.automatic:
-                    self.text = "Working..."
-                    self.expiry = clock() + 1500
-                    return
-                self.proposal = task.label
-                self.text = self.proposal + " — Y to confirm or X to cancel."
-                self.expiry = clock() + 15000
-                return
+                self.planning = True
             if not self.cloud:
                 self.text = "Local tools only. Configure Groq for general questions."
                 return
@@ -213,7 +264,7 @@ class Dialogue:
         self.text = ("ENTER sends text to Groq. X discards.\n" + self.draft
                      if self.draft else "No request captured.")
         if self.draft:
-            print("Review before sending:", self.draft)
+            print("Review cloud request in GLIDE.")
 
     def update(self, key, control=None, media=None):
         now = clock()
@@ -242,6 +293,9 @@ class Dialogue:
         if self.future and (cancel or now >= self.expiry):
             self.future.cancel()
             self.future = None
+            self.fast_request = ""
+            self.activity = ""
+            self.planning = False
             self.text = "Request cancelled. Any late answer will be ignored."
             return
         if self.speaker and cancel:
@@ -256,16 +310,41 @@ class Dialogue:
                 return "Discarded locally."
             elif key in (10, 13):
                 self.sent_at = now
-                self.future = self.pool.submit(resolve, self.draft)
+                if self.planning:
+                    if not self._authorized(control, self.session):
+                        self.interrupt()
+                        self.text = "Session changed. No request sent."
+                        return
+                    self.activity = "Planning steps"
+                    self.future = self.pool.submit(propose, self.draft, self.limit)
+                else:
+                    fast = route(self.draft) == "fast"
+                    self.activity = "Thinking" if fast else "Reasoning"
+                    self.fast_request = self.draft if fast else ""
+                    self.future = self.pool.submit(resolve, self.draft)
                 self.expiry = now + 20000
                 self.draft = ""
                 self.text = "Asking Groq..."
         if self.future and self.future.done():
+            self.activity = ""
+            planning, self.planning = self.planning, False
+            original, self.fast_request = self.fast_request, ""
             try:
                 reply = self.future.result()
-                if not isinstance(reply, Reply):
+                if planning:
+                    if (type(reply) is not Workflow or reply.reviewed is not True
+                            or not self._authorized(control, self.session)):
+                        raise AssistantError("Plan expired or invalid. No action taken.")
+                    self._stage(reply, now)
+                elif not isinstance(reply, Reply):
                     raise AssistantError("Invalid reply. No action taken.")
-                if reply.action:
+                elif original and reply.needs_reasoning and not reply.action and not self.stopping.is_set():
+                    # Only the original reviewed question can be sent again.
+                    # Keep the original deadline and allow at most one upgrade.
+                    self.activity = "Reasoning"
+                    self.future = self.pool.submit(resolve, original, deep=True)
+                    return
+                elif reply.action:
                     self.proposal = reply.action
                     if reply.action in COMMANDS and self._valid(control):
                         self.expiry = now + 10000
@@ -280,9 +359,10 @@ class Dialogue:
                     # Keep spoken release and stop available during an active drag or scroll.
                     if self.speaker and not (control and (control.held_until or control.scroll_until)):
                         self.speaker.say(self.text)
-            except AssistantError as error:
+            except (AssistantError, Refused) as error:
                 self.text = str(error)
-            print("GLIDE:", self.text)
+            if not planning:
+                print("GLIDE:", self.text)
             self.future = None
 
 
@@ -562,5 +642,5 @@ if __name__ == "__main__":
             else:
                 sys.exit(launch(lambda link: run(args, link), liquid=args.liquid))
         run(args)
-    except (RuntimeError, ValueError, OSError, cv2.error) as exc:
+    except (RuntimeError, ValueError, OSError, cv2.error, AssistantError) as exc:
         parser.error(str(exc))

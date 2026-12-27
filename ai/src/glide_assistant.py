@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+from dataclasses import dataclass
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = "openai/gpt-oss-120b"
@@ -15,7 +17,17 @@ class AssistantError(Exception):
     pass
 
 
-def settings(path=ROOT / ".env"):
+@dataclass(frozen=True)
+class Routing:
+    fast: str = "openai/gpt-oss-20b"
+    reasoning: str = DEFAULT_MODEL
+    steps: int = 10
+    retries: int = 2
+
+
+def _values(path):
+    names = ("GROQ_API_KEY", "GLIDE_LLM_MODEL", "GLIDE_FAST_MODEL",
+             "GLIDE_REASONING_MODEL", "GLIDE_MAX_AGENT_STEPS", "GLIDE_MAX_RETRIES")
     values = {}
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -25,22 +37,70 @@ def settings(path=ROOT / ".env"):
         raise AssistantError("Cannot read .env. Save it as UTF-8.") from None
     for line in lines:
         name, sep, value = line.partition("=")
-        if sep and name.strip() in ("GROQ_API_KEY", "GLIDE_LLM_MODEL"):
+        if sep and name.strip() in names:
             values[name.strip()] = value.strip().strip("\"'")
-    key = os.environ.get("GROQ_API_KEY") or values.get("GROQ_API_KEY", "")
-    model = os.environ.get("GLIDE_LLM_MODEL") or values.get("GLIDE_LLM_MODEL") or DEFAULT_MODEL
+    return {k: os.getenv(k) or values.get(k, "") for k in names}
+
+
+def routing(path=ROOT / ".env"):
+    return _routing(_values(path))
+
+
+def _routing(v):
+    legacy = v["GLIDE_LLM_MODEL"]
+    fast = v["GLIDE_FAST_MODEL"] or legacy or Routing.fast
+    reasoning = v["GLIDE_REASONING_MODEL"] or legacy or Routing.reasoning
+    if not all(re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", m) for m in (fast, reasoning)):
+        raise AssistantError("Invalid GLIDE model name.")
+    steps = v["GLIDE_MAX_AGENT_STEPS"] or "10"
+    retries = v["GLIDE_MAX_RETRIES"] or "2"
+    if not re.fullmatch(r"[1-9]|10", steps) or not re.fullmatch(r"[0-2]", retries):
+        raise AssistantError("Set GLIDE_MAX_AGENT_STEPS to 1–10 and GLIDE_MAX_RETRIES to 0–2.")
+    return Routing(fast, reasoning, int(steps), int(retries))
+
+
+def settings(path=ROOT / ".env"):
+    key, config = _credentials(path)
+    return key, config.reasoning
+
+
+def _credentials(path):
+    values = _values(path)
+    key = values["GROQ_API_KEY"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key):
         raise AssistantError("Set GROQ_API_KEY in the project root .env and restart.")
-    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", model):
-        raise AssistantError("Invalid GLIDE_LLM_MODEL.")
-    return key, model
+    return key, _routing(values)
 
 
-def ask(question, *, system=SYSTEM, response_format=None):
+COMPLEX = re.compile(
+    r"\b(?:debug|diagnose|troubleshoot|implement|algorithm|refactor|architecture|"
+    r"compare|contrast|analy[sz]e|evaluate|derive|prove|optimi[sz]e|complexity|"
+    r"step by step|in depth|reason carefully|plan|design|traceback|write (?:a |some )?code)\b"
+    r"|typeof\(|```|\bdef \w+\(", re.I)
+
+
+def route(question):
+    return "reasoning" if len(question) > 420 or COMPLEX.search(question) else "fast"
+
+
+def metric(kind, started, **fields):
+    # Only pass fixed labels and numbers. Never include requests, keys or replies.
+    try:
+        print(json.dumps(dict(metric=kind, elapsed_ms=round((perf_counter()-started)*1000), **fields)))
+    except OSError:
+        pass  # Losing a console must not turn a completed action into a failure.
+
+
+def ask(question, *, system=SYSTEM, response_format=None, tier=None):
     question = question.strip()
     if not 1 <= len(question) <= 4000:
         raise AssistantError("Use 1 to 4000 characters.")
-    key, model = settings()
+    key, config = _credentials(ROOT / ".env")
+    tier = tier or route(question)
+    model = config.fast if tier == "fast" else config.reasoning
+    started = perf_counter()
+    tokens = {}
+    success = False
     request = {"model": model, "max_completion_tokens": 1600, "messages": [
         {"role": "system", "content": system}, {"role": "user", "content": question}]}
     if response_format is not None:
@@ -54,11 +114,21 @@ def ask(question, *, system=SYSTEM, response_format=None):
             message = {401: "Check GROQ_API_KEY.", 403: "Groq access denied.",
                        429: "Groq rate limit reached. Try again later."}
             raise AssistantError(message.get(response.status, f"Groq returned HTTP {response.status}."))
-        answer = json.loads(response.read(131072))["choices"][0]["message"]["content"]
+        data = json.loads(response.read(131072))
+        choice = data["choices"][0]
+        if choice.get("finish_reason", "stop") != "stop":
+            raise ValueError()
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            tokens = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                      if type(usage.get(k)) is int and usage[k] >= 0}
+        answer = choice["message"]["content"]
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError()
+        success = True
         return "".join(c for c in answer if c.isprintable() or c == "\n").strip()
-    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError):
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
         raise AssistantError("Groq unavailable or invalid reply. Check your connection.") from None
     finally:
         conn.close()
+        metric("groq", started, tier=tier, model=model, success=success, **tokens)
