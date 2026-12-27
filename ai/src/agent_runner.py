@@ -17,6 +17,7 @@ class Runner:
         self.folder = folder
         self.browser = Browser(folder) if browser else None
         self.target = None
+        self.preview = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GLIDE tools")
         self.job = None
         self.mcp = agent_mcp.Session()
@@ -87,7 +88,8 @@ class Runner:
             return False
         token = self.cancelled = Event()
         target, self.target = self.target, None
-        self.deadline = deadline = monotonic() + {"refresh": 14, "web": 22, "observe": 8}.get(plan.tool, 4)
+        self.preview = None
+        self.deadline = deadline = monotonic() + {"refresh": 14, "web": 22, "observe": 14 if plan.target == "watch" else 8}.get(plan.tool, 4)
 
         def valid():
             return (not token.is_set() and monotonic() < deadline and authorized()
@@ -102,8 +104,13 @@ class Runner:
                         raise Refused(CONNECT)
                     outcome = self.browser.run(step, check)
                 elif step.tool == "observe":
-                    outcome = agent_local.read_window(self.folder, step.target, check, target)
-                elif step.tool == "draft":
+                    def publish(text):
+                        if check():
+                            self.preview = text or "No visible text."
+                    outcome = agent_local.read_window(self.folder, step.target, check, target, publish)
+                elif step.tool == "answer" and step.target == "check":
+                    outcome = agent_local.check_answer(step.query)
+                elif step.tool in ("draft", "answer"):
                     outcome = agent_local.draft(step.query, check)
                 elif step.tool == "syntax":
                     outcome = agent_local.syntax(step.query)
@@ -117,6 +124,7 @@ class Runner:
                 verified = outcome.verified
                 return outcome
             finally:
+                self.preview = None
                 metric("tool", started, tool=step.tool, verified=verified)
 
         self.job = self.pool.submit(run, plan, valid)
@@ -136,6 +144,7 @@ class Runner:
 
     def cancel(self):
         self.cancelled.set()
+        self.preview = None
         if self.job:
             self.job.cancel()
 

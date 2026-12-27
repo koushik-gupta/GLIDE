@@ -38,6 +38,8 @@ def snapshot(dialogue, control, ready, level, event):
     elif dialogue.waiting:
         phase = "thinking" if dialogue.transcribing else "listening"
         detail = dialogue.text
+    elif dialogue.running and dialogue.activity == "Reading Notepad":
+        phase, detail = "observing", dialogue.runner.preview or "Reading locally…"
     elif dialogue.future or dialogue.running or dialogue.task:
         phase = "thinking"
     elif dialogue.speaker and dialogue.speaker.busy.is_set():
@@ -60,7 +62,8 @@ class Link:
         self.error = ""
 
     def post(self, key, text="", *, shown):
-        if shown != self.view.identity or self.stop.is_set():
+        stopping_read = key == 88 and shown[0] == self.view.phase == "observing"
+        if (not stopping_read and shown != self.view.identity) or self.stop.is_set():
             return False
         try:
             self.actions.put_nowait((monotonic(), shown, key, text))
@@ -73,6 +76,7 @@ class Link:
             sent, identity, key, text = self.actions.get_nowait()
         except Empty:
             return -1, ""
-        if monotonic() - sent > .8 or self.view.identity != identity:
+        stopping_read = key == 88 and identity[0] == self.view.phase == "observing"
+        if monotonic() - sent > .8 or (not stopping_read and self.view.identity != identity):
             return -1, ""
         return key, text

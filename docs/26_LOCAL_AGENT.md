@@ -1,4 +1,6 @@
-# GLIDE Phase 6 · Desktop workflows and model routing
+# GLIDE · Desktop workflows and model routing
+
+See [Browser actions and local window reading](27_LIVE_AGENT.md) for the additional Windows build targets, extension setup, live OCR, drafts and Python checks.
 
 On Windows, use the [combined session setup](24_UNIFIED_AND_GROQ.md). Rebuild the engine once for extended displays. No new keys are required. If the engine was built in build-windows, run
 
@@ -23,7 +25,7 @@ cmake --build build-windows --config Release --target gestureflow_core --paralle
 
 Supported applications include Notepad, Calculator, File Explorer, Edge, Chrome, Firefox, VS Code and the supported default browser. Built-in launches use system installations. GLIDE can also focus a running standard per-user VS Code installation. Windows can refuse foreground changes. Browser selection uses the Windows HTTPS association for Edge, Chrome or Firefox. Custom install locations, redirected network folders and other browsers may be unavailable.
 
-Known folders include Desktop, Documents, Downloads, Pictures, Music and Videos. Website shortcuts include Google, YouTube, GitHub, Stack Overflow and Wikipedia. Searches support Google and YouTube. Search text is limited to 150 printable characters. The privacy check uses patterns such as personal wording, many digits and unusual punctuation. It can miss sensitive text. Keep confidential information out of search requests. Searches can appear in browser history and go to the selected provider. A visible browser window does not establish that a page loaded successfully. GLIDE does not read results, choose videos or click links in this phase.
+Known folders include Desktop, Documents, Downloads, Pictures, Music and Videos. Website shortcuts include Google, YouTube, GitHub, Stack Overflow and Wikipedia. Searches support Google and YouTube. Search text is limited to 150 printable characters. The privacy check uses patterns such as personal wording, many digits and unusual punctuation. It can miss sensitive text. Keep confidential information out of search requests. Searches can appear in browser history and go to the selected provider. A visible browser window does not establish that a page loaded successfully. The separate browser extension can validate and open the first standard video for a supported YouTube request.
 
 ## Phase 7 • Local discovery and MCP
 
@@ -43,7 +45,7 @@ Start the assistant as above. Windows inventory runs once in the background. No 
 
 Discovery reads Windows App Paths and argument-free Start menu shortcuts. It also checks standard desktop Spotify and versioned Discord locations. Candidates must pass local installation-root, naming, link and GUI executable checks. Some Store apps, portable software, non-English names, custom locations and argument-based shortcuts will be absent. Conflicting exact names block the request. Inventory never runs a shortcut. A reviewed launch starts the displayed executable without arguments after checking its metadata again. This does not verify publisher identity. Only approve software you trust.
 
-The assistant starts the bundled MCP server in an isolated Python subprocess over stdio for each scan, file lookup or status check. It negotiates protocol 2025-06-18, checks the advertised tool schemas and accepts only list_apps, find_files and system_status. Unknown schemas, oversized replies and timeouts stop the operation. No remote servers or user-supplied commands are loaded. MCP data stays local. File lookup reads directory metadata for common documents, images and media. It cannot read file contents, modify files, send messages or execute browser actions. New tools are local only. For multi-step requests, place any lookup or website last.
+The assistant reuses a private MCP subprocess over stdio for scans, file lookups and status checks. It negotiates protocol 2025-06-18, checks the advertised tool schemas and accepts only list_apps, find_files and system_status. Unknown schemas, oversized replies and timeouts stop the operation. No remote servers or user-supplied commands are loaded. MCP data stays local. File lookup reads directory metadata for common documents, images and media. It cannot read file contents, modify files, send messages or execute browser actions. New tools are local only. For multi-step requests, place any lookup or website last.
 
 ## Try a workflow
 
@@ -75,13 +77,13 @@ If GLIDE_LLM_MODEL is set, it supplies the fallback for **both** tiers. Remove t
 
 Clear tool commands use zero LLM calls. A local length and keyword check selects the cloud tier. Routine questions use the fast tier. Code, planning and complex analysis use the reasoning tier. The voice assistant can escalate an unanswered fast question once with the same reviewed text inside the original 20-second deadline. The terminal logs the tier, model, elapsed milliseconds and token usage when reported. Tool metrics include the tool category and verification status. The metrics exclude transcripts, queries and credentials. Normal assistant replies may still be printed.
 
-Steps can be limited to 1–10. Retries can be set to 0–2 and apply to checking for windows, never repeating launches. Zero also disables model escalation. The plan has a 60-second deadline, tools have four seconds (14 for app refresh) and a cloud request has 20 seconds.
+Steps can be limited to 1–10. Retries can be set to 0–2 and apply to checking for windows, never repeating launches. Zero also disables model escalation. The plan has a 60-second deadline, ordinary tools have four seconds (14 for app refresh or watch, eight for a single window read and 22 for browser workflows) and a cloud request has 20 seconds.
 
 ### What GLIDE verifies
 
-A newly observed app window or a matching foreground window satisfies an open step. A focus step checks the foreground window. The check does not establish that a new process was created. When a focus step finds no window for an installed app, GLIDE can offer to open that same app. Review the remaining steps. Only Y approves the change. X stops the workflow. The original deadline remains in effect, and already completed actions are never repeated. Setting GLIDE_MAX_RETRIES to zero disables recovery. A launch with uncertain results always stops the workflow. Searches, website visits and folder opens can only be last because GLIDE cannot inspect page or folder contents. GLIDE reports an unverified destination separately from verified steps.
+A newly observed app window or a matching foreground window satisfies an open step. A focus step checks the foreground window. The check does not establish that a new process was created. When a focus step finds no window for an installed app, GLIDE can offer to open that same app. Review the remaining steps. Only Y approves the change. X stops the workflow. The original deadline remains in effect, and already completed actions are never repeated. Setting GLIDE_MAX_RETRIES to zero disables recovery. A launch with uncertain results always stops the workflow. Searches, website visits and folder opens can only be last because These ordinary launch commands cannot verify page or folder contents. GLIDE reports an unverified destination separately from verified steps.
 
-The cloud planner is for setup requests naming at least two supported targets, such as “Set up Notepad and Calculator”. Each model step is checked against the registry, the reviewed wording and the limits. Searches must match an explicit search clause. Plans cannot include arbitrary mouse input, installation, file changes, unlisted URLs, scripts or messaging. Browser content inspection remains unavailable. Local MCP tools are independent of the cloud planner.
+The cloud planner is for setup requests naming at least two supported targets, such as “Set up Notepad and Calculator”. Each model step is checked against the registry, the reviewed wording and the limits. Searches must match an explicit search clause. Plans cannot include arbitrary mouse input, installation, file changes, unlisted URLs, scripts or messaging. Browser inspection is restricted to explicitly supported local extension commands. Local MCP tools are independent of the cloud planner.
 
 ## Authorization boundary
 
@@ -91,7 +93,7 @@ There are no agent tools to delete or edit files, send messages, make purchases,
 
 Ordinary unrecognized questions still follow the existing Enter-to-send Groq review when configured. Single-action chat can propose existing pointer or media commands for a separate confirmation. The workflow planner can select only registered tools and targets. It cannot add tools or supply executable arguments. Check transcripts before sharing text. Spoken answers use the existing Windows voice unless --no-speech is set.
 
-The agent does not inspect buttons in third-party apps. Existing direct commands like “click” and pinches can still activate whatever is under the pointer, including Send or Delete. Pause tracking with Ctrl+Shift+G before handling sensitive screens. Windows, installed apps, browser profiles and their extensions remain trusted on this device.
+The local Notepad inspector can list controls but cannot invoke them. Existing direct commands like “click” and pinches can still activate whatever is under the pointer, including Send or Delete. Pause tracking with Ctrl+Shift+G before handling sensitive screens. Windows, installed apps, browser profiles and their extensions remain trusted on this device.
 
 ## Recovery and verification
 

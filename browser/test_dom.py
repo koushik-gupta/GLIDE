@@ -2,10 +2,10 @@
 from pathlib import Path
 import shutil
 
-from playwright.sync_api import sync_playwright
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     source = Path(__file__).with_name("dom.js").read_text()
     with sync_playwright() as api:
         binary = shutil.which("google-chrome") or shutil.which("chromium")
@@ -23,8 +23,11 @@ def main():
         assert "Testing" in page.evaluate("observe('outline')")["summary"]
         assert page.evaluate("observe('candidate','different')") is None
         assert page.evaluate("observe('highlight','glide')")["video"] == "abcdefghijk"
-        page.evaluate("setTimeout(()=>document.querySelector('a').href='/watch?v=zzzzzzzzzzz',35)")
-        assert page.evaluate(read) is None
+        assert page.evaluate("""() => {
+          const pending = observe('candidate', 'glide');
+          document.querySelector('a').href='/watch?v=zzzzzzzzzzz';
+          return pending;
+        }""") is None
         page.evaluate("document.body.insertAdjacentHTML('beforeend','<div style=\"position:fixed;inset:0\"></div>')")
         assert page.evaluate(read) is None
         page.evaluate("document.querySelector('div').remove(); document.querySelector('a').href='https://example.org/watch?v=abcdefghijk'")

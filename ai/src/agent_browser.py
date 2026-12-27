@@ -3,6 +3,7 @@ import ctypes
 import json
 from pathlib import Path
 import struct
+from threading import Event, Thread, Lock
 from time import monotonic, sleep, time
 import uuid
 
@@ -28,7 +29,33 @@ class Browser:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\GLIDE") as key:
             winreg.SetValueEx(key, "BrowserSession", 0, winreg.REG_SZ, self.session)
 
+        self.stop = Event()
+        self.guard = Lock()
+        self.monitor = Thread(target=self.reap, name="GLIDE browser disconnect", daemon=True)
+        self.monitor.start()
+
+    def reap(self):
+        # Release a disconnected relay even when GLIDE has no pending commands.
+        import win32pipe
+        while not self.stop.wait(.5):
+            if self.guard.acquire(blocking=False):
+                try:
+                    if self.connected:
+                        win32pipe.PeekNamedPipe(self.pipe, 0)
+                    else:
+                        # Detect a host that exited before the first request.
+                        try:
+                            self.connect()
+                        except Refused:
+                            pass
+                except Exception:
+                    self.reset()
+                finally:
+                    self.guard.release()
+
     def close(self):
+        self.stop.set()
+        self.monitor.join(timeout=1)
         import winreg
         self.pipe.Close()
         try:
@@ -57,6 +84,8 @@ class Browser:
         try:
             win32pipe.ConnectNamedPipe(self.pipe, None)
         except pywintypes.error as exc:
+            if exc.winerror == 232:
+                self.reset()
             if exc.winerror != 535:  # already connected
                 raise Refused(CONNECT) from None
         pid = ctypes.c_ulong()
@@ -113,6 +142,10 @@ class Browser:
         raise TimeoutError()
 
     def run(self, step, valid):
+        with self.guard:
+            return self.dispatch(step, valid)
+
+    def dispatch(self, step, valid):
         try:
             self.connect()
             return automate(step, valid, self.request)

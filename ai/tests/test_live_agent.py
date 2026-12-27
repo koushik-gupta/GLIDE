@@ -162,3 +162,68 @@ def test_native_roundtrip(monkeypatch):
                 relay.kill()
     finally:
         browser.close()
+
+
+def test_live_preview_local_and_cancellable(monkeypatch):
+    from island.state import Link, snapshot
+    c = Mock(armed=True, epoch=1, mode="head", held_until=0, scroll_until=0)
+    c.hand.down = False
+    c.client.connected = True
+    c.hand.health.return_value = dict(bridge_active=True, bridge_epoch=1)
+    c.pointer.status = "tracking"
+    ready, exit_read = Event(), Event()
+
+    def simulate(folder, mode, check, target, update):
+        assert mode == "watch" and check()
+        update("Local only")
+        ready.set()
+        exit_read.wait(2)
+        update("late")
+        return agent_local.Outcome("Ignored")
+
+    runner = Runner(Path.cwd())
+    monkeypatch.setattr(agent_local, "read_window", simulate)
+    monkeypatch.setattr(agent_local, "notepad", lambda: (7, 8))
+    d = glide.Dialogue(Event(), Mock(), runner=runner)
+    try:
+        d.typed("Watch Notepad", c)
+        assert "10 seconds" in d.proposal and not runner.job
+        d.update(89, c)
+        assert ready.wait(2)
+        link = Link()
+        link.view = snapshot(d, c, True, 0, 1)
+        assert link.view.phase == "observing" and link.view.detail == "Local only"
+        shown = link.view.identity
+        runner.preview = "Updated"
+        link.view = snapshot(d, c, True, 0, 1)
+        assert not link.post(89, shown=shown)
+        assert link.post(88, shown=shown)
+        d.update(link.read()[0], c)
+        exit_read.set()
+        runner.job.result(timeout=2)
+        assert not d.running and runner.preview is None
+        d.pool.submit.assert_not_called()
+    finally:
+        exit_read.set()
+        runner.close()
+
+
+def test_last_answer_is_session_bound_and_create_only(monkeypatch):
+    c = Mock(armed=True, epoch=1, mode="head", held_until=0, scroll_until=0)
+    c.hand.down = False
+    d = glide.Dialogue(Event(), Mock(), runner=Mock())
+    code = "```python\nraise RuntimeError()\n```"
+    d.last_answer = ((1, "head"), glide.clock()+120000, code)
+    d.typed("Save last answer", c)
+    assert d.proposal and code in d.proposal
+    d.runner.submit.assert_not_called()
+    d.update(88, c)
+    assert not d.last_answer
+    d.typed("Save last answer", c)
+    assert not d.task and not d.draft and not d.proposal
+    assert agent_local.check_answer(code).verified
+    assert not agent_local.check_answer(code+"\n"+code).verified
+    d.last_answer = ((1, "head"), glide.clock()+120000, code)
+    c.epoch = 2
+    d.update(-1, c)
+    assert not d.last_answer

@@ -55,7 +55,7 @@ static std::wstring controls(HWND hwnd) {
     return result;
 }
 
-static std::wstring read_window(HWND hwnd) {
+static std::wstring read_window(HWND hwnd, bool watch) {
     if (!GraphicsCaptureSession::IsSupported()) return {};
     auto factory = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     GraphicsCaptureItem target{nullptr};
@@ -79,10 +79,13 @@ static std::wstring read_window(HWND hwnd) {
         session.IsCursorCaptureEnabled(false);
     session.StartCapture();
     Imaging::SoftwareBitmap latest{nullptr};
-    const auto end = GetTickCount64() + 3300;
+    const auto end = GetTickCount64() + (watch ? 10000 : 3300);
     std::wstring result;
+    const auto capacity = static_cast<uint32_t>(size.Width * size.Height * 4);
+    winrt::Windows::Storage::Streams::Buffer a(capacity), b(capacity);
+    bool clean = false;
     while (GetTickCount64() < end && IsWindow(hwnd) && !IsIconic(hwnd)) {
-        Sleep(latest ? 100 : 35);
+        Sleep(clean ? 300 : (latest ? 100 : 35));
         auto frame = pool.TryGetNextFrame();
         if (frame) {
             auto newer = pool.TryGetNextFrame();
@@ -91,16 +94,19 @@ static std::wstring read_window(HWND hwnd) {
             if (current.Width != size.Width || current.Height != size.Height) break;
             latest = Imaging::SoftwareBitmap::CreateCopyFromSurfaceAsync(frame.Surface()).get();
         }
-        if (!latest) continue;
+        if (!latest || (clean && !frame)) continue;
+        latest.CopyToBuffer(a);
+        if (a.Length() != capacity) break;
+        if (clean && b.Length() == capacity && std::memcmp(a.data(), b.data(), capacity) == 0)
+            continue;
+        clean = false;
+        frame = nullptr;
         auto text = ocr.RecognizeAsync(latest).get();
         auto next = pool.TryGetNextFrame();
         if (next) {
             const auto changed = next.ContentSize();
             if (changed.Width != size.Width || changed.Height != size.Height) break;
             auto candidate = Imaging::SoftwareBitmap::CreateCopyFromSurfaceAsync(next.Surface()).get();
-            const auto capacity = static_cast<uint32_t>(size.Width * size.Height * 4);
-            winrt::Windows::Storage::Streams::Buffer a(capacity), b(capacity);
-            latest.CopyToBuffer(a);
             candidate.CopyToBuffer(b);
             if (a.Length() != capacity || b.Length() != capacity ||
                 std::memcmp(a.data(), b.data(), capacity) != 0) {
@@ -108,8 +114,16 @@ static std::wstring read_window(HWND hwnd) {
                 continue;
             }
         }
-        result = std::wstring(text.Text().c_str()).substr(0, 1000);
-        break;
+        auto value = std::wstring(text.Text().c_str()).substr(0, 1000);
+        if (!watch) { result = value; break; }
+        if (value != result) {
+            result = value;
+            for (auto& ch : value) if (ch == L'\r' || ch == L'\n') ch = L' ';
+            std::cout << to_string(hstring(value)) << std::endl;
+        }
+        std::swap(a, b);
+        clean = true;
+        latest = nullptr;
     }
     session.Close();
     pool.Close();
@@ -130,9 +144,9 @@ int wmain(int argc, wchar_t** argv) {
         if (!valid()) return 3;
         std::wstring mode(argv[1]);
         auto result = mode == L"controls" ? controls(hwnd) :
-                      mode == L"ocr" ? read_window(hwnd) : std::wstring{};
+                      (mode == L"ocr" || mode == L"watch") ? read_window(hwnd, mode == L"watch") : std::wstring{};
         if (result.empty() || !valid()) return 4;
-        std::cout << to_string(hstring(result));
+        if (mode != L"watch") std::cout << to_string(hstring(result));
         return 0;
     } catch (...) { return 5; }
 }

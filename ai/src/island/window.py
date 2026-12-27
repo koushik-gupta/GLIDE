@@ -336,7 +336,7 @@ class Island(QWidget):
 
     def refresh_button(self):
         glyph = "send" if self.edit.text().strip() else "mic"
-        if self.view.phase in ("speaking", "thinking", "review", "proposal"):
+        if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing"):
             glyph = "stop"
         self.primary.configure(glyph, {"send": "Review message", "mic": "Ask with voice  ·  A",
                                        "stop": "Cancel or stop speech  ·  X"}[glyph])
@@ -348,7 +348,7 @@ class Island(QWidget):
     def submit(self):
         if self.page or self.collapsed:
             return
-        if self.view.phase in ("speaking", "thinking", "review", "proposal"):
+        if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing"):
             self.post(88)
         elif self.view.phase in ("idle", "reply") and self.view.ready and self.view.assistant:
             text = self.edit.text().strip()
@@ -369,11 +369,11 @@ class Island(QWidget):
             self.mouse_held = platform_ui.mouse_down()
             self.outside.start(16)
         v = self.view
-        reading = self.page != "menu" and (bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error"))
+        reading = self.page != "menu" and (bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error", "observing"))
         self.readout.setVisible(reading)
         editing = not self.page and v.phase in ("idle", "reply") and v.assistant and v.ready
         self.edit.setVisible(editing)
-        self.primary.setVisible(editing or (not self.page and v.phase in ("speaking", "thinking", "review", "proposal")))
+        self.primary.setVisible(editing or (not self.page and v.phase in ("speaking", "thinking", "review", "proposal", "observing")))
         self.more.configure("back" if self.page else "more", "Back" if self.page else "Glide menu")
         self.refresh_button()
         if reading:
@@ -706,6 +706,10 @@ class Island(QWidget):
             p.restore()
         if self.collapsed and u == 0 and phase == "listening":
             listening_cue(p, self.t, self.energy, v.detail.startswith("Preparing"))
+        if self.collapsed and u == 0 and phase == "observing":
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#ffc560"))
+            p.drawEllipse(QPointF(self.width()/2+24, self.height()/2-12), 4, 4)
         if u <= .71:
             return
         p.setOpacity(ease(u, .71, 1.))
@@ -713,7 +717,7 @@ class Island(QWidget):
         tint = {"paused": "#f0ca85", "lost": "#ff9f90"}.get(v.status, LIVE)
         titles = {"menu": "Glide menu", "keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
                   "review": "Review your request", "speaking": "Speaking", "proposal": "Review action",
-                  "error": "Session stopped"}
+                  "observing": "Notepad · Local only", "error": "Session stopped"}
         title = titles.get(self.page or phase, "Glide")
         label(p, title, 28, 33, W-105, 19, INK, weight=600, spacing=-.5)
         if title == "Glide":
@@ -755,10 +759,10 @@ class Island(QWidget):
         p.drawRoundedRect(QRectF(20, 255, W-40, 64), 32, 32)
         if phase in ("listening", "starting"):
             waveform(p, W/2-24, 287, self.t, self.energy, phase)
-        elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal"):
+        elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal", "observing"):
             instruction = {"review": "Enter to simulate" if self.preview else "Enter to send to Groq",
                            "proposal": "Y to confirm", "thinking": "X to cancel",
-                           "speaking": "X to stop speech"}.get(phase, "Say “hand mode” or “head mode”")
+                           "observing": "X to stop reading", "speaking": "X to stop speech"}.get(phase, "Say “hand mode” or “head mode”")
             label(p, instruction, 43, 287, 253, 14, INK)
             if phase in ("review", "proposal"):
                 seconds = max(0, int(v.expiry/1000-monotonic()+1))

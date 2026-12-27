@@ -2,8 +2,10 @@
 import ast
 from datetime import datetime
 import os
+import re
 import subprocess
 from time import monotonic
+from threading import Thread
 import uuid
 
 from agent_catalog import local
@@ -31,6 +33,13 @@ def draft(text, valid):
     return Outcome("Saved a new local draft in %LOCALAPPDATA%\\GLIDE\\Drafts · " + path.name, True)
 
 
+def check_answer(text):
+    snippets = re.findall(r"^```(?:python|py)[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S | re.I)
+    if len(snippets) != 1:
+        return Outcome("I need one fenced Python example in the last answer.")
+    return syntax(snippets[0])
+
+
 def syntax(code):
     try:
         tree = ast.parse(code, mode="exec")
@@ -46,11 +55,39 @@ def notepad():
     if not hwnd or win32gui.IsIconic(hwnd):
         raise Refused("Open a visible Notepad window first.")
     return (hwnd, win32process.GetWindowThreadProcessId(hwnd)[1],
-            win32gui.GetWindowRect(hwnd), win32gui.GetWindowText(hwnd))
+            win32gui.GetWindowRect(hwnd), win32gui.GetWindowText(hwnd).lstrip("*"))
 
 
-def read_window(folder, mode, valid, target):
-    if mode not in ("ocr", "controls") or not target or not valid() or target != notepad():
+def watch(proc, valid, target, update):
+    # Drain the private pipe independently. Never queue stale text behind OCR.
+    latest = [None]
+
+    def drain():
+        for line in proc.stdout:
+            latest[0] = line[:4096]
+
+    thread = Thread(target=drain, daemon=True)
+    thread.start()
+    end = monotonic() + 12
+    previous = None
+    while valid() and monotonic() < end and target == notepad():
+        line = latest[0]
+        if line is not None and line != previous:
+            previous = line
+            update("".join(c if c.isprintable() else " " for c in line.decode("utf8")).strip())
+        try:
+            code = proc.wait(timeout=.15)
+        except subprocess.TimeoutExpired:
+            continue
+        thread.join(timeout=.3)
+        if code == 0 and latest[0] and valid() and target == notepad():
+            return Outcome("Notepad observation ended.", True)
+        break
+    return Outcome("Notepad changed or observation stopped.")
+
+
+def read_window(folder, mode, valid, target, update=None):
+    if mode not in ("ocr", "controls", "watch") or not target or not valid() or target != notepad():
         raise Refused("Notepad changed. Ask again.")
     binary = folder / "glide_perception.exe"
     if not binary.is_file():
@@ -60,6 +97,8 @@ def read_window(folder, mode, valid, target):
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           shell=False, cwd=binary.parent, env=env, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
         try:
+            if mode == "watch":
+                return watch(proc, valid, target, update)
             end = monotonic()+6
             while valid() and monotonic() < end:
                 try:

@@ -77,6 +77,9 @@ class Plan:
     def validate(self):
         if any(type(x) is not str for x in (self.tool, self.target, self.query)):
             raise Refused(BLOCKED)
+        if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
+                and all(c.isprintable() or c in "\n\t" for c in self.query)):
+            return
         if self.tool == "web":
             if self.target in ("outline", "highlight") and not self.query:
                 return
@@ -84,7 +87,7 @@ class Plan:
                     and not re.search(r"\b(?:click|type|download|ignore|bypass|play)\b", self.query, re.I)):
                 return
             raise Refused(BLOCKED)
-        if self.tool == "observe" and self.target in ("controls", "ocr") and not self.query:
+        if self.tool == "observe" and self.target in ("controls", "ocr", "watch") and not self.query:
             return
         if (self.tool in ("draft", "syntax") and not self.target and 0 < len(self.query) <= 300
                 and self.query.isprintable() and not SENSITIVE.search(self.query)
@@ -119,7 +122,7 @@ class Plan:
         if self.tool == "web":
             return (self.target == "highlight" or self.target == "youtube"
                     and Plan("search", "youtube", self.query).automatic)
-        if self.tool == "syntax":
+        if self.tool == "syntax" or self.tool == "answer" and self.target == "check":
             return True
         if self.app:
             return self.tool == "focus"
@@ -153,11 +156,17 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "answer":
+            if self.target == "save":
+                return "Save this answer as a new .txt in %LOCALAPPDATA%\\GLIDE\\Drafts?\n" + self.query
+            return "Check the Python example locally"
         if self.tool == "web":
             return {"outline": "Read visible headings of the connected HTTPS tab locally",
                     "highlight": "Highlight first YouTube video",
                     "youtube": "Search YouTube and open the first video for “" + self.query + "”"}[self.target]
         if self.tool == "observe":
+            if self.target == "watch":
+                return "Read the visible Notepad window locally for 10 seconds"
             return ("Capture visible Notepad text locally with OCR" if self.target == "ocr"
                     else "Inspect visible Notepad controls locally")
         if self.tool == "draft":
@@ -203,7 +212,7 @@ def plan(request, catalog=()):
 
     local = {"read page headings": ("web", "outline"), "read this page": ("web", "outline"),
              "highlight the first video": ("web", "highlight"), "highlight first video": ("web", "highlight"),
-             "read notepad": ("observe", "ocr"), "read my notepad": ("observe", "ocr"),
+             "watch notepad": ("observe", "watch"), "read notepad": ("observe", "ocr"), "read my notepad": ("observe", "ocr"),
              "inspect notepad": ("observe", "controls"), "list notepad controls": ("observe", "controls")}
     if text.lower() in local:
         return Plan(*local[text.lower()])

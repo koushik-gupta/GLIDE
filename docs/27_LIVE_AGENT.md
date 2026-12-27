@@ -1,0 +1,76 @@
+# GLIDE · Browser actions and local window reading
+
+This release adds scoped tools to the Windows assistant. The existing cursor, voice-only mode and local commands work without installing the extension. Browser automation is optional. No new API key is needed.
+
+## Build on Windows 11
+
+Close GLIDE. In PowerShell, use the same virtual environment and Visual Studio C++ installation used for the cursor engine. Include a recent Windows SDK with C++/WinRT headers.
+
+~~~powershell
+cd "D:\Final Year Project\GestureFlow"
+git switch architecture/agentic-multimodal-upgrade
+git pull --ff-only
+cmake -S . -B build-windows -A x64
+cmake --build build-windows --config Release --target gestureflow_core glide_perception glide_browser --parallel
+~~~
+
+All three executables go under build-windows/bin/Release. If the current build directory uses a different generator, use a new directory for all commands, including the registration binary path.
+
+## Enable the browser once
+
+1. In Edge go to edge://extensions or in Chrome go to chrome://extensions. Enable Developer mode. Choose **Load unpacked** and select the repository's **browser** folder. Pin the GLIDE Local Browser icon.
+2. Copy the extension ID shown by the browser. Register the local executable using your actual ID. Use chrome in place of edge for Chrome.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/register_browser.py edge YOUR_EXTENSION_ID
+~~~
+
+Registration writes a Native Messaging manifest beside the executable and a per-user registry entry restricted to the exact extension origin. Use a trusted checkout. Reload the extension after pulling extension updates. Register again if the ID or build path changes. System installations of Edge and Chrome are supported. Do not enable this extension in incognito mode.
+
+## Start a session
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --engine build-windows\bin\Release\gestureflow_core.exe
+~~~
+
+Omit --browser to disable the relay. Add --voice-only to skip the webcam. For browser actions, open an ordinary HTTPS page and click the pinned extension once **after** GLIDE starts. ON means the browser port opened. OFF indicates the native host disconnected. Click again to disconnect. Use a single connected browser per session. Arm with Ctrl+Shift+G after using the physical mouse. Say Hey Glide, wait for the listening waveform, then give a command. You can also type in GLIDE.
+
+## Try these commands
+
+| Request | Result or safety check |
+| --- | --- |
+| Search YouTube for Python tutorials and play the first video | Opens a new results tab. Checks the first standard video card and its identity twice, opens a separate watch tab, verifies playback independently. A consent screen, ads, autoplay restrictions or changed layout may stop verification. |
+| Highlight the first video | On an active YouTube results page, outlines the first visible standard video card for 1.8 seconds. |
+| Read page headings | After Y, shows visible heading text from the HTTPS document granted at connection. Reconnect the extension to change the grant. Password, payment, one-time-code and modal indicators can block this read. |
+| Inspect Notepad | After Y, Windows UI Automation lists visible menus, buttons and tabs. |
+| Read Notepad | After Y, requests a stable local OCR reading of one visible Notepad window, limited to 1,000 characters. |
+| Watch Notepad | After Y, shows live local OCR for up to 10 seconds. An amber dot marks observation on the minimized logo. X stops the worker. |
+| Create a note saying Review the project tomorrow | After Y, creates and verifies a uniquely named plain text file in %LOCALAPPDATA%\\GLIDE\\Drafts. |
+| Save last answer | After Y, saves the most recent chat answer as plain text, up to 6,000 characters. It must be from the same armed session within two minutes. |
+| Check Python syntax for print(42) | Parses a short statement locally. Voice recognition can lose punctuation, so typing code is more reliable. |
+| Check last Python answer | Parses one fenced Python example from that recent chat response. Parsing never executes the code and cannot verify program behaviour. |
+
+Use a test document with no sensitive data. Keep just one Notepad window open. The Windows capture includes the visible contents of that window, potentially including its title and other tab names. It does not automatically redact secrets. Capture requires supported graphics hardware and Windows OCR language support. Very large windows over 4,096 pixels on either axis are rejected. Moving, resizing, changing the title, minimizing or replacing the target can abort the read. Reissue the request after a monitor change. A driver, package or language limitation can prevent OCR even when UI Automation works. The classic console panel displays the final result only.
+
+## Execution and privacy
+
+- The MCP subprocess is reused within a session. Timeouts, malformed responses, cancellation and shutdown invalidate the stream. The next request can start a fresh process. There is no automatic retry of side effects.
+- The extension uses Native Messaging and a local-only session pipe. The assistant checks the relay executable and browser parent. The user account, local installation, browser and extensions are trusted. Browser requests have a 22-second deadline and individual messages expire. A selected video is referenced by its validated ID. No screen coordinates or arbitrary page links are executed. The search and video visits reach YouTube and can appear in browser history.
+- The browser must remain on the intended tab. The reader uses DOM checks, a short mutation observation, visibility and hit testing. The video action fails closed if its document or target changes. Website changes can break matching. X prevents future dispatches but cannot undo a browser operation already handed over.
+- The read-only native helper uses a two-frame Direct3D capture pool and compares local buffers around OCR. The watch loop backs off on unchanged content and publishes only the latest reading. It runs outside the camera thread. This is a bounded window read, with no full-desktop stream. Text can lag while a page changes. No visual observations are used as click commands.
+- Results are shown as plain text. Browser and screen results are excluded from cloud planning, speech synthesis and draft saving. The existing optional liquid lens separately samples the panel background. Omit --liquid if that is undesirable.
+- Open GLIDE to approve with Y. X cancels. Ctrl+Shift+Q remains the emergency stop. Existing direct pointer clicks and pinches can still interact with sensitive controls. Never rely solely on recognition to protect a sensitive application.
+
+## Remove browser access
+
+Disconnect the extension, close GLIDE, remove the extension in the browser and run the matching command.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/register_browser.py edge --remove
+~~~
+
+## Regression and hardware checks
+
+Run python -m pytest ai/tests/test_live_agent.py ai/tests/test_phase7.py ai/tests/test_island.py -q. GitHub Actions also builds the native binaries and runs the relay test. The browser workflow runs node browser/test_worker.js and a Playwright test against controlled HTML. It never signs in to a website.
+
+For a live check, use a harmless Notepad document on each monitor. First compare idle camera FPS with and without the browser flag. Measure latency, FPS, CPU and memory while reading and watching a scrolling document. Cancel during a read and verify the amber cue disappears. Try switching away from the YouTube results tab before selection. No additional watch tab should open after the change is detected. Verify that consent prompts remain untouched. No automated test can certify every website, graphics driver, language pack or screen layout.

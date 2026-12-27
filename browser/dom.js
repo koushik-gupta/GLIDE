@@ -1,7 +1,7 @@
 // Runs in the extension's isolated world. No page-provided scripts or selectors.
 async function observe(mode, expected) {
   const clean = s => s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ").trim().slice(0, 100);
-  if (location.protocol !== "https:" || document.hidden || !document.hasFocus() ||
+  if (location.protocol !== "https:" || document.hidden || (mode !== "outline" && !document.hasFocus()) ||
       document.querySelector('input[type=password],input[autocomplete="one-time-code"],input[autocomplete^="cc-"],[aria-modal=true],dialog[open]'))
     return null;
   const visible = el => {

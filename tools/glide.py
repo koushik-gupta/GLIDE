@@ -15,7 +15,7 @@ import uuid
 import cv2
 import numpy as np
 
-from agent_policy import APPS, FOLDERS, Refused
+from agent_policy import APPS, FOLDERS, Plan, Refused, normalize_request
 from agent_windows import Outcome
 from agent_workflow import Workflow, classify, propose
 from glide_assistant import routing, route
@@ -37,6 +37,7 @@ TITLE = "GLIDE | Desktop"
 
 class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
+        self.last_answer = None
         self.voice_offline = False
         self.runner = runner
         self.cloud = cloud
@@ -109,6 +110,7 @@ class Dialogue:
         self.review(text, control)
 
     def interrupt(self):
+        self.last_answer = None
         if self.running:
             self.runner.cancel()
         if self.future:
@@ -171,7 +173,7 @@ class Dialogue:
         return True
 
     def _finish_tool(self, message):
-        private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "files")
+        private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "answer", "files")
         self.running = False
         self.session = self.workflow = self.task = None
         self.activity = self.proposal = ""
@@ -237,7 +239,9 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool in ("web", "observe", "draft", "syntax"):
+        if task.tool == "answer":
+            self.activity = "Checking Python" if task.target == "check" else "Saving answer"
+        elif task.tool in ("web", "observe", "draft", "syntax"):
             self.activity = {"web": "Checking browser", "observe": "Reading Notepad",
                              "draft": "Creating local draft", "syntax": "Checking syntax"}[task.tool]
         elif task.tool == "search":
@@ -281,6 +285,14 @@ class Dialogue:
             return
         if self.runner and text.strip():
             try:
+                intent = normalize_request(text).lower()
+                if intent in ("save last answer", "save the last answer", "check last python answer"):
+                    if (not self.last_answer or not self.session or self.session != self.last_answer[0]
+                            or clock() >= self.last_answer[1]):
+                        raise Refused("No recent answer in this armed session.")
+                    action = "save" if intent.startswith("save") else "check"
+                    self._stage(Workflow((Plan("answer", action, self.last_answer[2]),)), clock())
+                    return
                 catalog = self.runner.catalog if isinstance(self.runner, Runner) else ()
                 task = classify(text, self.limit, catalog)
             except Refused as exc:
@@ -307,6 +319,8 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
+        if self.last_answer and (self.last_answer[0] != self._session(control) or now >= self.last_answer[1]):
+            self.last_answer = None
         if self.task or self.running:
             return self._update_tool(key, control, now)
         cancel = key in (88, 120)
@@ -395,6 +409,8 @@ class Dialogue:
                         self.text = "Session changed or tracking unavailable. No action taken."
                 else:
                     self.text = reply.text
+                    if self.session and self.session == self._session(control):
+                        self.last_answer = (self.session, now + 120000, reply.text)
                     # Keep spoken release and stop available during an active drag or scroll.
                     if self.speaker and not (control and (control.held_until or control.scroll_until)):
                         self.speaker.say(self.text)
