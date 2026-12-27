@@ -75,7 +75,7 @@ def pending_request(monkeypatch):
     d = glide.Dialogue(Event(), pool)
     d.begin(c)
     d.review("Select what's under the pointer")
-    pool.submit.assert_not_called()
+    pool.submit.assert_called_once()
     d.update(13, c)
     return d, c, future, now
 

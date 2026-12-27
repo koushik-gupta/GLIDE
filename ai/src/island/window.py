@@ -338,7 +338,7 @@ class Island(QWidget):
         glyph = "send" if self.edit.text().strip() else "mic"
         if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing"):
             glyph = "stop"
-        self.primary.configure(glyph, {"send": "Review message", "mic": "Ask with voice  ·  A",
+        self.primary.configure(glyph, {"send": "Send message", "mic": "Ask with voice  ·  A",
                                        "stop": "Cancel or stop speech  ·  X"}[glyph])
 
     def post(self, key, text=""):
@@ -385,7 +385,7 @@ class Island(QWidget):
             elif self.page == "keys":
                 text = ("Ctrl + Shift + G       Arm or pause control\n\nCtrl + Shift + Q       Emergency stop\n\n"
                         "Ctrl + Alt + Home    Center cursor\n\nA    Ask Glide         C    Center cursor\n\n"
-                        "Enter    Send          Y    Confirm action\n\nX    Cancel or stop speech       Q    Quit\n\n/    Type a request     Esc    Back or collapse")
+                        "Enter    Submit typed text       Y    Confirm\n\nX    Cancel or stop speech       Q    Quit\n\n/    Type a request     Esc    Back or collapse")
             else:
                 text = v.detail
                 if v.phase == "proposal":
@@ -663,10 +663,8 @@ class Island(QWidget):
         elif k == Qt.Key_X:
             self.post(88)
         elif not self.page and not self.collapsed and not self.anim.state().value:
-            if k == Qt.Key_Y and self.view.phase == "proposal":
+            if k == Qt.Key_Y and self.view.phase in ("proposal", "review"):
                 self.post(89)
-            elif k in (Qt.Key_Return, Qt.Key_Enter) and self.view.phase == "review":
-                self.post(13)
 
     def closeEvent(self, event):
         self.anim.stop()
@@ -725,7 +723,7 @@ class Island(QWidget):
         p.translate(14, 10)
         tint = {"paused": "#f0ca85", "lost": "#ff9f90"}.get(v.status, LIVE)
         titles = {"menu": "Glide menu", "keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
-                  "review": "Review your request", "speaking": "Speaking", "proposal": "Review action",
+                  "review": "Share with Groq?", "speaking": "Speaking", "proposal": "Review action",
                   "observing": "Notepad · Local only", "error": "Session stopped"}
         title = titles.get(self.page or phase, "Glide")
         label(p, title, 28, 33, W-105, 19, INK, weight=600, spacing=-.5)
@@ -783,7 +781,7 @@ class Island(QWidget):
         if phase in ("listening", "starting"):
             waveform(p, W/2-24, 287, self.t, self.energy, phase)
         elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal", "observing"):
-            instruction = {"review": "Enter to simulate" if self.preview else "Enter to send to Groq",
+            instruction = {"review": "Y to share with Groq · X cancel",
                            "proposal": "Y to confirm", "thinking": "X to cancel",
                            "observing": "X to stop reading", "speaking": "X to stop speech"}.get(phase, "Say “hand mode” or “head mode”")
             label(p, instruction, 43, 287, 253, 14, INK)

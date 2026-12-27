@@ -312,7 +312,7 @@ def plan(request, catalog=()):
 
     if re.match(r"^(?:search|google|look up)(?: |$)", text, re.I):
         raise Refused(UNKNOWN)
-    match = re.fullmatch(r"(open(?: up)?|launch|start|go to|visit|bring up|switch to|focus|"
+    match = re.fullmatch(r"(open(?: up)?|launch|start(?: up)?|go to|visit|bring up|pull up|fire up|switch to|focus|"
                          r"take me to|bring me to|show me) (?:(?:the|my|a) )?(.+)", text.lower())
     if not match:
         return None
@@ -332,7 +332,7 @@ def plan(request, catalog=()):
         host = name.removeprefix("website ").removeprefix("https://").replace(" dot ", ".")
         if host_ok(host):
             return Plan("domain", host)
-    if verb in ("open", "open up", "launch", "start", "bring up", "switch to", "focus"):
+    if verb in ("open", "open up", "launch", "start", "bring up", "pull up", "fire up", "start up", "switch to", "focus"):
         app = app_plan("focus" if verb in ("switch to", "focus") else "open", name, catalog)
         if app:
             return app

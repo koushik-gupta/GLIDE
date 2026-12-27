@@ -35,7 +35,7 @@ def panel(app):
     app.processEvents()
 
 
-def test_typed_request_requires_separate_review():
+def test_typed_request_sends_once():
     pool = Mock()
     pool.submit.return_value.done.return_value = False
     d = Dialogue(Event(), pool)
@@ -44,8 +44,8 @@ def test_typed_request_requires_separate_review():
     d.typed("   How do I drag?  ", c)
     d.update(0, c)
     view = snapshot(d, c, True, .8, 2)
-    assert (view.phase, view.detail, view.level, view.status) == ("review", "How do I drag?", .8, "paused")
-    pool.submit.assert_not_called()
+    assert (view.phase, view.level, view.status) == ("thinking", .8, "paused")
+    pool.submit.assert_called_once()
     d.update(13, c)
     assert snapshot(d, c, True, 0, 3).phase == "thinking"
     pool.submit.assert_called_once()
@@ -69,6 +69,7 @@ def test_discard_returns_home_and_accepts_next_request(panel, monkeypatch, disca
     d = Dialogue(Event(), pool)
     c = Mock(armed=False, held_until=0, scroll_until=0, mode="head", message="Ready")
     c.hand.down = False
+    d.review_questions = True
     d.review("Private draft")
     panel.link.view = snapshot(d, c, True, 0, 0)
     panel.tick()
@@ -130,7 +131,9 @@ def test_typing_is_not_a_shortcut(panel):
     panel.tick()
     assert panel.readout.toPlainText() == "QAXYC and question"
     QTest.keyClick(panel, Qt.Key_Return)
-    assert panel.link.read() == (13, "")
+    assert panel.link.read() == (-1, "")
+    QTest.keyClick(panel, Qt.Key_Y)
+    assert panel.link.read() == (89, "")
 
 
 def test_collapse_reopen_keyboard_and_history(panel):

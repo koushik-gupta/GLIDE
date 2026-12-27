@@ -24,7 +24,7 @@ from agent_runner import Runner
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
-from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk
+from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
 from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
@@ -439,37 +439,48 @@ class Dialogue:
         if not self.cloud:
             self.text = "Local tools only. Configure Groq for general questions."
             return
-        if not self.planning and not self.review_questions and ordinary_question(text):
-            if self.session and self._authorized(control, self.session):
-                now = clock()
-                recent = (self.last_answer and self.last_answer[0] == self.session
-                          and now < self.last_answer[1] and self.history)
-                if not recent or not refers_back(text.strip()):
-                    self.history = ()
-                if not self.history and FOLLOW.fullmatch(text.strip()):
-                    self.text = "Which topic should I explain?"
-                    self.record_reply("local")
-                    self.follow_session = self.session
-                    if self.speaker:
-                        self.speaker.say(self.text)
-                    return
-                self._ask(text.strip(), now, automatic=True)
-                return
-            if self.session or self.stopping.is_set():
-                self.text = "Session changed. No request sent."
-                return
+        text = text.strip()
+        now = clock()
+        if not text:
+            self.text = "No request captured."
+            return
+        if self.stopping.is_set() or (self.session and control is not None
+                                     and not self._authorized(control, self.session)):
+            self.text = "Session changed. No request sent."
+            return
+        if self.review_questions or requires_disclosure_review(text):
+            self.history = ()
+            if self.log:
+                self.log.emit("review_required", reason="manual_mode" if self.review_questions else "sensitive")
+            self.private_turn = True
+            self.draft = text
+            self.expiry = now + 30000
+            self.text = "Share this text with Groq? Y allows once. X discards.\\n" + text
+            return
+        if self.planning:
+            self._plan(text, now)
+            return
+        recent = (self.last_answer and self.last_answer[0] == self.session
+                  and now < self.last_answer[1] and self.history)
+        if not recent or not refers_back(text):
+            self.history = ()
+        if not self.history and FOLLOW.fullmatch(text):
+            self.text = "Which topic should I explain?"
+            self.follow_session = self.session
+            self.record_reply("local")
+            if self.speaker:
+                self.speaker.say(self.text)
+            return
+        self._ask(text, now, automatic=bool(self.session and (ordinary_question(text) or self.history)))
+
+    def _plan(self, text, now):
         self.history = ()
-        if self.log:
-            reason = ("planner" if self.planning else "manual_mode" if self.review_questions else
-                      "no_session" if not self.session else "sensitive" if self.private_turn else "ambiguous")
-            self.log.emit("review_required", reason=reason)
-        self.private_turn = True
-        self.draft = text.strip()
-        self.expiry = clock() + 30000
-        self.text = ("ENTER sends text to Groq. X discards.\n" + self.draft
-                     if self.draft else "No request captured.")
-        if self.draft:
-            print("Review cloud request in GLIDE.")
+        self.answer_only = False
+        self.sent_at = now
+        self.expiry = now + 20000
+        self.text = "Asking Groq..."
+        self.activity = "Planning steps"
+        self.future = self.pool.submit(propose, text, self.limit)
 
     def _ask(self, question, now, *, automatic=False):
         self.answer_only = automatic
@@ -538,18 +549,14 @@ class Dialogue:
                 # A discard is a transient status, never an assistant reply.
                 self.text = self.welcome
                 return "Discarded locally."
-            elif key in (10, 13):
+            elif key in (89, 121):
                 self.sent_at = now
                 if self.planning:
                     if not self._authorized(control, self.session):
                         self.interrupt()
                         self.text = "Session changed. No request sent."
                         return
-                    self.answer_only = False
-                    self.expiry = now + 20000
-                    self.text = "Asking Groq..."
-                    self.activity = "Planning steps"
-                    self.future = self.pool.submit(propose, self.draft, self.limit)
+                    self._plan(self.draft, now)
                 else:
                     self._ask(self.draft, now)
                 self.draft = ""
@@ -675,7 +682,7 @@ def run(args, link=None):
             settings()
             cloud = True
             if not getattr(args, "review_questions", False):
-                print("GLIDE: Ordinary questions go to Groq automatically. Use --review-questions for manual review.")
+                print("GLIDE: Ordinary chat and planning requests go to Groq automatically. Use --review-questions for manual review.")
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
@@ -934,7 +941,7 @@ if __name__ == "__main__":
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when Groq is configured")
-    parser.add_argument("--review-questions", action="store_true", help="Require Enter before sharing any question with Groq")
+    parser.add_argument("--review-questions", action="store_true", help="Require Y before sharing any request with Groq")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")

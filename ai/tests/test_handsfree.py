@@ -229,7 +229,7 @@ def test_optional_manual_review():
     assert d.ambient(Turn("What is Python", 300, 700, ""), c, Mock(), 1300)
     assert d.draft == "What is Python"
     d.pool.submit.assert_not_called()
-    d.update(13, c)
+    d.update(89, c)
     d.pool.submit.assert_called_once_with(glide.resolve, "What is Python")
 
 
@@ -304,7 +304,7 @@ def test_context_never_crosses_boundary(monkeypatch, change):
         d.typed("What is my address?", c)
         assert d.draft
         d.pool.submit.return_value.result.return_value = glide.Reply("Private")
-        d.update(13, c)
+        d.update(89, c)
     d.update(-1, c)
     d.typed("How does it work?", c)
     d.pool.submit.assert_called_with(glide.resolve, "How does it work?")
@@ -355,3 +355,34 @@ def test_uncertain_window_stays_local():
     assert not d.draft and not d.task and not d.future
     assert "identify the window" in d.text
     d.pool.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("raw", ["Pull up Notepad", "Fire up Calculator", "Start up Notepad",
+                                 "Set up Notepad and Calculator"])
+def test_routine_launch_without_keyboard(raw):
+    d, c = session()
+    assert addressed(raw)
+    assert d.ambient(Turn(raw, 300, 700, ""), c, Mock(), 1300)
+    d.update(-1, c)
+    d.runner.submit.assert_called_once()
+    d.pool.submit.assert_not_called()
+
+
+def test_private_review_enter_inert_y_shares_once():
+    d, c = session()
+    d.typed("What is my address?", c)
+    for key in (10, 13):
+        d.update(key, c)
+        assert d.draft
+        d.pool.submit.assert_not_called()
+    d.update(89, c)
+    assert not d.draft
+    d.pool.submit.assert_called_once_with(glide.resolve, "What is my address?")
+
+
+def test_normal_speech_automatic_even_with_action_word():
+    d, c = session()
+    text = "What is open source?"
+    assert d.ambient(Turn(text, 300, 700, ""), c, Mock(), 1300)
+    assert not d.draft
+    d.pool.submit.assert_called_once_with(glide.resolve, text)

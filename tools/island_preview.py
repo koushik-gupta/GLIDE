@@ -28,16 +28,15 @@ def demo(link):
             v = replace(v, message="Centered · demo", event=v.event+1)
         elif phase in ("idle", "reply"):
             if text:
-                phase, detail = "review", text
+                question = text.lower()
+                phase, detail = "thinking", ""
             elif key == 65:
                 phase, detail = "listening", "Simulating a voice request"
             elif age > 6:
                 v = replace(v, mode="hand" if v.mode == "head" else "head")
                 since = now
         elif phase == "listening" and age > 2.6:
-            phase, detail = "review", "Could you switch to hand mode?"
-        elif phase == "review" and key == 13:
-            question = detail.lower()
+            question = "could you switch to hand mode?"
             phase, detail = "thinking", ""
         elif phase == "thinking" and age > 1.6:
             if "hand mode" in question or "head mode" in question:

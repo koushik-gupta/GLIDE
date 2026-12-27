@@ -72,16 +72,10 @@ def classify(request, limit, catalog=()):
     if not text.isprintable() or len(text) > 4000 or SENSITIVE.search(text):
         raise Refused(BLOCKED)
     text = " ".join(text.split())
-    if PLANNER.match(text) and len({t for group in TOOLS.values() for t in group if named(t, text)}) >= 2:
-        if NEGATED.search(text) or FORBIDDEN.search(text):
-            raise Refused(BLOCKED)
-        if limit < 2:
-            raise Refused("Multiple steps are disabled. Ask for one action.")
-        return "planner"
     # Whisper returns sentence punctuation, including commas before "and".
     # Match both names exactly before allowing either app to open.
     pair = re.fullmatch(
-        r"(?:open(?: up)?|launch|start) (?:both )?(?:the |my |a )?([\w ]{1,40}?)"
+        r"(?:open(?: up)?|launch|start|set up) (?:both )?(?:the |my |a )?([\w ]{1,40}?)"
         r",? (?:and(?: then)?|&) (?:the |my |a )?([\w ]{1,40})",
         normalize_request(text), re.I)
     if pair and not NEGATED.search(text):
@@ -89,6 +83,12 @@ def classify(request, limit, catalog=()):
         apps = tuple(app_plan("open", name, catalog) for name in names)
         if all(apps):
             return Workflow(apps).check(limit)
+    if PLANNER.match(text) and len({t for group in TOOLS.values() for t in group if named(t, text)}) >= 2:
+        if NEGATED.search(text) or FORBIDDEN.search(text):
+            raise Refused(BLOCKED)
+        if limit < 2:
+            raise Refused("Multiple steps are disabled. Ask for one action.")
+        return "planner"
     # Preserve the existing single navigation shortcut, including its privacy checks.
     try:
         single = plan(text, catalog)

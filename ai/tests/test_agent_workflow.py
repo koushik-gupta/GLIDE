@@ -161,12 +161,12 @@ FIRST = {"tool": "open", "target": "notepad", "query": ""}
 SECOND = {"tool": "open", "target": "calculator", "query": ""}
 
 
-def test_cloud_plan_requires_two_distinct_decisions(session, monkeypatch):
+def test_cloud_plan_starts_directly_but_execution_requires_review(session, monkeypatch):
     d, c, _ = session
     mock = Mock(return_value=json.dumps({"steps": [FIRST, SECOND]}))
     monkeypatch.setattr(planner, "ask", mock)
     d.typed(REQUEST, c)
-    assert d.draft == REQUEST and not d.pool.submit.called
+    assert not d.draft and d.future
     d.update(13, c)
     assert d.activity == "Planning steps"
     d.pool.submit.assert_called_once_with(planner.propose, REQUEST, 10)

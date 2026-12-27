@@ -59,7 +59,7 @@ cmake --build build --config Release --target glide_glass --parallel
 
 Check the terminal for **GLIDE backdrop: Windows live glass**. Click the glider. Move the panel across the boundary between a dark and a light window. The material should change underneath the text. Click away and check that the logo has no rectangular surround. If the terminal reports **Clear overlay**, verify that build/bin/Release/glide_glass.dll exists and that Windows supports the live brush. If transparency is disabled in Windows, enable Transparency effects in Settings → Personalization → Colors and relaunch.
 
-Click the microphone for a simulated request. Press Enter to simulate sending, then Y to preview the mode change. Type a general question to preview an answer. Click outside and move the pointer over the glider. The wings should keep moving gently while the launcher stays in place, even as simulated events arrive. Reopen the panel and check **… → Recent activity** for the latest events.
+Click the microphone for a simulated request. Press Y to preview the proposed mode change. Type a general question to preview an answer. Click outside and move the pointer over the glider. The wings should keep moving gently while the launcher stays in place, even as simulated events arrive. Reopen the panel and check **… → Recent activity** for the latest events.
 
 ## Use your Windows session
 
@@ -78,7 +78,7 @@ Omit --assistant to keep local commands only. Add --mode hand to start with hand
 | Ctrl+Alt+Home | Center and recalibrate while active |
 | A or microphone | Start a voice request. Wait for the listening prompt |
 | / or click the field | Type a request. Enter submits it. Ordinary questions skip review by default |
-| Enter during review | Send the displayed request to Groq within 30 seconds |
+| Y during privacy review | Share the displayed text with Groq once within 30 seconds |
 | Y during action review | Confirm within 10 seconds. Aim first for pointer actions |
 | X | Discard a review, ignore a pending answer or stop speech |
 | C | Recenter |

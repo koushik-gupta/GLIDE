@@ -46,7 +46,7 @@ class Turn:
 
 # An imperative must start the utterance. Never extract an action from narration.
 DIRECT = re.compile(
-    r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|go to|take me to|search|"
+    r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|pull up|fire up|start up|go to|take me to|search|"
     r"look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|"
     r"check|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
 NEGATIVE = re.compile(
