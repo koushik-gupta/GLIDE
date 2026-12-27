@@ -40,6 +40,10 @@ def _request(command, valid):
         return f"Windows media unavailable ({type(exc).__name__})"
 
 
+def media_enabled(control):
+    return control.armed or getattr(control, "assistant_active", False) is True
+
+
 class Media:
     def __init__(self):
         self.pool = ThreadPoolExecutor(max_workers=1)
@@ -47,7 +51,7 @@ class Media:
         self.cancel = Event()
 
     def submit(self, command, control, start, now):
-        if not control.armed or not control.armed_since <= start <= now or now-start > 5000:
+        if not media_enabled(control) or not control.armed_since <= start <= now or now-start > 5000:
             return "Arm GLIDE and repeat the media request"
         if self.pending:
             return "Media request in progress"
@@ -55,7 +59,7 @@ class Media:
         deadline = monotonic() + 1.5
 
         def valid():
-            return (not self.cancel.is_set() and control.armed and control.epoch == epoch
+            return (not self.cancel.is_set() and media_enabled(control) and control.epoch == epoch
                     and monotonic() < deadline)
 
         self.pending = self.pool.submit(_request, command, valid)

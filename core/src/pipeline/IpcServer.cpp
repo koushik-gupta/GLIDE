@@ -1169,7 +1169,7 @@ bool IpcServer::process_single_line(
             return false;
         }
 
-        if (m_bridge) m_bridge->pause();
+        if (m_bridge) m_bridge->begin_session();
         handshake_done    = true;
         session_id        = env.session_id;
         last_seq          = env.sequence;

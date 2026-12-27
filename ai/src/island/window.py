@@ -706,6 +706,11 @@ class Island(QWidget):
             p.restore()
         if self.collapsed and u == 0 and phase == "listening":
             listening_cue(p, self.t, self.energy, v.detail.startswith("Preparing"))
+        if self.collapsed and u == 0 and v.ambient and phase in ("idle", "reply"):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(LIVE))
+            radius = 3.0 + 2.5 * min(1., self.energy)
+            p.drawEllipse(QPointF(self.width()/2+24, self.height()/2-12), radius, radius)
         if self.collapsed and u == 0 and phase == "observing":
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#ffc560"))
@@ -746,6 +751,8 @@ class Island(QWidget):
             title = {"starting": "Getting ready…", "idle": "How can I help?" if v.assistant else "Glide is ready",
                      "listening": "Listening…", "thinking": "Thinking…"}[phase]
             prompt = "Say “Hey Glide” or press A to talk" if v.assistant else "Local commands are available"
+            if v.hands_free:
+                prompt = "Listening locally · Just ask" if v.ambient else "Voice paused or unavailable"
             sub = {"starting": "Starting local voice recognition",
                    "idle": "Press A to simulate voice or type below" if self.preview else prompt,
                    "listening": v.detail, "thinking": v.activity or "Waiting for your assistant"}[phase]

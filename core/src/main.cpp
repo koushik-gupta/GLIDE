@@ -51,7 +51,7 @@ namespace {
     LRESULT CALLBACK observe_mouse(int code, WPARAM message, LPARAM data) {
         if (code == HC_ACTION && bridge_gate.enabled()) {
             const auto* event = reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
-            if (!(event->flags & LLMHF_INJECTED)) bridge_gate.pause();
+            if (!(event->flags & LLMHF_INJECTED)) bridge_gate.physical_override();
         }
         return CallNextHookEx(nullptr, code, message, data);
     }
@@ -72,13 +72,15 @@ int main(int argc, char* argv[]) {
     bool bridge_only = false;
     bool hand_only = false;
     bool hand_buttons = false;
-    bool voice_controls = false;
+    bool voice_controls = false, hands_free = false;
     unsigned long parent_pid = 0;
     int64_t watchdog_ms = gestureflow::pipeline::IpcServer::DEFAULT_WATCHDOG_MS;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint") == 0 && i + 1 < argc) {
             custom_endpoint = argv[++i];
+        } else if (std::strcmp(argv[i], "--hands-free") == 0) {
+            hands_free = true;
         } else if (std::strcmp(argv[i], "--voice-controls") == 0) {
             voice_controls = true;
         } else if (std::strcmp(argv[i], "--enable-hand-buttons") == 0) {
@@ -148,6 +150,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         if (hand_only) bridge_gate.enable_hand_mode(hand_buttons, voice_controls);
+        if (hands_free) bridge_gate.enable_hands_free();
         ipc_server.restrict_to_bridge(bridge_gate);
     }
 #else

@@ -12,6 +12,7 @@ import numpy as np
 from .audio.capture import AudioCapture, AudioCaptureConfig
 from .audio.utterance_manager import UtteranceConfig, UtteranceManager
 from .audio.vad import SileroVadDetector
+from .handsfree import QuietGate, TurnFilter
 from .commands import COMMANDS, CommandFilter, Decision
 from .recognition import FasterWhisperSttProvider, SttConfig
 from .recognition.vosk_stt import VoskProvider
@@ -97,6 +98,10 @@ def _listen_once(args, stop, events, recovering=False):
     desktop = getattr(args, "desktop", False)
     failed = Event()
     request = getattr(args, "question", None)
+    ambient = desktop and request is not None and getattr(args, "hands_free", False)
+    turn_filter = TurnFilter()
+    gate = QuietGate()
+    generation = 0
 
     def send(*event):
         if not failed.is_set() and not stop.is_set():
@@ -119,7 +124,7 @@ def _listen_once(args, stop, events, recovering=False):
         if not vad.using_onnx:
             raise RuntimeError(vad.backend_error)
         providers = {}
-        for name in args.engines:
+        for name in (() if ambient else args.engines):
             if name == "vosk":
                 provider = (VoskProvider(args.vosk_model, wake=True) if request is not None
                             else VoskProvider(args.vosk_model))
@@ -130,7 +135,21 @@ def _listen_once(args, stop, events, recovering=False):
             providers[name] = provider
             stack.callback(provider.close)
         if request is not None:
-            whisper = None
+            # A single unrestricted recognizer avoids a second resident model and
+            # prevents a small command grammar from forcing conversation into clicks.
+            whisper = (FasterWhisperSttProvider(SttConfig(
+                model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True))
+                if ambient else None)
+
+            def transcribe_turn(clip, ticket):
+                start = clip.t_speech_start_monotonic_ms
+                end = clip.t_speech_end_monotonic_ms
+                result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
+                if ticket != generation or not args.ambient_enabled.is_set():
+                    return
+                turn = turn_filter.accept(result, start, end, start < args.follow_until)
+                if turn:
+                    send("turn", turn)
 
             def transcribe_question(clip):
                 nonlocal whisper
@@ -149,7 +168,7 @@ def _listen_once(args, stop, events, recovering=False):
                 whisper.close()
 
         stack.callback(close_whisper)
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(providers)))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=max(1, len(providers))))
         pending = {}
         capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6,
                                                    callback_stall_ms=1500 if desktop else 500),
@@ -161,14 +180,18 @@ def _listen_once(args, stop, events, recovering=False):
             raise RuntimeError(capture.last_error[1])
         if not recovering:
             send("ready", capture.device_name)
-        segmenter = UtteranceManager(UtteranceConfig(
-            min_speech_duration_ms=96, min_silence_duration_ms=224, max_utterance_seconds=5))
+        config = UtteranceConfig(
+            min_speech_duration_ms=128 if ambient else 96,
+            min_silence_duration_ms=448 if ambient else 224,
+            max_utterance_seconds=8 if ambient else 5)
+        segmenter = UtteranceManager(config)
         question_segmenter = UtteranceManager(UtteranceConfig(
             min_silence_duration_ms=700, max_utterance_seconds=12))
         question_until = 0
         speaker = getattr(args, "speaker", None)
         last = None
-        blocked = recovering
+        blocked = recovering or ambient
+        sleeping = False
         quiet = 0
         while not stop.is_set():
             for name, future in list(pending.items()):
@@ -187,6 +210,7 @@ def _listen_once(args, stop, events, recovering=False):
                 continue
             if last and (frame.frame_index != last.frame_index + 1 or
                          frame.captured_monotonic_ms - last.captured_monotonic_ms > 200):
+                generation += 1
                 segmenter.reset()
                 question_segmenter.reset()
                 if question_until:
@@ -196,13 +220,20 @@ def _listen_once(args, stop, events, recovering=False):
                 blocked, quiet = True, 0
                 send("notice", "Audio gap - waiting for quiet")
             last = frame
-            if speaker and speaker.muted(frame.captured_monotonic_ms):
-                segmenter.reset()
-                question_segmenter.reset()
-                vad.reset_states()
+            muted = speaker and speaker.muted(frame.captured_monotonic_ms)
+            if muted or (ambient and not recovering and not args.ambient_enabled.is_set()
+                         and not question_until and not request.is_set()):
+                if not sleeping:
+                    generation += 1
+                    segmenter.reset()
+                    question_segmenter.reset()
+                    vad.reset_states()
+                    sleeping = True
                 blocked, quiet = True, 0
                 continue
-            assessment = vad.evaluate_frame(frame)
+            sleeping = False
+            assessment = (gate.evaluate(vad, frame, segmenter.in_speech)
+                          if ambient and not question_until else vad.evaluate_frame(frame))
             if frame.frame_index % 4 == 0:
                 send("level", assessment.speech_probability)
             if blocked:
@@ -214,6 +245,7 @@ def _listen_once(args, stop, events, recovering=False):
                 continue
             if request is not None and request.is_set():
                 request.clear()
+                generation += 1
                 segmenter.reset()
                 question_segmenter.reset()
                 question_until = frame.captured_monotonic_ms + 7000
@@ -230,8 +262,14 @@ def _listen_once(args, stop, events, recovering=False):
                     pending["question"] = pool.submit(transcribe_question, clip)
                     blocked, quiet = True, 0
                 continue
-            if "question" in pending:
+            if "question" in pending or "ambient" in pending:
+                # Never start a second transcription halfway through a sentence.
+                if ambient and assessment.is_speech_continuing:
+                    blocked, quiet = True, 0
                 continue
+            if ambient and not segmenter.in_speech:
+                # A short reply window after a handled request allows quicker follow-ups.
+                config.min_silence_duration_ms = 352 if frame.captured_monotonic_ms < args.follow_until else 480
             onset, utterance = segmenter.process_frame(frame, assessment)
             if onset and getattr(args, "desktop", False):
                 send("onset", onset.t_speech_start_monotonic_ms)
@@ -239,6 +277,12 @@ def _listen_once(args, stop, events, recovering=False):
                 continue
             start = utterance.t_speech_start_monotonic_ms
             end = utterance.t_speech_end_monotonic_ms
+            if ambient:
+                if end-start > 7600 or utterance.audio_duration_ms >= 8000:
+                    blocked, quiet = True, 0
+                    continue
+                pending["ambient"] = pool.submit(transcribe_turn, utterance, generation)
+                continue
             if end - start > 4000:
                 blocked, quiet = True, 0
             for name, provider in providers.items():

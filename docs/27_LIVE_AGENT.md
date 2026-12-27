@@ -33,7 +33,17 @@ Registration writes a Native Messaging manifest beside the executable and a per-
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --engine build-windows\bin\Release\gestureflow_core.exe
 ~~~
 
-Omit --browser to disable the relay. Add --voice-only to skip the webcam. For browser actions, open an ordinary HTTPS page and click the pinned extension once **after** GLIDE starts. ON means the browser port opened. OFF indicates the native host disconnected. Click again to disconnect. Use a single connected browser per session. Arm with Ctrl+Shift+G after using the physical mouse. Say Hey Glide, wait for the listening waveform, then give a command. You can also type in GLIDE.
+Omit --browser to disable the relay. Add --voice-only to skip the webcam. For browser actions, open an ordinary HTTPS page and click the pinned extension once **after** GLIDE starts. ON means the browser port opened. OFF indicates the native host disconnected. Click again to disconnect. Use a single connected browser per session. With --assistant, the new engine starts the first session automatically. Wait for the mint dot on the floating logo, then speak normally. You can also type in GLIDE.
+
+## Hands-free listening
+
+Try “Open Notepad and Calculator”, “Could you check system status?”, “Scroll down” or “Pause the video”. For a pointer click, use “Click here” or “Please click”. A bare “click” or “hold” is ignored. For 12 seconds after a handled request, GLIDE accepts short media follow-ups such as “pause” and waits slightly less for the end of a sentence. This window does not grant extra permissions.
+
+- While active, the microphone runs locally. The mint dot reacts to voice activity. GLIDE skips quiet blocks before Silero VAD, uses one CPU INT8 Whisper model for completed speech, and drops stale, overlapping and low-confidence turns. The first launch may download the model. Use --voice-only to save camera and tracking work. Keep the default tiny.en model for lower resource use.
+- Ordinary conversation, quoted commands and negations are filtered heuristically. This is not speaker identification. A person or a recording saying a clear request can trigger the assistant. Use headphones or append --wake-word for the previous manually armed workflow in shared spaces. That mode still recognizes short local commands while armed.
+- GLIDE ignores microphone input during its own spoken replies and while a proposal or review is pending. Press Enter in GLIDE to share a reviewed question with Groq or X to discard. Y is still required for sensitive proposals. Background audio is never sent to Groq. Press A for an explicit question if your wording is being filtered.
+- Physical mouse activity stops cursor injection and invalidates pending work. New app and media requests remain available. Ctrl+Shift+G restores cursor control after mouse takeover. From active cursor control, Ctrl+Shift+G pauses both input and ambient recognition. The local microphone stream stays open during pause. Ctrl+Shift+Q exits and closes it. A reconnect or watchdog pause never automatically rearms.
+- Test on your own headset before relying on hands-free actions. With a harmless window focused, try “I told him to open Calculator”, “Do not click here”, “Open Calculator”, and “Check system status”. Only the final two should act. Verify a physical mouse movement cancels pending work and voice cannot approve a proposal.
 
 ## Try these commands
 

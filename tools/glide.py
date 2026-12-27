@@ -39,6 +39,8 @@ class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
         self.last_answer = None
         self.voice_offline = False
+        self.hands_free = False
+        self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
         self.stopping = stopping or Event()
@@ -69,7 +71,7 @@ class Dialogue:
 
     @staticmethod
     def _session(control):
-        if control is None or not control.armed:
+        if control is None or not (control.armed or getattr(control, "assistant_active", False) is True):
             return None
         return (control.epoch, control.mode)
 
@@ -81,6 +83,37 @@ class Dialogue:
                          (control.pointer.status == "tracking"
                           and control.pointer.epoch == control.epoch
                           and control.since <= self.sent_at)))
+
+    def ambient(self, turn, control, media, now):
+        """Only finalized local requests may enter the existing session and approval flow."""
+        session = self._session(control)
+        if (not self.hands_free or not self.ambient_ready or not session or self.voice_offline
+                or self.stopping.is_set() or self.waiting or self.draft or self.proposal
+                or self.task or self.running or self.future
+                or (self.speaker and self.speaker.muted())
+                or turn.start < max(control.armed_since, control.voice_since)
+                or not 0 <= now - turn.end <= 2400):
+            return False
+        if turn.command:
+            if turn.command in MEDIA:
+                control.message = media.submit(turn.command, control, turn.start, now)
+            elif control.armed:
+                control.command(turn.command, turn.start, now)
+            else:
+                control.message = "Mouse override · Ctrl+Shift+G resumes cursor"
+                return False
+            return True
+        self.session = session
+        if not self._authorized(control, session):
+            self.session = None
+            return False
+        previous = self.text
+        self.review(turn.text, control, media)
+        if self.task or self.draft:
+            return True
+        if self.text.startswith(("No exact match", "I couldn't match", "Request blocked")):
+            self.text = previous
+        return False
 
     def begin(self, control):
         if self.voice_offline:
@@ -230,7 +263,8 @@ class Dialogue:
             # Ask the native gate again immediately before dispatch. A physical
             # override or emergency stop can happen between camera frames.
             info = control.hand.health()
-            return (info["bridge_active"] and info["bridge_epoch"] == session[0]
+            return ((info["bridge_active"] or info.get("assistant_active") is True)
+                    and info["bridge_epoch"] == session[0]
                     and clock() < self.deadline and self._authorized(control, session))
 
         task.validate()
@@ -476,6 +510,9 @@ def run(args, link=None):
     if not args.engine.is_file():
         raise RuntimeError("Build gestureflow_core first.")
     args.desktop = True
+    args.hands_free = args.assistant and not getattr(args, "wake_word", False)
+    args.ambient_enabled = Event()
+    args.follow_until = 0
     args.engines = ("vosk",)
     cloud = False
     args.question = Event() if args.assistant else None
@@ -492,7 +529,8 @@ def run(args, link=None):
             stack.callback(camera.close)
         endpoint = rf"\\.\pipe\gestureflow-input-bridge-{uuid.uuid4().hex}"
         proc = subprocess.Popen([str(args.engine.resolve()), "--hand-only", "--enable-hand-buttons",
-                                 "--voice-controls", "--parent-pid", str(os.getpid()),
+                                 "--voice-controls", *(["--hands-free"] if args.hands_free else []),
+                                 "--parent-pid", str(os.getpid()),
                                  "--endpoint", endpoint],
                                 env={k: v for k, v in os.environ.items() if k.upper() != "GROQ_API_KEY"})
         stack.callback(stop_engine, proc)
@@ -503,7 +541,9 @@ def run(args, link=None):
         control = UnifiedControl(client, args.mode)
         control.voice_only = camera is None
         info = control.hand.health()
-        if info["bridge_active"] or not info.get("voice_controls"):
+        if args.hands_free and not info.get("hands_free"):
+            raise RuntimeError("Rebuild gestureflow_core for hands-free mode, or use --wake-word.")
+        if (info["bridge_active"] and not args.hands_free) or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
         events, stop = Queue(maxsize=64), Event()
         pool = ThreadPoolExecutor(max_workers=1)
@@ -519,6 +559,9 @@ def run(args, link=None):
             runner.start_discovery()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
+        dialogue.hands_free = args.hands_free
+        if args.hands_free:
+            dialogue.text = dialogue.welcome = "Listening locally · Speak a request or press A."
         worker = Thread(target=listen, args=(args, stop, events), daemon=True)
         worker.start()
         stack.callback(worker.join, timeout=1)
@@ -556,6 +599,16 @@ def run(args, link=None):
                 event += 1
                 if dialogue.text in ("Calibrating", "Show your face", "Show your hand", "Hold still"):
                     dialogue.text = progress
+            if args.hands_free:
+                dialogue.ambient_ready = bool(control.assistant_active and not (
+                    dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
+                    or dialogue.running or dialogue.future or offline))
+                if dialogue.ambient_ready:
+                    args.ambient_enabled.set()
+                else:
+                    args.ambient_enabled.clear()
+                if not control.assistant_active or control.armed_since > args.follow_until - 12000:
+                    args.follow_until = 0
             if link and (ready or offline) and typed:
                 dialogue.typed(typed, control)
             if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):
@@ -579,7 +632,7 @@ def run(args, link=None):
                     ready = True
                     if offline_message and dialogue.text == offline_message:
                         dialogue.text = dialogue.welcome
-                    control.message = "Local voice ready"
+                    control.message = "Listening locally" if args.hands_free else "Local voice ready"
                 elif kind == "error":
                     raise RuntimeError(data[0])
                 elif kind in ("notice", "offline"):
@@ -594,6 +647,11 @@ def run(args, link=None):
                         offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")
                     control.audio_gap(clock())
                     control.message = data[0]
+                elif kind == "turn":
+                    if dialogue.ambient(data[0], control, media, clock()):
+                        args.follow_until = clock() + 12000
+                        key = -1
+                        event += 1
                 elif kind == "wake":
                     dialogue.begin(control)
                 elif kind == "listening" and dialogue.waiting:
@@ -680,6 +738,7 @@ if __name__ == "__main__":
     parser.add_argument("--voice-only", action="store_true", help="Skip the camera and use voice without tracking")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
+    parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and optional confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",

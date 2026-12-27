@@ -23,13 +23,26 @@ class BridgeGate {
 #else
     static constexpr bool virtual_desktop = false;
 #endif
-    bool hand = false, buttons = false, voice = false;
+    bool hand = false, buttons = false, voice = false, hands_free = false;
+    // The center bit alone denotes voice without pointer ownership.
+    static constexpr uint64_t voice_only = center;
 
 public:
     void enable_hand_mode(bool allow_buttons, bool voice_controls = false) noexcept {
         hand = true;
         buttons = allow_buttons;
         voice = voice_controls;
+    }
+    void enable_hands_free() noexcept { hands_free = hand && voice; }
+    void begin_session() noexcept {
+        // A new process may start once. Reconnect, pause and watchdog never rearm.
+        uint64_t initial = 0;
+        if (!hands_free || !state.compare_exchange_strong(initial, 4 | active)) pause();
+    }
+    void physical_override() noexcept {
+        auto old = state.load();
+        while ((old & active) && !state.compare_exchange_weak(
+            old, ((old | 3ULL) + 1) | (hands_free ? voice_only : 0))) {}
     }
     bool hand_mode() const noexcept { return hand; }
     uint64_t epoch() const noexcept { return state.load(); }
@@ -48,7 +61,9 @@ public:
             + ",\"hand_buttons\":" + (buttons ? "true" : "false")
             + ",\"hand_mode\":" + (hand ? "true" : "false")
             + ",\"bridge_active\":" + ((snapshot & active) ? "true" : "false")
-            + ",\"bridge_center\":" + ((snapshot & center) ? "true" : "false");
+            + ",\"hands_free\":" + (hands_free ? "true" : "false")
+            + ",\"assistant_active\":" + ((hands_free && (snapshot & 3)) ? "true" : "false")
+            + ",\"bridge_center\":" + ((snapshot & center) && (snapshot & active) ? "true" : "false");
     }
 
     bool allows(const protocol::MessageEnvelope& env) const {

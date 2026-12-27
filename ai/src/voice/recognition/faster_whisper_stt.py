@@ -28,6 +28,8 @@ class FasterWhisperSttProvider(SttProvider):
         # The general transcription fallback retries uncertain clips at multiple
         # temperatures. Give each preview command a single deterministic pass.
         options = {}
+        if self._cfg.single_pass:
+            options = dict(temperature=0.0, without_timestamps=True, condition_on_previous_text=False)
         if self._cfg.short_commands:
             options = dict(temperature=0.0, without_timestamps=True,
                            condition_on_previous_text=False, max_new_tokens=32)

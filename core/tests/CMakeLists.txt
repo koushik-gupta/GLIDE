@@ -103,3 +103,7 @@ add_executable(gestureflow_test_host
     ${PLATFORM_BACKEND_SOURCES}
 )
 configure_glide_test_target(gestureflow_test_host)
+
+add_executable(test_hands_free test_hands_free.cpp)
+target_include_directories(test_hands_free PRIVATE ${CMAKE_SOURCE_DIR}/core/include)
+add_test(NAME hands_free_startup COMMAND test_hands_free)

@@ -18,6 +18,8 @@ class View:
     expiry: int = 0
     event: int = 0
     activity: str = ""
+    ambient: bool = False
+    hands_free: bool = False
 
     @property
     def identity(self):
@@ -29,7 +31,7 @@ def snapshot(dialogue, control, ready, level, event):
     if control.scroll_until:
         status = "scroll up" if control.direction > 0 else "scroll down"
     if not control.armed:
-        status = "paused"
+        status = "voice only" if getattr(control, "assistant_active", False) is True else "paused"
     phase, detail = "idle", ""
     if dialogue.proposal:
         phase, detail = "proposal", dialogue.proposal
@@ -49,7 +51,9 @@ def snapshot(dialogue, control, ready, level, event):
     elif not ready:
         phase = "starting"
     return View(phase, detail, control.mode, status, control.message, ready,
-                dialogue.request is not None, level, dialogue.expiry, event, dialogue.activity)
+                dialogue.request is not None, level, dialogue.expiry, event, dialogue.activity,
+                ready and dialogue.ambient_ready and not dialogue.voice_offline and
+                not (dialogue.speaker and dialogue.speaker.muted()), dialogue.hands_free)
 
 
 class Link:

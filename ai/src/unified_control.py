@@ -21,6 +21,7 @@ class UnifiedControl:
         self.mode = mode
         self.epoch = None
         self.armed = False
+        self.assistant_active = False
         self.voice_only = False
         self.armed_since = 0
         self.anchor = None
@@ -85,6 +86,7 @@ class UnifiedControl:
         if not info.get("voice_controls"):
             raise RuntimeError("Rebuild gestureflow_core before using voice controls.")
         self.armed = info["bridge_active"]
+        self.assistant_active = info.get("assistant_active") is True
         if info["bridge_epoch"] != self.epoch:
             self.armed_since = now
             self.reset(now)

@@ -1,0 +1,116 @@
+"""Local, whole-turn addressee heuristics. Never call a model or dispatch in this module."""
+from dataclasses import dataclass
+import re
+
+import numpy as np
+
+from .audio.vad import VadFrameAssessment
+from .commands import interpret
+
+SILENT = VadFrameAssessment(0., False, False, False, 0, 0.)
+
+
+class QuietGate:
+    """Skip ONNX on quiet blocks. A short tail lets Silero finish speech normally."""
+    def __init__(self):
+        self.noise = .0006
+        self.tail = 0
+
+    def evaluate(self, vad, frame, speaking):
+        samples = frame.samples
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        threshold = min(.004, max(.00035, self.noise * 1.8))
+        if not speaking and rms < threshold and not self.tail:
+            self.noise += .035 * (rms - self.noise)
+            return SILENT
+        result = vad.evaluate_frame(frame)
+        if result.is_speech_continuing:
+            self.tail = 16
+        elif self.tail:
+            self.tail -= 1
+            if not self.tail:
+                vad.reset_states()
+        elif not speaking:
+            self.noise += .025 * (min(.003, rms) - self.noise)
+        return result
+
+
+@dataclass(frozen=True)
+class Turn:
+    text: str
+    start: int
+    end: int
+    command: str
+
+
+# An imperative must start the utterance. Never extract an action from narration.
+DIRECT = re.compile(
+    r"^(?:open|launch|start|focus|switch to|visit|bring up|go to|take me to|search|"
+    r"look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|"
+    r"check|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
+NEGATIVE = re.compile(
+    r"\b(?:never|not|don't|dont|do not|no|instead|avoid|unless|if|cancel|actually|"
+    r"said|saying that|told|asked|asking|he says|she says|you should|subscribe|"
+    r"thanks for watching|forget it|wait|stop talking)\b", re.I)
+DANGEROUS = {"click", "double click", "right click", "hold"}
+
+
+def addressed(raw, followup=False):
+    text = " ".join(raw.replace("’", "'").split()).strip().rstrip("!.?")
+    if not text or len(text) > 300 or re.search(r"[!?;]|\.\s|[“”\"]", text):
+        return ""
+    if NEGATIVE.search(text):
+        return ""
+    named = re.match(r"^(?:hey |okay |ok )?glide\b[, ]*", text, re.I)
+    if named:
+        text = text[named.end():]
+    polite = re.match(r"^(?:(?:please|could you|can you|would you|will you|i need you to|i want you to)[, ]+){1,3}", text, re.I)
+    body = text[polite.end():] if polite else text
+    if not body or body.casefold() in {"yes", "confirm", "approve", "okay", "ok", "thank you"}:
+        return ""
+    command = interpret(body)
+    if command:
+        # Require explicit pointing language or an address for potentially destructive input.
+        if command in DANGEROUS and not (named or polite or re.search(r"\b(?:here|there|this|that|mouse button)\b", body, re.I)):
+            return ""
+        if body.lower() in {"play", "pause", "resume", "drop it", "let go"} and not (followup or named or polite):
+            return ""
+        return body
+    if re.fullmatch(r"(?:open|start|show me|check|look up|read|watch|write|search|save|find)(?: it| that| this)?", body, re.I):
+        return ""
+    if DIRECT.match(body):
+        return body
+    # Questions require local Enter review before any cloud transmission.
+    if named or (polite and re.match(r"^(?:tell me|help me|explain|summarize|describe|compare|give me)\b", body, re.I)):
+        return body
+    if re.match(r"^(?:what is|what's|who is|how (?:do|can) I|explain|tell me about)\s+\S+", body, re.I):
+        return body
+    if followup and re.match(r"^(?:and what about|what about|explain that|tell me more|make it shorter)\b", body, re.I):
+        return body
+    return ""
+
+
+class TurnFilter:
+    def __init__(self):
+        self.previous = None
+        self.last_end = -1
+
+    def accept(self, result, start, end, followup=False):
+        m = result.metrics
+        if start < self.last_end or not 128 <= end-start <= 7600:
+            return None
+        self.last_end = end
+        if not (0 <= result.t_stt_complete_monotonic_ms-end <= 2200
+                and -.72 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .4):
+            return None
+        text = addressed(result.transcript_raw, followup)
+        if not text:
+            return None
+        command = interpret(text)
+        if command in DANGEROUS and (m.avg_logprob < -.5 or m.no_speech_prob >= .2):
+            return None
+        identity = command or text.casefold()
+        if self.previous and self.previous[0] == identity and start-self.previous[1] < 750:
+            return None
+        self.previous = identity, end
+        return Turn(text, start, end, command)

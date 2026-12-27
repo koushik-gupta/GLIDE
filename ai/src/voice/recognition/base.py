@@ -22,6 +22,7 @@ class SttConfig:
     model_dir:Optional[str]=None
     short_commands:bool=False
     initial_prompt:str="GLIDE voice commands: click, pause, resume, scroll, stop, cancel"
+    single_pass:bool=False
 
 @dataclass(frozen=True)
 class SttResult:
