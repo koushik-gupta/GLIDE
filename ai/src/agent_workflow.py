@@ -4,7 +4,7 @@ import json
 import re
 import unicodedata
 
-from agent_policy import ALIASES, BLOCKED, Plan, Refused, SENSITIVE, TOOLS, normalize_request, plan
+from agent_policy import ALIASES, BLOCKED, Plan, Refused, SENSITIVE, TOOLS, app_plan, normalize_request, plan
 from glide_assistant import AssistantError, ask
 from voice.intent import _unique
 
@@ -49,7 +49,7 @@ class Workflow:
         step = self.steps[index]
         if step.tool != "focus":
             return None
-        replacement = Plan("open", step.target)
+        replacement = Plan("open", step.target, app=step.app)
         if replacement in self.steps:
             return None
         updated = self.steps[:index] + (replacement,) + self.steps[index+1:]
@@ -66,7 +66,7 @@ class Workflow:
         return "\n".join(f"{i}. {s.label}" for i, s in enumerate(self.steps, 1))
 
 
-def classify(request, limit):
+def classify(request, limit, catalog=()):
     """Return a local workflow, 'planner' for reviewed planning, or None for chat."""
     text = unicodedata.normalize("NFKC", request).replace("’", "'").strip()
     if not text.isprintable() or len(text) > 4000 or SENSITIVE.search(text):
@@ -86,11 +86,12 @@ def classify(request, limit):
         normalize_request(text), re.I)
     if pair and not NEGATED.search(text):
         names = tuple(ALIASES.get(name, name) for name in map(str.lower, pair.groups()))
-        if all(name in TOOLS["open"] for name in names):
-            return Workflow(tuple(Plan("open", name) for name in names)).check(limit)
+        apps = tuple(app_plan("open", name, catalog) for name in names)
+        if all(apps):
+            return Workflow(apps).check(limit)
     # Preserve the existing single navigation shortcut, including its privacy checks.
     try:
-        single = plan(text)
+        single = plan(text, catalog)
     except Refused:
         single = None
         if not SEPARATOR.search(text):
@@ -102,7 +103,7 @@ def classify(request, limit):
         return None
     if NEGATED.search(text) or FORBIDDEN.search(text):
         raise Refused(BLOCKED)
-    steps = tuple(plan(part) for part in parts)
+    steps = tuple(plan(part, catalog) for part in parts)
     if not all(steps):
         raise Refused("I couldn't verify every step. No actions taken.")
     return Workflow(steps).check(limit)
@@ -139,6 +140,8 @@ def propose(request, limit):
         steps = []
         for row in data["steps"]:
             if type(row) is not dict or set(row) != {"tool", "target", "query"}:
+                raise ValueError()
+            if row["tool"] not in TOOLS:
                 raise ValueError()
             step = Plan(**row)
             if not named(step.target, request) or step.query not in request:

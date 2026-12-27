@@ -20,6 +20,9 @@ FOLDER_IDS = {
     "videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
     "programs": "905E63B6-C1BF-494E-B29C-65B732D3D21A",
     "programs86": "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E",
+    "start": "A77F5D77-2E2B-44C3-A6A2-ABA601054A51",
+    "common_start": "0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8",
+    "roaming": "3EB685DB-65F9-4CF6-A03A-E3EF65729F3D",
     "local": "F1B32785-6FBA-4FCF-9D55-7B8E7F157091",
 }
 INSTALL = {"chrome": "Google/Chrome/Application/chrome.exe",
@@ -140,9 +143,10 @@ def perform(plan, valid, retries=2):
     plan.validate()
     if not valid():
         return Outcome("Cancelled before launch.")
-    web = plan.tool in ("visit", "search")
+    web = plan.tool in ("visit", "search", "domain")
     folder = plan.tool == "folder"
     app = "explorer" if folder else browser() if web or plan.target == "browser" else plan.target
+    label = plan.target if plan.app else APPS[app]
     args = []
     if web:
         args = [plan.url]
@@ -153,7 +157,13 @@ def perform(plan, valid, retries=2):
         args = [str(path)]
     launchable = True
     try:
-        exe = executable(app)
+        if plan.app:
+            from agent_catalog import inspect, roots
+            exe = Path(plan.app.path)
+            if inspect(plan.target, exe, tuple(roots())) != plan.app:
+                raise Refused("App installation changed. Refresh apps and retry.")
+        else:
+            exe = executable(app)
     except Refused:
         # User installs may be focused but never started from a writable path.
         if plan.tool != "focus" or app != "code":
@@ -172,13 +182,17 @@ def perform(plan, valid, retries=2):
             if hwnd:
                 break
         if not hwnd:
-            return Outcome(f"No matching {APPS[app]} window found.", missing_window=launchable)
+            return Outcome(f"No matching {label} window found.", missing_window=launchable)
         if valid() and focus(hwnd, valid):
-            return Outcome(f"Switched to {APPS[app]}.", True)
+            return Outcome(f"Switched to {label}.", True)
         return Outcome("Windows did not confirm the focus change.")
     if not valid():
         return Outcome("Cancelled before launch.")
     before = find_window(app, exe) if not (web or folder) else None
+    if not valid():
+        return Outcome("Cancelled before launch.")
+    if plan.app and inspect(plan.target, exe, tuple(roots())) != plan.app:
+        raise Refused("App changed before launch.")
     if not valid():
         return Outcome("Cancelled before launch.")
     proc = spawn(exe, args)
@@ -193,16 +207,16 @@ def perform(plan, valid, retries=2):
             if hwnd:
                 if web:
                     kind = "search" if plan.tool == "search" else "link"
-                    return Outcome(f"Sent the {kind} to {APPS[app]}. Page loading is unverified.")
+                    return Outcome(f"Sent the {kind} to {label}. Page loading is unverified.")
                 if folder:
                     return Outcome(f"Requested {FOLDERS[plan.target]}. Folder contents unverified.")
                 # A window that already existed is insufficient evidence.
                 if hwnd != before:
-                    return Outcome(f"A new {APPS[app]} window is available.", True)
+                    return Outcome(f"A new {label} window is available.", True)
                 if os.name != "nt":
                     break
                 import win32gui
                 if win32gui.GetForegroundWindow() == hwnd:
-                    return Outcome(f"{APPS[app]} is in the foreground.", True)
+                    return Outcome(f"{label} is in the foreground.", True)
             sleep(.1)
     return Outcome("Launch requested. I couldn't verify a window.")

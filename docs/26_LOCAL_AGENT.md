@@ -21,9 +21,29 @@ cmake --build build-windows --config Release --target gestureflow_core --paralle
 | Open YouTube and search for jazz | Opens one encoded search URL in the supported default browser |
 | Search Google for C++ tutorials | Sends the search to Google through the browser |
 
-Supported applications include Notepad, Calculator, File Explorer, Edge, Chrome, Firefox, VS Code and the supported default browser. Launches use system installations. GLIDE can also focus a running standard per-user VS Code installation. Windows can refuse foreground changes. Browser selection uses the Windows HTTPS association for Edge, Chrome or Firefox. Custom install locations, redirected network folders and other browsers may be unavailable.
+Supported applications include Notepad, Calculator, File Explorer, Edge, Chrome, Firefox, VS Code and the supported default browser. Built-in launches use system installations. GLIDE can also focus a running standard per-user VS Code installation. Windows can refuse foreground changes. Browser selection uses the Windows HTTPS association for Edge, Chrome or Firefox. Custom install locations, redirected network folders and other browsers may be unavailable.
 
 Known folders include Desktop, Documents, Downloads, Pictures, Music and Videos. Website shortcuts include Google, YouTube, GitHub, Stack Overflow and Wikipedia. Searches support Google and YouTube. Search text is limited to 150 printable characters. The privacy check uses patterns such as personal wording, many digits and unusual punctuation. It can miss sensitive text. Keep confidential information out of search requests. Searches can appear in browser history and go to the selected provider. A visible browser window does not establish that a page loaded successfully. GLIDE does not read results, choose videos or click links in this phase.
+
+## Phase 7 • Local discovery and MCP
+
+Start the assistant as above. Windows inventory runs once in the background. No extra key, server installation or C++ change is required. Use the logo to read results and review exact targets.
+
+| Say or type | What to expect |
+| --- | --- |
+| List apps | First 12 distinct discovered names. Built-in commands remain available separately. |
+| Find app Spotify | Filter names locally. Use the exact displayed name for launch. |
+| Refresh apps | Replace the in-memory inventory after installing or updating an app. |
+| Open Spotify and Calculator | If discovered, review both steps and the executable path. Press Y once or X to discard. A failed first step stops the sequence. |
+| Switch to Spotify | Focus an existing matching window. Starting a missing app needs confirmation. |
+| Open LinkedIn | Known homepage. Other additions include Reddit, Gmail, ChatGPT, Google Drive, Google Maps and LeetCode. |
+| Visit python dot org | Check the exact HTTPS hostname and press Y. No paths, ports, credentials, IP literals or custom protocols. Only selected common suffixes work. A well-formed domain may still be malicious. |
+| Find file report in Downloads | Return up to five matching names from the folder itself. Check at most 3,000 entries, skipping hidden and system files, links and unsupported extensions. |
+| Check system status | Sample CPU and memory use for the local machine. |
+
+Discovery reads Windows App Paths and argument-free Start menu shortcuts. It also checks standard desktop Spotify and versioned Discord locations. Candidates must pass local installation-root, naming, link and GUI executable checks. Some Store apps, portable software, non-English names, custom locations and argument-based shortcuts will be absent. Conflicting exact names block the request. Inventory never runs a shortcut. A reviewed launch starts the displayed executable without arguments after checking its metadata again. This does not verify publisher identity. Only approve software you trust.
+
+The assistant starts the bundled MCP server in an isolated Python subprocess over stdio for each scan, file lookup or status check. It negotiates protocol 2025-06-18, checks the advertised tool schemas and accepts only list_apps, find_files and system_status. Unknown schemas, oversized replies and timeouts stop the operation. No remote servers or user-supplied commands are loaded. MCP data stays local. File lookup reads directory metadata for common documents, images and media. It cannot read file contents, modify files, send messages or execute browser actions. New tools are local only. For multi-step requests, place any lookup or website last.
 
 ## Try a workflow
 
@@ -55,17 +75,17 @@ If GLIDE_LLM_MODEL is set, it supplies the fallback for **both** tiers. Remove t
 
 Clear tool commands use zero LLM calls. A local length and keyword check selects the cloud tier. Routine questions use the fast tier. Code, planning and complex analysis use the reasoning tier. The voice assistant can escalate an unanswered fast question once with the same reviewed text inside the original 20-second deadline. The terminal logs the tier, model, elapsed milliseconds and token usage when reported. Tool metrics include the tool category and verification status. The metrics exclude transcripts, queries and credentials. Normal assistant replies may still be printed.
 
-Steps can be limited to 1–10. Retries can be set to 0–2 and apply to checking for windows, never repeating launches. Zero also disables model escalation. The plan has a 60-second deadline, each tool has four seconds and a cloud request has 20 seconds.
+Steps can be limited to 1–10. Retries can be set to 0–2 and apply to checking for windows, never repeating launches. Zero also disables model escalation. The plan has a 60-second deadline, tools have four seconds (14 for app refresh) and a cloud request has 20 seconds.
 
 ### What GLIDE verifies
 
 A newly observed app window or a matching foreground window satisfies an open step. A focus step checks the foreground window. The check does not establish that a new process was created. When a focus step finds no window for an installed app, GLIDE can offer to open that same app. Review the remaining steps. Only Y approves the change. X stops the workflow. The original deadline remains in effect, and already completed actions are never repeated. Setting GLIDE_MAX_RETRIES to zero disables recovery. A launch with uncertain results always stops the workflow. Searches, website visits and folder opens can only be last because GLIDE cannot inspect page or folder contents. GLIDE reports an unverified destination separately from verified steps.
 
-The cloud planner is for setup requests naming at least two supported targets, such as “Set up Notepad and Calculator”. Each model step is checked against the registry, the reviewed wording and the limits. Searches must match an explicit search clause. Plans cannot include arbitrary mouse input, installation, file changes, unlisted URLs, scripts or messaging. Browser content inspection and MCP connections are outside this phase.
+The cloud planner is for setup requests naming at least two supported targets, such as “Set up Notepad and Calculator”. Each model step is checked against the registry, the reviewed wording and the limits. Searches must match an explicit search clause. Plans cannot include arbitrary mouse input, installation, file changes, unlisted URLs, scripts or messaging. Browser content inspection remains unavailable. Local MCP tools are independent of the cloud planner.
 
 ## Authorization boundary
 
-The local parser validates every step before GLIDE dispatches a workflow. The local registry fixes tool names, apps, known folders and sites. A search supplies only an encoded query value. The runner accepts one job at a time, checks the current session and native epoch before dispatch and times out after four seconds. A timed-out job cannot build up a backlog. Launches are never automatically retried.
+The local parser validates every step before GLIDE dispatches a workflow. The registry fixes tool names, built-in targets and known folders. Local discovery and reviewed HTTPS hosts extend those targets. A search supplies only an encoded query value. The runner accepts one job at a time, checks the current session and native epoch before dispatch and uses the deadlines above. A timed-out job cannot build up a backlog. Launches are never automatically retried.
 
 There are no agent tools to delete or edit files, send messages, make purchases, run shell commands, type arbitrary text or open user-supplied paths or URLs. Pressing Y cannot enable them. A conservative local filter can also reject harmless queries containing sensitive words. This heuristic cannot understand every paraphrase. The restricted set of executable operations is the primary safeguard.
 
@@ -80,7 +100,7 @@ The combined desktop session tolerates up to 1,500 ms between microphone callbac
 Run the same device-independent tests as CI with
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pytest ai/tests/test_agent_workflow.py ai/tests/test_agent_tools.py ai/tests/test_island.py ai/tests/test_freeform.py ai/tests/test_voice_preview.py -q
+.\.venv\Scripts\python.exe -m pytest ai/tests/test_phase7.py ai/tests/test_agent_workflow.py ai/tests/test_agent_tools.py ai/tests/test_island.py ai/tests/test_freeform.py ai/tests/test_voice_preview.py -q
 ~~~
 
 For a live check, say Open Notepad and check that it opens once without approval. Try Open VS Code and cancel with X. Test a YouTube search, an expired proposal and a pause before approval. Use a dummy phrase such as “send a message” to check the local refusal. No real message recipient or file is needed.

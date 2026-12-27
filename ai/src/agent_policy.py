@@ -3,13 +3,19 @@ from dataclasses import dataclass
 import re
 from urllib.parse import urlencode
 import unicodedata
+from agent_catalog import App
+from agent_mcp import QUERY
 
 APPS = {"browser": "default browser", "edge": "Microsoft Edge", "chrome": "Chrome",
         "firefox": "Firefox", "notepad": "Notepad", "calculator": "Calculator",
         "explorer": "File Explorer", "code": "VS Code"}
 FOLDERS = {"downloads": "Downloads", "documents": "Documents", "pictures": "Pictures",
            "desktop": "Desktop", "music": "Music", "videos": "Videos"}
-SITES = {"youtube": "https://www.youtube.com/", "google": "https://www.google.com/",
+SITES = {"linkedin": "https://www.linkedin.com/", "reddit": "https://www.reddit.com/",
+         "gmail": "https://mail.google.com/", "chatgpt": "https://chatgpt.com/",
+         "google drive": "https://drive.google.com/", "google maps": "https://maps.google.com/",
+         "leetcode": "https://leetcode.com/",
+         "youtube": "https://www.youtube.com/", "google": "https://www.google.com/",
          "github": "https://github.com/", "wikipedia": "https://www.wikipedia.org/",
          "stack overflow": "https://stackoverflow.com/"}
 SEARCH = {"youtube": ("https://www.youtube.com/results", "search_query"),
@@ -19,7 +25,7 @@ ALIASES = {"web browser": "browser", "default browser": "browser", "google chrom
            "microsoft edge": "edge", "mozilla firefox": "firefox", "file explorer": "explorer",
            "windows explorer": "explorer", "vs code": "code", "vscode": "code",
            "visual studio code": "code", "note pad": "notepad", "you tube": "youtube",
-           "git hub": "github", "stackoverflow": "stack overflow", "download": "downloads"}
+           "linked in": "linkedin", "chat gpt": "chatgpt", "leet code": "leetcode", "git hub": "github", "stackoverflow": "stack overflow", "download": "downloads"}
 # Early, local refusals for sensitive requests. The actual capability boundary
 # is the finite registry and fixed handlers, independent of these word matches.
 SENSITIVE = re.compile(
@@ -45,16 +51,48 @@ def _safe_query(query):
             and not SENSITIVE.search(query) and not CHAIN.search(query))
 
 
+def host_ok(host):
+    return (len(host) <= 150 and "xn--" not in host
+            and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,5}"
+                             r"(?:com|org|net|in|io|dev|app|ai|edu|gov|uk|us|co|me|de|fr|au|ca|info|tech|xyz|site)", host))
+
+
+def app_plan(tool, name, catalog):
+    if name in APPS:
+        return Plan(tool, name)
+    matches = [a for a in catalog if a.name == name]
+    if len(matches) > 1:
+        raise Refused("Multiple installations match. No app opened.")
+    if matches:
+        return Plan(tool, name, app=matches[0])
+
+
 @dataclass(frozen=True)
 class Plan:
     tool: str
     target: str
     query: str = ""
+    app: App | None = None
 
     def validate(self):
-        if (type(self.tool) is not str or type(self.target) is not str
-                or self.target not in TOOLS.get(self.tool, {})
-                or type(self.query) is not str
+        if any(type(x) is not str for x in (self.tool, self.target, self.query)):
+            raise Refused(BLOCKED)
+        if self.app is not None:
+            if (type(self.app) is App and self.app.safe() and self.app.name == self.target
+                    and self.target not in APPS and self.tool in ("open", "focus") and not self.query):
+                return
+            raise Refused(BLOCKED)
+        if (self.tool == "apps" and not self.target
+                and re.fullmatch(r"[a-z0-9 +_-]{0,48}", self.query) and not CHAIN.search(self.query)):
+            return
+        if self.tool == "domain" and host_ok(self.target) and not self.query:
+            return
+        if self.tool in ("status", "refresh") and not (self.target or self.query):
+            return
+        if (self.tool == "files" and self.target in FOLDERS and re.fullmatch(QUERY, self.query)
+                and ".." not in self.query and _safe_query(self.query)):
+            return
+        if (self.target not in TOOLS.get(self.tool, {})
                 or (not _safe_query(self.query) if self.tool == "search" else bool(self.query))):
             raise Refused(BLOCKED)
 
@@ -65,6 +103,10 @@ class Plan:
     def automatic(self):
         """Only known low-impact operations may bypass the local prompt."""
         self.validate()
+        if self.app:
+            return self.tool == "focus"
+        if self.tool in ("files", "status", "refresh", "apps"):
+            return True
         if self.tool == "search":
             # Ordinary public searches go straight to the selected provider.
             # Ask for review on personal wording, identifiers or unusual syntax.
@@ -82,6 +124,8 @@ class Plan:
     @property
     def url(self):
         self.validate()
+        if self.tool == "domain":
+            return "https://" + self.target + "/"
         if self.tool == "visit":
             return SITES[self.target]
         if self.tool == "search":
@@ -91,6 +135,13 @@ class Plan:
 
     @property
     def label(self):
+        if self.app:
+            return ("Open " if self.tool == "open" else "Switch to ") + self.target + " · " + self.app.path
+        if self.tool == "domain":
+            return "Open " + self.url
+        if self.tool in ("status", "refresh", "files", "apps"):
+            return {"apps": "Check installed apps", "status": "Check system usage", "refresh": "Refresh installed apps",
+                    "files": "Find files in " + self.target}[self.tool]
         if self.tool == "search":
             provider = "YouTube" if self.target == "youtube" else "Google"
             return f"Search {provider} for “{self.query}”"
@@ -112,7 +163,7 @@ def normalize_request(request):
     return re.sub(r",? (?:please|for me)$", "", text, flags=re.I)
 
 
-def plan(request):
+def plan(request, catalog=()):
     """Return None for normal chat. Never pass failed tool parses to the model."""
     if not request:
         return None
@@ -122,6 +173,20 @@ def plan(request):
         raise Refused(BLOCKED)
 
     if re.fullmatch(r"search (?:on )?(?:google|you ?tube)(?: for)?", text, re.I):
+        raise Refused(UNKNOWN)
+    if text.lower() in ("list apps", "list installed apps", "show installed apps"):
+        return Plan("apps", "")
+    match = re.fullmatch(r"find (?:installed )?apps? (?:named |called )?(.+)", text.lower())
+    if match:
+        return Plan("apps", "", match[1])
+    if text.lower() in ("refresh apps", "refresh installed apps", "rescan apps"):
+        return Plan("refresh", "")
+    if text.lower() in ("system status", "check system status", "check cpu and memory", "show system usage"):
+        return Plan("status", "")
+    match = re.fullmatch(r"(?:find|locate|search for) (?:my |the )?files? (?:named |called )?(.+?) in (?:my )?(\w+)(?: folder)?", text, re.I)
+    if match:
+        return Plan("files", match[2].lower(), match[1])
+    if re.match(r"(?:find|locate|search for) (?:my |the )?files?\b", text, re.I):
         raise Refused(UNKNOWN)
     # Opening a search provider and searching is one navigation, never a chain.
     text = re.sub(r"^open (?:the |my )?(?:web )?browser,? (?:and |then |and then )(?=search )",
@@ -159,6 +224,15 @@ def plan(request):
         folder = ALIASES.get(folder, folder)
         if folder in FOLDERS:
             return Plan("folder", folder)
+        host = name.removeprefix("website ").removeprefix("https://").replace(" dot ", ".")
+        if host_ok(host):
+            return Plan("domain", host)
+    if verb in ("open", "open up", "launch", "start", "bring up", "switch to", "focus"):
+        app = app_plan("focus" if verb in ("switch to", "focus") else "open", name, catalog)
+        if app:
+            return app
+    if verb in ("launch", "open", "start", "open up") and re.fullmatch(r"[a-z0-9 ]{1,48}", name):
+        raise Refused("No exact match. Try List apps or Refresh apps.")
     if verb == "show me" and not name.endswith(" folder"):
         return None
     raise Refused(UNKNOWN)

@@ -158,7 +158,7 @@ class Dialogue:
         self.activity = ""
         remaining = revised.steps[self.index:]
         preview = "\n".join(f"{i}. {step.label}" for i, step in enumerate(remaining, self.index+1))
-        self.proposal = (f"No matching {APPS[self.task.target]} window. Open it instead?\n"
+        self.proposal = (f"No matching {APPS.get(self.task.target, self.task.target)} window. Open it instead?\n"
                          f"{self.index} verified. Remaining steps\n{preview}")
         self.text = self.proposal + "\nY to approve or X to cancel."
         return True
@@ -231,13 +231,15 @@ class Dialogue:
         self.text = "Working..."
         if task.tool == "search":
             self.activity = "Searching " + ("YouTube" if task.target == "youtube" else "Google")
-        elif task.tool == "visit":
+        elif task.tool in ("refresh", "status", "files", "apps"):
+            self.activity = task.label
+        elif task.tool in ("visit", "domain"):
             self.activity = "Opening " + {"youtube": "YouTube", "github": "GitHub"}.get(
                 task.target, task.target.title())
         elif task.tool == "folder":
             self.activity = "Opening " + FOLDERS[task.target]
         else:
-            self.activity = ("Switching to " if task.tool == "focus" else "Opening ") + APPS[task.target]
+            self.activity = ("Switching to " if task.tool == "focus" else "Opening ") + APPS.get(task.target, task.target)
         if total > 1:
             self.activity = f"{self.index+1}/{total} · {self.activity}"
 
@@ -268,7 +270,8 @@ class Dialogue:
             return
         if self.runner and text.strip():
             try:
-                task = classify(text, self.limit)
+                catalog = self.runner.catalog if isinstance(self.runner, Runner) else ()
+                task = classify(text, self.limit, catalog)
             except Refused as exc:
                 self.session = None
                 self.text = str(exc)
@@ -485,6 +488,8 @@ def run(args, link=None):
             stack.callback(args.speaker.close)
         runner = Runner()
         stack.callback(runner.close)
+        if args.question:
+            runner.start_discovery()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
         worker = Thread(target=listen, args=(args, stop, events), daemon=True)
