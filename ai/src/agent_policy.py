@@ -101,17 +101,22 @@ class Plan:
         return ("Switch to " if self.tool == "focus" else "Open ") + APPS[self.target]
 
 
-def plan(request):
-    """Return None for normal chat. Never pass failed tool parses to the model."""
-    if not request:
-        return None
+def normalize_request(request):
+    """Strip speech punctuation and polite wrappers before matching tool syntax."""
     text = unicodedata.normalize("NFKC", request).replace("’", "'").strip()
     if len(text) > 4000 or not text.isprintable():
         raise Refused(BLOCKED)
     text = " ".join(text.split()).rstrip(".!?")
     text = re.sub(r"^(?:hey glide,? )?(?:(?:please|can you|could you|would you|will you|"
                   r"i want you to|i'd like you to|just),? ){0,3}", "", text, flags=re.I)
-    text = re.sub(r",? (?:please|for me)$", "", text, flags=re.I)
+    return re.sub(r",? (?:please|for me)$", "", text, flags=re.I)
+
+
+def plan(request):
+    """Return None for normal chat. Never pass failed tool parses to the model."""
+    if not request:
+        return None
+    text = normalize_request(request)
     if SENSITIVE.search(text) or re.search(
             r"\b(?:do not|don't|never|unless|not)\b.*\b(?:open|launch|search|visit|switch)\b", text, re.I):
         raise Refused(BLOCKED)

@@ -4,7 +4,7 @@ import json
 import re
 import unicodedata
 
-from agent_policy import ALIASES, BLOCKED, Plan, Refused, SENSITIVE, TOOLS, plan
+from agent_policy import ALIASES, BLOCKED, Plan, Refused, SENSITIVE, TOOLS, normalize_request, plan
 from glide_assistant import AssistantError, ask
 from voice.intent import _unique
 
@@ -78,9 +78,14 @@ def classify(request, limit):
         if limit < 2:
             raise Refused("Multiple steps are disabled. Ask for one action.")
         return "planner"
-    pair = re.fullmatch(r"(?:please )?(?:open|launch) ([\w ]{1,40}) and ([\w ]{1,40})", text, re.I)
+    # Whisper returns sentence punctuation, including commas before "and".
+    # Match both names exactly before allowing either app to open.
+    pair = re.fullmatch(
+        r"(?:open(?: up)?|launch|start) (?:both )?(?:the |my |a )?([\w ]{1,40}?)"
+        r",? (?:and(?: then)?|&) (?:the |my |a )?([\w ]{1,40})",
+        normalize_request(text), re.I)
     if pair and not NEGATED.search(text):
-        names = tuple(ALIASES.get(s.lower(), s.lower()) for s in pair.groups())
+        names = tuple(ALIASES.get(name, name) for name in map(str.lower, pair.groups()))
         if all(name in TOOLS["open"] for name in names):
             return Workflow(tuple(Plan("open", name) for name in names)).check(limit)
     # Preserve the existing single navigation shortcut, including its privacy checks.

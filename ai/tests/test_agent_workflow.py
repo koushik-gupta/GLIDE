@@ -343,3 +343,55 @@ def test_no_window_is_distinct_from_failed_focus(tmp_path, monkeypatch):
     monkeypatch.setattr(windows, "focus", lambda *args: False)
     assert not windows.perform(step, lambda: True).missing_window
     windows.spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("transcript", [
+    "Open Notepad and Calculator.",
+    "Open Notepad, and Calculator.",
+    "Could you open Notepad and Calculator?",
+    "Please open the Note Pad and the calculator.",
+    "Hey Glide, open Notepad and Calculator, please!",
+    "Open both Notepad and Calculator.",
+    "Open Notepad & Calculator.",
+    "Open Notepad and then Calculator.",
+    "Open Notepad and open Calculator.",
+])
+def test_spoken_app_pair_runs_locally_in_order(session, transcript):
+    d, c, _ = session
+    d.begin(c)
+    d.review(transcript, c)
+    assert d.task == Plan("open", "notepad"), d.text
+    assert not d.proposal and not d.draft
+    d.runner.poll.return_value = Outcome("Window available", True)
+    for _ in range(4):
+        d.update(-1, c)
+    assert [call.args[0] for call in d.runner.submit.call_args_list] == [
+        Plan("open", "notepad"), Plan("open", "calculator")]
+    assert not d.running and not d.task and "2 steps verified" in d.text
+    d.pool.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("transcript", [
+    "Do not open Notepad and Calculator.",
+    "Open Notepad and Calculator.exe.",
+    "Open Notepad and Calculator then delete my files.",
+    "Open Notepad, and an unknown app.",
+    "Open Notepad and Calculator or Chrome.",
+])
+def test_spoken_app_pair_fails_closed(session, transcript):
+    d, c, _ = session
+    d.begin(c)
+    d.review(transcript, c)
+    d.update(-1, c)
+    assert not d.task and not d.draft
+    d.runner.submit.assert_not_called()
+    d.pool.submit.assert_not_called()
+
+
+def test_spoken_pair_preserves_full_plan_review(session):
+    d, c, _ = session
+    d.begin(c)
+    d.review("Could you open Notepad and VS Code?", c)
+    d.update(-1, c)
+    assert d.proposal == "1. Open Notepad\n2. Open VS Code"
+    d.runner.submit.assert_not_called()
