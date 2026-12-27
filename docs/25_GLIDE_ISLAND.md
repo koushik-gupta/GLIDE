@@ -77,7 +77,7 @@ Omit --assistant to keep local commands only. Add --mode hand to start with hand
 | Ctrl+Shift+Q | Emergency stop globally |
 | Ctrl+Alt+Home | Center and recalibrate while active |
 | A or microphone | Start a voice request. Wait for the listening prompt |
-| / or click the field | Type a request. Enter opens the review |
+| / or click the field | Type a request. Enter submits it. Ordinary questions skip review by default |
 | Enter during review | Send the displayed request to Groq within 30 seconds |
 | Y during action review | Confirm within 10 seconds. Aim first for pointer actions |
 | X | Discard a review, ignore a pending answer or stop speech |

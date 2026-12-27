@@ -6,6 +6,7 @@ import numpy as np
 
 from .audio.vad import VadFrameAssessment
 from .commands import interpret
+from .questions import QUESTION
 
 SILENT = VadFrameAssessment(0., False, False, False, 0, 0.)
 
@@ -80,10 +81,10 @@ def addressed(raw, followup=False):
         return ""
     if DIRECT.match(body):
         return body
-    # Questions require local Enter review before any cloud transmission.
+    # Delivery and sensitive-content checks are separate from addressee detection.
     if named or (polite and re.match(r"^(?:tell me|help me|explain|summarize|describe|compare|give me)\b", body, re.I)):
         return body
-    if re.match(r"^(?:what is|what's|who is|how (?:do|can) I|explain|tell me about)\s+\S+", body, re.I):
+    if QUESTION.match(body) and not re.match(r"^(?:and )?what about\b", body, re.I):
         return body
     if followup and re.match(r"^(?:and what about|what about|explain that|tell me more|make it shorter)\b", body, re.I):
         return body

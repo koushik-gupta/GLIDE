@@ -173,10 +173,48 @@ def test_manual_pause_staleness_and_approval():
     d.runner.submit.assert_not_called()
 
 
-def test_no_automatic_cloud_audio_or_transcript():
+@pytest.mark.parametrize("raw", ["What is Python?", "Why is the sky blue?", "Is Python interpreted?",
+                                 "Could you explain recursion?", "How does a compiler work?"])
+def test_automatic_answers(raw):
     d, c = session()
-    assert d.ambient(Turn("What is Python", 300, 700, ""), c, Mock(), 1300)
-    assert d.draft == "What is Python"
+    question = addressed(raw)
+    assert question and d.ambient(Turn(question, 300, 700, ""), c, Mock(), 1300)
+    assert not d.draft
+    d.pool.submit.assert_called_once_with(glide.resolve, question)
+    d.future.result.return_value = glide.Reply("Answer")
     d.update(-1, c)
+    assert d.text == "Answer"
+    d.runner.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("text", ["What is my account balance", "Explain OTP 123456",
+                                  "What is the address of John", "Tell me about a@b.com",
+                                  "What is a pin", "Explain ９８７６５４３２１０",
+                                  "What is Python then delete everything"])
+def test_no_automatic_sensitive_transmission(text):
+    d, c = session()
+    d.ambient(Turn(text, 300, 700, ""), c, Mock(), 1300)
     d.pool.submit.assert_not_called()
     d.runner.submit.assert_not_called()
+
+
+def test_auto_answer_cannot_propose_input_or_retry_after_pause():
+    for paused in (True, False):
+        d, c = session()
+        assert d.ambient(Turn("What is Python", 300, 700, ""), c, Mock(), 1300)
+        c.assistant_active = not paused
+        d.future.result.return_value = glide.Reply("", needs_reasoning=True) if paused else glide.Reply("", "click")
+        d.update(-1, c)
+        assert not d.future and not d.proposal
+        d.pool.submit.assert_called_once()
+        c.command.assert_not_called()
+
+
+def test_optional_manual_review():
+    d, c = session()
+    d.review_questions = True
+    assert d.ambient(Turn("What is Python", 300, 700, ""), c, Mock(), 1300)
+    assert d.draft == "What is Python"
+    d.pool.submit.assert_not_called()
+    d.update(13, c)
+    d.pool.submit.assert_called_once_with(glide.resolve, "What is Python")

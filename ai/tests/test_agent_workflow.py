@@ -75,8 +75,8 @@ def test_one_upgrade_uses_only_original(session, monkeypatch):
     d.pool.submit.side_effect = [first, second]
     question = "What makes a compiler work?"
     d.typed(question, c)
-    assert d.draft and not d.pool.submit.called
-    d.update(13, c)
+    assert not d.draft
+    d.pool.submit.assert_called_once_with(intent.resolve, question)
     first.set_result(intent.resolve(question))
     d.update(-1, c)
     d.pool.submit.assert_called_with(intent.resolve, question, deep=True)

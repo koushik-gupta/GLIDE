@@ -58,7 +58,7 @@ Say Hey Glide, wait for the waveform and speak the complete request, or type it 
 | Open Notepad then open VS Code | Local. Shows both steps for approval before either runs. |
 | Set up Notepad and Calculator for studying | Groq planner. Enter shares the transcript. Review all numbered steps and press Y to approve once. |
 | Open Notepad then delete Downloads | Blocked locally before opening anything. |
-| Compare recursion and iteration | Reviewed cloud question routed to the reasoning model. |
+| Compare recursion and iteration | Automatic cloud question routed to the reasoning model. |
 
 The minimized glider shows short progress labels. Open the panel to check a plan or see the result. X in the panel cancels future steps. An already dispatched operation may still finish. Disarming, switching modes or starting a drag invalidates pending work. Do not use the physical mouse to approve a plan while armed because it pauses automation.
 
@@ -91,7 +91,7 @@ The local parser validates every step before GLIDE dispatches a workflow. The re
 
 There are no agent tools to delete or edit files, send messages, make purchases, run shell commands, type arbitrary text or open user-supplied paths or URLs. Pressing Y cannot enable them. A conservative local filter can also reject harmless queries containing sensitive words. This heuristic cannot understand every paraphrase. The restricted set of executable operations is the primary safeguard.
 
-Ordinary unrecognized questions still follow the existing Enter-to-send Groq review when configured. Single-action chat can propose existing pointer or media commands for a separate confirmation. The workflow planner can select only registered tools and targets. It cannot add tools or supply executable arguments. Check transcripts before sharing text. Spoken answers use the existing Windows voice unless --no-speech is set.
+Ordinary questions automatically use Groq when configured. Add `--review-questions` to require Enter for all questions. Manually reviewed single-action chat can propose existing pointer or media commands for a separate confirmation. The workflow planner can select only registered tools and targets. It cannot add tools or supply executable arguments. Check transcripts before sharing text. Spoken answers use the existing Windows voice unless --no-speech is set.
 
 The local Notepad inspector can list controls but cannot invoke them. Existing direct commands like “click” and pinches can still activate whatever is under the pointer, including Send or Delete. Pause tracking with Ctrl+Shift+G before handling sensitive screens. Windows, installed apps, browser profiles and their extensions remain trusted on this device.
 

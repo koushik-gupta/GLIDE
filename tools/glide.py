@@ -23,6 +23,7 @@ from agent_runner import Runner
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
+from voice.questions import ordinary_question
 from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
@@ -43,6 +44,8 @@ class Dialogue:
         self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
+        self.review_questions = False
+        self.answer_only = False
         self.stopping = stopping or Event()
         config = routing() if runner else None
         self.limit = config.steps if config else 10
@@ -109,7 +112,7 @@ class Dialogue:
             return False
         previous = self.text
         self.review(turn.text, control, media)
-        if self.task or self.draft:
+        if self.task or self.draft or self.future:
             return True
         if self.text.startswith(("No exact match", "I couldn't match", "Request blocked")):
             self.text = previous
@@ -341,8 +344,15 @@ class Dialogue:
                     self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
                     return
                 self.planning = True
-            if not self.cloud:
-                self.text = "Local tools only. Configure Groq for general questions."
+        if not self.cloud:
+            self.text = "Local tools only. Configure Groq for general questions."
+            return
+        if not self.planning and not self.review_questions and ordinary_question(text):
+            if self.session and self._authorized(control, self.session):
+                self._ask(text.strip(), clock(), automatic=True)
+                return
+            if self.session or self.stopping.is_set():
+                self.text = "Session changed. No request sent."
                 return
         self.draft = text.strip()
         self.expiry = clock() + 30000
@@ -350,6 +360,16 @@ class Dialogue:
                      if self.draft else "No request captured.")
         if self.draft:
             print("Review cloud request in GLIDE.")
+
+    def _ask(self, question, now, *, automatic=False):
+        self.answer_only = automatic
+        self.sent_at = now
+        fast = route(question) == "fast"
+        self.activity = "Thinking" if fast else "Reasoning"
+        self.fast_request = question if fast else ""
+        self.future = self.pool.submit(resolve, question)
+        self.expiry = now + 20000
+        self.text = "Asking Groq..."
 
     def update(self, key, control=None, media=None):
         now = clock()
@@ -402,16 +422,18 @@ class Dialogue:
                         self.interrupt()
                         self.text = "Session changed. No request sent."
                         return
+                    self.answer_only = False
+                    self.expiry = now + 20000
+                    self.text = "Asking Groq..."
                     self.activity = "Planning steps"
                     self.future = self.pool.submit(propose, self.draft, self.limit)
                 else:
-                    fast = route(self.draft) == "fast"
-                    self.activity = "Thinking" if fast else "Reasoning"
-                    self.fast_request = self.draft if fast else ""
-                    self.future = self.pool.submit(resolve, self.draft)
-                self.expiry = now + 20000
+                    self._ask(self.draft, now)
                 self.draft = ""
-                self.text = "Asking Groq..."
+        if self.future and self.answer_only and not self._authorized(control, self.session):
+            self.interrupt()
+            self.text = "Session changed. Answer discarded."
+            return
         if self.future and self.future.done():
             self.activity = ""
             planning, self.planning = self.planning, False
@@ -426,11 +448,13 @@ class Dialogue:
                 elif not isinstance(reply, Reply):
                     raise AssistantError("Invalid reply. No action taken.")
                 elif original and reply.needs_reasoning and not reply.action and not self.stopping.is_set():
-                    # Only the original reviewed question can be sent again.
+                    # Only the original question can be sent again.
                     # Keep the original deadline and allow at most one upgrade.
                     self.activity = "Reasoning"
                     self.future = self.pool.submit(resolve, original, deep=True)
                     return
+                elif reply.action and self.answer_only:
+                    raise AssistantError("Expected an answer. No action taken.")
                 elif reply.action:
                     self.proposal = reply.action
                     if reply.action in COMMANDS and self._valid(control):
@@ -520,6 +544,8 @@ def run(args, link=None):
         try:
             settings()
             cloud = True
+            if not getattr(args, "review_questions", False):
+                print("GLIDE: Ordinary questions go to Groq automatically. Use --review-questions for manual review.")
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
@@ -559,6 +585,7 @@ def run(args, link=None):
             runner.start_discovery()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
+        dialogue.review_questions = getattr(args, "review_questions", False)
         dialogue.hands_free = args.hands_free
         if args.hands_free:
             dialogue.text = dialogue.welcome = "Listening locally · Speak a request or press A."
@@ -739,7 +766,8 @@ if __name__ == "__main__":
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
-    parser.add_argument("--assistant", action="store_true", help="Enable local tools and optional confirmed Groq questions")
+    parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when Groq is configured")
+    parser.add_argument("--review-questions", action="store_true", help="Require Enter before sharing any question with Groq")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
