@@ -41,6 +41,7 @@ class Pointer:
         self.cfg = settings
         self.xy = (.5, .5)
         self.last_t = None
+        self.calibrated_span = None
         self.recenter()
 
     def recenter(self, state="calibrating"):
@@ -106,9 +107,16 @@ class Pointer:
         self.previous = angles
         if self.reference is None:
             self.state = "calibrating"
+            if (self.mode == "bridge" and self.calibrated_span is not None
+                    and .8 <= self.bridge_span/self.calibrated_span <= 1.25):
+                # Rebase on the held cursor after a pause, never reuse the old target.
+                self.reference = self.filtered = self.accepted = angles
+                self.state = "tracking"
+                return self.xy
             if self.seed is None or math.dist(angles, self.seed[1]) > 2:
                 self.seed = (pose.t, angles)
             if pose.t - self.seed[0] >= cfg.stable_s:
+                self.calibrated_span = self.bridge_span
                 self.reference = self.filtered = self.accepted = angles
                 self.state = "tracking"
             return self.xy

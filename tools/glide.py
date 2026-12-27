@@ -42,6 +42,7 @@ class Dialogue:
         self.speaker = speaker
         self.request, self.pool = request, pool
         self.waiting = False
+        self.transcribing = False
         self.future = None
         self.draft = ""
         self.text = "Say Hey Glide, then wait for the prompt. A also works." if request else ""
@@ -72,17 +73,18 @@ class Dialogue:
             return
         if self.speaker and self.speaker.muted():
             return
-        if self.request and not (self.running or self.waiting or self.future or self.draft or self.proposal):
+        if self.request and not (self.task or self.running or self.waiting or self.future or self.draft or self.proposal):
             if control.held_until or control.hand.down or control.scroll_until:
                 self.text = "Finish the drag or scroll before asking."
                 return
             self.session = self._session(control)
             self.waiting = True
+            self.transcribing = False
             self.text = "Preparing microphone..."
             self.request.set()
 
     def typed(self, text, control):
-        if not self.request or self.running or self.waiting or self.future or self.draft or self.proposal:
+        if not self.request or self.task or self.running or self.waiting or self.future or self.draft or self.proposal:
             return
         if control.hand.down or control.held_until or control.scroll_until:
             self.text = "Finish the drag or scroll before asking."
@@ -127,7 +129,7 @@ class Dialogue:
                 if self.speaker:
                     self.speaker.say(result)
             return
-        if key not in (89, 121):
+        if not self.task.automatic and key not in (89, 121):
             return
         task, self.task = self.task, None
         self.proposal = ""
@@ -159,6 +161,10 @@ class Dialogue:
                     self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
                     return
                 self.task = task
+                if task.automatic:
+                    self.text = "Working..."
+                    self.expiry = clock() + 1500
+                    return
                 self.proposal = task.label
                 self.text = self.proposal + " — Y to confirm or X to cancel."
                 self.expiry = clock() + 15000
@@ -346,7 +352,7 @@ def run(args, link=None):
                         offline, ready, level = True, False, 0.
                         event += 1
                     key = -1
-                    if dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.future or dialogue.running:
+                    if dialogue.task or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.future or dialogue.running:
                         dialogue.interrupt()
                     if offline:
                         offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")
@@ -356,6 +362,9 @@ def run(args, link=None):
                     dialogue.begin(control)
                 elif kind == "listening" and dialogue.waiting:
                     dialogue.text = "Speak your question or command now..."
+                elif kind == "transcribing" and dialogue.waiting:
+                    dialogue.transcribing = True
+                    dialogue.text = "Transcribing..."
                 elif kind == "draft" and dialogue.waiting:
                     key = -1
                     dialogue.review(data[0])

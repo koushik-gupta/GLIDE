@@ -380,3 +380,16 @@ def test_two_finger_scroll_freezes_pointer_and_stops(monkeypatch, direction):
     assert c.wheel == "NEUTRAL"
     client.move.assert_not_called()
     client.set_button.assert_not_called()
+
+
+def test_reuse_noise_estimate_without_carrying_a_grip():
+    p = HandPointer("pip")
+    for i in range(20):
+        drive(p, i)
+    old = p.xy
+    p.reset()
+    assert not drive(p, 32, dx=40, pinch=True)
+    assert p.state == "tracking" and p.xy == old and not p.button
+    p.reset()
+    drive(p, 34, side="Left")
+    assert p.state == "calibrating"

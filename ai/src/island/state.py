@@ -35,7 +35,8 @@ def snapshot(dialogue, control, ready, level, event):
     elif dialogue.draft:
         phase, detail = "review", dialogue.draft
     elif dialogue.waiting:
-        phase, detail = "listening", dialogue.text
+        phase = "thinking" if dialogue.transcribing else "listening"
+        detail = dialogue.text
     elif dialogue.future or dialogue.running:
         phase = "thinking"
     elif dialogue.speaker and dialogue.speaker.busy.is_set():

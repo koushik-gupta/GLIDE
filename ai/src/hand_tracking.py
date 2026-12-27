@@ -95,6 +95,7 @@ class HandPointer:
         self.xy = (.5, .5)
         self.precision = False
         self.last = None
+        self.calibration = None
         self.reset()
 
     def cancel_gesture(self):
@@ -175,6 +176,12 @@ class HandPointer:
         dx, dy, dz = (filtered[4] - filtered[8]) / self.scale
         self.depth_gap = abs(float(dz))
         self.distance = math.hypot(dx, dy, .5 * dz)
+        if self.radius is None and self.calibration is not None:
+            side, span, radius = self.calibration
+            if side == self.side and .75 <= self.scale/span <= 1.33:
+                # Reuse only the noise estimate, never a grip, button or position.
+                self.radius = radius
+                recovery = True
         if self.radius is None:
             self.state = "calibrating"
             if self.samples and math.dist(raw, self.samples[0][1]) > .14 * self.scale:
@@ -185,6 +192,7 @@ class HandPointer:
             samples = np.array([v for _, v in self.samples])
             noise = np.linalg.norm(samples - np.median(samples, axis=0), axis=1)
             self.radius = max(self.cfg.dead_zone, min(.06, np.percentile(noise, 85) / self.scale))
+            self.calibration = self.side, self.scale, self.radius
             self.samples.clear()
             recovery = True
         self.state = "tracking"

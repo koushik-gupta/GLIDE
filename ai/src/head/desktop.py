@@ -5,6 +5,35 @@ import time
 from .motion import Pointer, Settings
 
 
+class DesktopLayout:
+    """Translate monitor-local readback to the Win32 virtual desktop, in pixels."""
+    def __init__(self, displays):
+        self.displays = {d.id: d for d in displays}
+        if (not displays or len(self.displays) != len(displays)
+                or any(not all(map(math.isfinite, (d.origin_x, d.origin_y, d.width, d.height)))
+                       or d.width < 2 or d.height < 2 for d in displays)):
+            raise RuntimeError("Invalid monitor layout. Check Windows display settings.")
+        self.x = min(d.origin_x for d in displays)
+        self.y = min(d.origin_y for d in displays)
+        self.w = max(d.origin_x+d.width-1 for d in displays)-self.x
+        self.h = max(d.origin_y+d.height-1 for d in displays)-self.y
+
+    def position(self, monitor, x, y):
+        d = self.displays[monitor]
+        return ((d.origin_x-self.x+x*(d.width-1))/self.w,
+                (d.origin_y-self.y+y*(d.height-1))/self.h)
+
+    def project(self, xy):
+        # A bounding box can contain blank regions above a shorter monitor.
+        x, y = self.x+xy[0]*self.w, self.y+xy[1]*self.h
+        def nearest(d):
+            px = max(d.origin_x, min(x, d.origin_x+d.width-1))
+            py = max(d.origin_y, min(y, d.origin_y+d.height-1))
+            return (px-x)**2+(py-y)**2, d.id, px, py
+        distance, monitor, px, py = min(map(nearest, self.displays.values()))
+        return monitor, xy if not distance else ((px-self.x)/self.w, (py-self.y)/self.h)
+
+
 class DesktopBridge:
     source = "bridge"
 
@@ -13,6 +42,7 @@ class DesktopBridge:
         self.pointer = Pointer("bridge", settings)
         self.epoch = None
         self.sent = None
+        self.layout = None
         self.status = "paused"
 
     def health(self):
@@ -36,7 +66,9 @@ class DesktopBridge:
         self.status = "paused"
 
     def _move(self, xy):
-        if not self.client.move(*xy, display_id="primary", source=f"{self.source}-{self.epoch}",
+        target = self.layout.project(xy)[1] if self.layout else xy
+        display = "virtual" if self.layout else "primary"
+        if not self.client.move(*target, display_id=display, source=f"{self.source}-{self.epoch}",
                                 wait=True, timeout=.35):
             self._rejected()
             return False
@@ -55,22 +87,35 @@ class DesktopBridge:
             return
 
         if changed:
+            self.layout = None
+            if info.get("bridge_virtual") is True:
+                displays = self.client.query_displays(timeout=.5)
+                if not displays:
+                    raise RuntimeError("Cannot read Windows display layout.")
+                if len(displays) > 1:
+                    self.layout = DesktopLayout(displays)
             cursor = self.client.query_cursor(timeout=.5)
             if (not cursor or not cursor.ok or not cursor.fresh or cursor.physical_button_down
-                    or cursor.display_id != "primary" or cursor.coordinate_space != "normalized"
+                    or cursor.display_id not in (self.layout.displays if self.layout else ("primary",))
+                    or cursor.coordinate_space != "normalized"
                     or not all(math.isfinite(v) and 0 <= v <= 1 for v in (cursor.x, cursor.y))):
-                raise RuntimeError("Release mouse buttons and start on the primary display.")
+                raise RuntimeError("Invalid cursor readback. Release mouse buttons and check the engine build.")
             if self.client.paused and not self.client.resume(timeout=.5):
                 self._rejected()
                 return
-            self._anchor((cursor.x, cursor.y))
+            xy = (cursor.x, cursor.y)
+            self._anchor(self.layout.position(cursor.display_id, *xy) if self.layout else xy)
             center = center or info["bridge_center"]
         elif self.client.paused:
             raise RuntimeError("Unexpected session pause. Restart to rearm.")
 
         if center:
-            if self._move((.5, .5)):
-                self._anchor((.5, .5))
+            middle = (.5, .5)
+            if self.layout:
+                monitor, _ = self.layout.project(self.sent)
+                middle = self.layout.position(monitor, .5, .5)
+            if self._move(middle):
+                self._anchor(middle)
             return
 
         return True

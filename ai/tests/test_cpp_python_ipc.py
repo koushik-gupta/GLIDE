@@ -1020,7 +1020,10 @@ def test_bridge_only_native_gate_and_controller():
         assert host.command("SET_CURSOR 0.2 0.3 primary") == "OK"
         host.command("BRIDGE_TOGGLE")
         bridge.step(None)
-        assert bridge.pointer.xy == pytest.approx((.2, .3))
+        virtual = sys.platform == "win32"
+        assert bridge.health()["bridge_virtual"] is virtual
+        expected = bridge.layout.position("primary", .2, .3) if virtual else (.2, .3)
+        assert bridge.pointer.xy == pytest.approx(expected)
         assert not client.paused
         token = f"bridge-{bridge.epoch}"
         assert client.move(.25, .75, source=token)
@@ -1040,10 +1043,15 @@ def test_bridge_only_native_gate_and_controller():
         bridge.step(None)
         snap = host.dump_state()
         assert snap["move_count"] == 2
-        assert snap["cursor_x"] == snap["cursor_y"] == .5
+        middle = bridge.layout.position("primary", .5, .5) if virtual else (.5, .5)
+        assert (snap["cursor_x"], snap["cursor_y"]) == pytest.approx(middle, abs=1e-5)
         assert snap["buttons_down_count"] == snap["keys_down_count"] == 0
+        assert not client.move(.1, .1, source=token, display_id="virtual")
+        current = f"bridge-{bridge.epoch}"
+        assert client.move(.1, .1, source=current, display_id="virtual") is virtual
         assert client.emergency_stop()
-        assert not client.move(.1, .1, source=f"bridge-{bridge.epoch}")
+        assert not client.move(.1, .1, source=current, display_id="virtual")
+        assert not client.move(.1, .1, source=current)
     finally:
         client.disconnect()
         host.stop()

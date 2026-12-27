@@ -18,6 +18,11 @@ class BridgeGate {
         while (!state.compare_exchange_weak(old, ((old | 3ULL) + 1) | flags)) {}
     }
 
+#ifdef _WIN32
+    static constexpr bool virtual_desktop = true;
+#else
+    static constexpr bool virtual_desktop = false;
+#endif
     bool hand = false, buttons = false, voice = false;
 
 public:
@@ -38,6 +43,7 @@ public:
     std::string health_fields() const {
         const auto snapshot = state.load();
         return ",\"bridge_epoch\":" + std::to_string(snapshot)
+            + ",\"bridge_virtual\":" + (virtual_desktop ? "true" : "false")
             + ",\"voice_controls\":" + (voice ? "true" : "false")
             + ",\"hand_buttons\":" + (buttons ? "true" : "false")
             + ",\"hand_mode\":" + (hand ? "true" : "false")
@@ -50,7 +56,8 @@ public:
         switch (env.type) {
             case Type::PointerMove: {
                 const auto snapshot = state.load();
-                return (snapshot & active) && env.pointer_move.display_id == "primary"
+                return (snapshot & active) && (env.pointer_move.display_id == "primary"
+                    || (virtual_desktop && env.pointer_move.display_id == "virtual"))
                     && env.pointer_move.source == (hand ? "hand-" : "bridge-") + std::to_string(snapshot);
             }
             case Type::ButtonSet: {

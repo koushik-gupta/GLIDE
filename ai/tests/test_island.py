@@ -571,3 +571,21 @@ assert panel.backdrop.handle == initial
 panel.close()
 assert panel.backdrop.handle is None
 """], check=True, cwd=root, env=env, timeout=30)
+
+
+def test_wake_cue_animates_without_expanding(panel):
+    panel.toggle()
+    settle(panel)
+    bounds = panel.geometry()
+    def strip(phase, detail, t):
+        panel.link.view = replace(panel.view, phase=phase, detail=detail, level=.8)
+        panel.tick()
+        panel.t = t
+        assert panel.collapsed and panel.geometry() == bounds
+        return panel.grab().toImage().copy(36, 56, 40, 8)
+    idle = strip("idle", "", 1.)
+    preparing = strip("listening", "Preparing microphone...", 1.)
+    ready = strip("listening", "Speak now", 1.)
+    assert idle != preparing and preparing != ready and idle != ready
+    assert ready != strip("listening", "Speak now", 1.2)
+    assert idle == strip("idle", "", 1.)

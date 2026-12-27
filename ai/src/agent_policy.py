@@ -62,6 +62,24 @@ class Plan:
         self.validate()
 
     @property
+    def automatic(self):
+        """Only known low-impact operations may bypass the local prompt."""
+        self.validate()
+        if self.tool == "search":
+            # Ordinary public searches go straight to the selected provider.
+            # Ask for review on personal wording, identifiers or unusual syntax.
+            return bool(re.fullmatch(r"[\w +&.,#'-]{1,100}", self.query)
+                        and not re.search(
+                            r"\b(?:my|me|our|private|secret|personal|confidential|token|key|"
+                            r"address|phone|bank|account|card|medical|health|patient|"
+                            r"passport|aadhaar|pan|salary|pin|ssn|location)\b|\w{24,}",
+                            self.query, re.I)
+                        and sum(c.isdigit() for c in self.query) < 6)
+        return (self.tool in ("focus", "folder", "visit")
+                or self.tool == "open" and self.target in
+                ("browser", "edge", "chrome", "firefox", "notepad", "calculator", "explorer"))
+
+    @property
     def url(self):
         self.validate()
         if self.tool == "visit":

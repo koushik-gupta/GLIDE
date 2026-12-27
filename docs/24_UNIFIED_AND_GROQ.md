@@ -14,7 +14,7 @@ Run the launcher again to ask a text question. Each question is sent individuall
 
 ## Combined Windows session
 
-Close previous GLIDE windows first. Use the existing preview dependencies, Vosk 0.3.45 and x64 CMake build. Rebuild the engine for the new scroll permission.
+Close previous GLIDE windows first. Use the existing preview dependencies, Vosk 0.3.45 and x64 CMake build. Rebuild the engine for the extended desktop support.
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install -r ai/requirements-desktop-audio.txt
@@ -23,12 +23,14 @@ cmake --build build --config Release --target gestureflow_core --parallel
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant
 ~~~
 
-The app starts paused on the primary display in head mode. Use --mode hand for PIP. Only the selected tracker runs inference. Omit --assistant for local controls without the cloud or wake phrase. With --assistant, [local desktop tools](26_LOCAL_AGENT.md) and the wake phrase work without a Groq key. Only cloud questions require that key. Model setup may require an initial download. Use --device INDEX for a specific input. The previously tested standalone launchers remain available.
+The app starts paused in head mode. On Windows in Extend mode, arm on either display. Head and hand movement span the desktop, including displays above or left of the main screen. Ctrl+Alt+Home centers on the current monitor. Physical mouse input still pauses automation. Press Ctrl+Shift+G to resume. Toggle off and on after changing the display layout. Re-arming at a similar camera distance reuses calibration within this run and uses a fresh pointer anchor. A new hand or a large change in distance may require holding still again.
+
+Use --mode hand for PIP. Only the selected tracker runs inference. Omit --assistant for local controls without the cloud or wake phrase. With --assistant, [local desktop tools](26_LOCAL_AGENT.md) and the wake phrase work without a Groq key. Only cloud questions require that key. Model setup may require an initial download. Use --device INDEX for a specific input. The previously tested standalone launchers remain available.
 
 - Ctrl+Shift+G arms or pauses local pointer control. Physical mouse use pauses it. Voice cannot rearm the native gate. Ctrl+Shift+Q stops the engine. Q quits the focused panel outside text entry. Click the [floating glider](25_GLIDE_ISLAND.md) near the lower right to open the panel. Esc backs out or returns to the logo. Use --classic for the OpenCV panel.
 - Once armed, commands do not require a wake phrase. Practise in a blank drawing. Say head mode or hand mode and hold still to re-anchor. Pinch gestures work in hand mode. Center or C recentres. Ctrl+Shift+G is the only manual toggle for cursor control. Pause, play and resume control media. Requests to pause or resume tracking are ignored by the local parser.
 - Aim steadily before saying click, double click, right click or hold. The first observed pointer position after speech onset is used. Drift above 0.035 normalized units cancels targeting. Release ends a hold. Holds time out after eight seconds. Scroll up or scroll down runs for up to three seconds. Stop scrolling ends it early.
-- For a [local task](26_LOCAL_AGENT.md) or question, say Hey Glide separately or focus the panel and press A. Wait for the prompt, then ask a short question. Whisper loads on first use. Review the text in the panel. You can also type a request in the panel and press Enter to review it. For recognized local tools, check the preview and press Y within 15 seconds or X to cancel. These requests skip Groq. Press Enter in the panel to send the draft to Groq, or X to discard. Drafts expire in 30 seconds. The full reply appears in the terminal. The microphone can still listen while cursor movement is paused. Exit the app to stop capture.
+- For a [local task](26_LOCAL_AGENT.md) or question, say Hey Glide separately or focus the panel and press A. Wait for the prompt, then ask a short question. Whisper loads on first use. Review the text in the panel. You can also type a request in the panel and press Enter to review it. Routine local tasks and ordinary searches run immediately when armed. For VS Code launches and flagged searches, check the preview and press Y within 15 seconds or X to cancel. These requests skip Groq. Press Enter in the panel to send the draft to Groq, or X to discard. Drafts expire in 30 seconds. The full reply appears in the terminal. The microphone can still listen while cursor movement is paused. Exit the app to stop capture.
 
 Only the reviewed request, a fixed instruction, and the supported action schema go to Groq. No audio, camera frames, screen images, clipboard, command history or local files are included. Model replies can propose one supported action. They cannot directly execute input or edit code. The assistant has no conversation memory. The native gate permits only one vertical wheel step per valid scroll message from the active combined session. Bridge-only sessions reject wheel commands. The standalone hand launcher requires the optional --enable-scroll flag.
 

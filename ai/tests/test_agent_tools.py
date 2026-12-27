@@ -95,19 +95,19 @@ def test_destination_is_fixed_and_query_encoded():
     assert plan("Open Google").url == "https://www.google.com/"
 
 
-def test_voice_confirmation_and_result(session):
+def test_voice_automatic_search_and_result(session):
     d, c = session
     d.cloud = False
     d.speaker = Mock()
     d.speaker.muted.return_value = False
     d.begin(c)
+    assert snapshot(d, c, True, 0, 1).phase == "listening"
+    d.transcribing = True
+    assert snapshot(d, c, True, 0, 1).phase == "thinking"
     d.review("Search YouTube for GLIDE")
-    view = snapshot(d, c, True, 0, 1)
-    assert view.phase == "proposal" and view.detail == "Search YouTube for “GLIDE”"
-    d.update(13, c)
-    d.runner.submit.assert_not_called()
-    d.update(89, c)
-    d.update(89, c)
+    assert not d.proposal
+    d.update(-1, c)
+    d.update(-1, c)
     task, valid = d.runner.submit.call_args.args
     assert task == Plan("search", "youtube", "GLIDE") and valid()
     c.hand.health.return_value["bridge_epoch"] = 9
@@ -316,7 +316,7 @@ def test_visible_confirmation_is_exact_and_hidden_keys_cannot_run(monkeypatch, s
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     d, c = session
-    d.typed("Search YouTube for PySide6 & C++", c)
+    d.typed("Search YouTube for my PySide6 & C++", c)
     link = Link()
     link.view = snapshot(d, c, True, 0, 1)
     w = Island(link, start_collapsed=True)
@@ -357,3 +357,26 @@ def test_timeout_or_stop_during_authorization(monkeypatch):
         assert not runner.pool.submit.call_args.args[-1]()
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("request_text", ["Open Notepad", "Open Calculator", "Visit GitHub",
+                                          "Open my Downloads folder", "Search Google for C++ tutorials"])
+def test_automatic_dispatch(session, request_text):
+    d, c = session
+    d.typed(request_text, c)
+    d.update(-1, c)
+    d.runner.submit.assert_called_once()
+    d.pool.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("request_text", ["Open VS Code", "Search Google for my address",
+                                          "Search Google for 123 456 789", "Search YouTube for a@b.com"])
+def test_review_before_dispatch(session, request_text):
+    d, c = session
+    d.typed(request_text, c)
+    assert d.proposal
+    d.update(-1, c)
+    d.update(13, c)
+    d.runner.submit.assert_not_called()
+    d.update(89, c)
+    d.runner.submit.assert_called_once()

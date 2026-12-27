@@ -226,6 +226,7 @@ def _listen_once(args, stop, events, recovering=False):
                 _, clip = question_segmenter.process_frame(frame, assessment)
                 if clip is not None:
                     question_until = 0
+                    send("transcribing")
                     pending["question"] = pool.submit(transcribe_question, clip)
                     blocked, quiet = True, 0
                 continue

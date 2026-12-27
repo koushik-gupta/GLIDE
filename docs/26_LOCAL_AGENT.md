@@ -1,14 +1,15 @@
 # GLIDE 5.0–5.1 · Local desktop tools
 
-On Windows, use the [combined session setup](24_UNIFIED_AND_GROQ.md). No new API keys or native rebuild are required for these changes. If the engine was built in build-windows, run
+On Windows, use the [combined session setup](24_UNIFIED_AND_GROQ.md). Rebuild the engine once for extended displays. No new keys are required. If the engine was built in build-windows, run
 
 ~~~powershell
+cmake --build build-windows --config Release --target gestureflow_core --parallel
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --engine build-windows\bin\Release\gestureflow_core.exe
 ~~~
 
 1. Open the glider and focus the panel. Press **Ctrl+Shift+G** to arm GLIDE. Physical mouse movement can disarm the native gate.
-2. Say **Hey Glide**, wait for the listening prompt and speak one request. You can also press **A** or type in the panel and press Enter.
-3. Check the exact operation, destination and search text. **Y** confirms once within 15 seconds. **X** cancels. Enter cannot approve a tool. A hidden Qt panel cannot approve an action. Voice cannot approve it either.
+2. Say **Hey Glide**, wait for the mint waveform under the minimized logo (white dots mean the microphone is starting) and speak one request. You can also press **A** or type in the panel and press Enter.
+3. While armed, approved app launches (except VS Code), focus changes, known folders, fixed sites and ordinary Google and YouTube searches run automatically. VS Code launches and potentially private searches require review. Open the logo to check the exact operation. **Y** confirms once within 15 seconds. **X** cancels. Enter cannot approve a tool. A hidden Qt panel cannot approve an action. Voice cannot approve it either.
 4. Wait for the result. **Ctrl+Shift+Q** remains the emergency stop. Cancellation can prevent a pending dispatch. It cannot undo a launch or search already handed to Windows.
 
 | Example | What GLIDE does |
@@ -18,11 +19,11 @@ On Windows, use the [combined session setup](24_UNIFIED_AND_GROQ.md). No new API
 | Open my Downloads folder | Asks File Explorer to show the Windows known folder |
 | Visit GitHub | Requests a fixed HTTPS homepage |
 | Open YouTube and search for jazz | Opens one encoded search URL in the supported default browser |
-| Search Google for C++ tutorials | Sends the approved search to Google through the browser |
+| Search Google for C++ tutorials | Sends the search to Google through the browser |
 
 Supported applications include Notepad, Calculator, File Explorer, Edge, Chrome, Firefox, VS Code and the supported default browser. Launches use system installations. GLIDE can also focus a running standard per-user VS Code installation. Windows can refuse foreground changes. Browser selection uses the Windows HTTPS association for Edge, Chrome or Firefox. Custom install locations, redirected network folders and other browsers may be unavailable.
 
-Known folders include Desktop, Documents, Downloads, Pictures, Music and Videos. Website shortcuts include Google, YouTube, GitHub, Stack Overflow and Wikipedia. Searches support Google and YouTube. Search text is limited to 150 printable characters. Searches can appear in browser history and go to the selected provider. A visible browser window does not establish that a page loaded successfully. GLIDE does not read results, choose videos or click links in this phase.
+Known folders include Desktop, Documents, Downloads, Pictures, Music and Videos. Website shortcuts include Google, YouTube, GitHub, Stack Overflow and Wikipedia. Searches support Google and YouTube. Search text is limited to 150 printable characters. The privacy check uses patterns such as personal wording, many digits and unusual punctuation. It can miss sensitive text. Keep confidential information out of search requests. Searches can appear in browser history and go to the selected provider. A visible browser window does not establish that a page loaded successfully. GLIDE does not read results, choose videos or click links in this phase.
 
 ## Authorization boundary
 
@@ -44,4 +45,4 @@ Run the same device-independent tests as CI with
 .\.venv\Scripts\python.exe -m pytest ai/tests/test_agent_tools.py ai/tests/test_island.py ai/tests/test_freeform.py ai/tests/test_voice_preview.py -q
 ~~~
 
-For a live check, cancel Open Notepad and verify no window opens. Repeat and approve once. Test a YouTube search, an expired proposal and a pause before approval. Use a dummy phrase such as “send a message” to check the local refusal. No real message recipient or file is needed.
+For a live check, say Open Notepad and check that it opens once without approval. Try Open VS Code and cancel with X. Test a YouTube search, an expired proposal and a pause before approval. Use a dummy phrase such as “send a message” to check the local refusal. No real message recipient or file is needed.

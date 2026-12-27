@@ -6,7 +6,7 @@ from time import monotonic
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QTimer, QRectF, QPointF, QVariantAnimation, QAbstractAnimation
 from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QGraphicsOpacityEffect, QApplication
-from .art import (LIVE, INK, MUTED, font, rgba, waveform, shell, flight, draw_trail,
+from .art import (LIVE, INK, MUTED, font, rgba, waveform, listening_cue, shell, flight, draw_trail,
                   outline, draw_shell, glass_path, glider, LOGO_W, LOGO_H, WINGSPAN)
 from . import platform_ui
 
@@ -606,6 +606,8 @@ class Island(QWidget):
                 p.setOpacity(1-ease(u, .53, .78))
             flight(p, self.origin(), QPointF(14+W/2, 130), ease(u), self.t, phase, self.energy)
             p.restore()
+        if self.collapsed and u == 0 and phase == "listening":
+            listening_cue(p, self.t, self.energy, v.detail.startswith("Preparing"))
         if u <= .71:
             return
         p.setOpacity(ease(u, .71, 1.))

@@ -13,7 +13,7 @@ from input_client import CursorInfo
 
 @pytest.fixture
 def session(monkeypatch):
-    client = Mock(spec=["query_cursor", "query_health", "paused", "resume", "pause", "move"])
+    client = Mock(spec=["query_displays", "query_cursor", "query_health", "paused", "resume", "pause", "move"])
     client.query_health.return_value = dict(backend_ready=True, bridge_active=True,
                                             bridge_center=False, bridge_epoch=5)
     client.query_cursor.return_value = CursorInfo(x=.25, y=.4, fresh=True, ok=True)
@@ -104,3 +104,33 @@ def test_disabled_without_opt_in(monkeypatch):
     monkeypatch.setattr(head_desktop, "sys", SimpleNamespace(platform="win32"))
     with pytest.raises(RuntimeError, match="enable-cursor"):
         head_desktop.run(SimpleNamespace(enable_cursor=False))
+
+
+@pytest.mark.parametrize("x,y", [(-1280, 0), (1920, 0), (0, -720), (0, 1080)])
+def test_secondary_resume_cross_and_center(session, x, y):
+    from input_client import DisplayGeometry
+    bridge, client, tick = session
+    client.query_health.return_value.update(bridge_virtual=True)
+    client.query_displays.return_value = [
+        DisplayGeometry(width=1920, height=1080),
+        DisplayGeometry("other", x, y, 1280, 720, 1.5, False)]
+    client.query_cursor.return_value = CursorInfo(display_id="other", x=.25, y=.4, fresh=True, ok=True)
+    for _ in range(7):
+        tick()
+    layout = bridge.layout
+    assert bridge.sent == pytest.approx(((x-min(0,x)+.25*1279)/layout.w,
+                                         (y-min(0,y)+.4*719)/layout.h))
+    client.move.assert_not_called()
+    for monitor in ("primary", "other"):
+        target = layout.position(monitor, .5, .5)
+        assert bridge._move(target)
+        assert client.move.call_args.kwargs["display_id"] == "virtual"
+        assert client.move.call_args.args == pytest.approx(target)
+    tick(center=True)
+    assert bridge.sent == pytest.approx(layout.position("other", .5, .5))
+    tick(315.)
+    assert bridge.status == "tracking"
+    assert client.move.call_count == 3
+    _, projected = layout.project((0 if x < 0 else 1, 0 if y < 0 else 1))
+    assert layout.project(projected)[1] == pytest.approx(projected)
+    assert projected != (0 if x < 0 else 1, 0 if y < 0 else 1)

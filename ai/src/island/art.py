@@ -214,3 +214,18 @@ def flight(p, origin, target, progress, t, phase, level):
     width = WINGSPAN + (134-WINGSPAN)*progress
     glider(p, x, y, width, t, phase, level*progress,
            docked=docked, bank=delta*.032*lift)
+
+
+def listening_cue(p, t, level, preparing):
+    """Keep the wake feedback inside the existing transparent dock."""
+    p.save()
+    p.translate(LOGO_W / 2, LOGO_H - 6)
+    for i in range(-1 if preparing else -4, 2 if preparing else 5):
+        wave = .5 + .5 * sin(10*t - i*1.15)
+        half = .1 if preparing else .45 + (1 - abs(i)/5) * (1.55 + 1.65*min(1, max(0, level))) * wave
+        x = i * (6 if preparing else 4.5)
+        y = -2*wave if preparing else 0
+        for color, width in ((QColor(8, 33, 36, 210), 4.2), (QColor(INK if preparing else LIVE), 2.5)):
+            p.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(x, y-half), QPointF(x, y+half))
+    p.restore()
