@@ -10,7 +10,7 @@ from voice.intent import _unique
 
 SEPARATOR = re.compile(
     r"(?:,? (?:and then|then|and)|,) (?=(?:please )?(?:open|start|launch|focus|switch to|"
-    r"visit|go to|search|look up|find|bring up|show me)\b)", re.I)
+    r"visit|go to|search|look up|find|bring up|show me|list open|check system|inspect screen|where is|get)\b)", re.I)
 NEGATED = re.compile(r"\b(?:do not|don't|never|not|unless|except|if|instead|or|without|avoid)\b", re.I)
 PLANNER = re.compile(r"^(?:(?:hey glide|please|can you|could you),? )*(?:set up|prepare|"
                      r"organize|plan a workflow|arrange|i need|i want)\b", re.I)
@@ -39,7 +39,7 @@ class Workflow:
             step.validate()
             if step in self.steps[:i]:
                 raise Refused("Repeated action blocked. Ask for each action once.")
-            if i < len(self.steps)-1 and step.tool not in ("open", "focus"):
+            if i < len(self.steps)-1 and step.tool not in ("open", "focus", "ensure"):
                 raise Refused("Put a website, folder or search last. GLIDE cannot verify its contents yet.")
         return self
 

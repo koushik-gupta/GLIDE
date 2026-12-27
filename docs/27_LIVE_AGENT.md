@@ -98,3 +98,22 @@ Disconnect the extension, close GLIDE, remove the extension in the browser and r
 Run python -m pytest ai/tests/test_live_agent.py ai/tests/test_phase7.py ai/tests/test_island.py -q. GitHub Actions also builds the native binaries and runs the relay test. The browser workflow runs node browser/test_worker.js and a Playwright test against controlled HTML. It never signs in to a website.
 
 For a live check, use a harmless Notepad document on each monitor. First compare idle camera FPS with and without the browser flag. Measure latency, FPS, CPU and memory while reading and watching a scrolling document. Cancel during a read and verify the amber cue disappears. Try switching away from the YouTube results tab before selection. No additional watch tab should open after the change is detected. Verify that consent prompts remain untouched. No automated test can certify every website, graphics driver, language pack or screen layout.
+
+## Workspace awareness and conditional actions
+
+These commands run locally in the Windows assistant. The new read-only workspace_map MCP tool takes no arguments. It samples window metadata on request, without saving screenshots, titles, handles or process paths. Open the assistant panel to see results. Workspace, browser and Notepad results stay out of chat history, speech and transcript text.
+
+| Try saying | Expected result |
+| --- | --- |
+| What's on my screen? | Recognized non-minimized windows, display numbers and approximate positions |
+| What's on my second screen? | Recognized windows on all non-primary displays |
+| Which monitor is VS Code on? | Locations of recognized VS Code windows |
+| What changed on my screen? | Compare with the preceding workspace check in this session |
+| Get Notepad ready, then list open windows | Focus an existing window or launch if none is found. Check the workspace only after verification |
+| Get Calculator ready then check system status | Verify Calculator before reporting CPU and memory |
+| Check Notepad for errors | After Y, use the existing glide_perception OCR helper to identify common Python error names and display local troubleshooting hints |
+| Find Python in page headings | After Y, filter up to five visible headings from the connected browser tab locally |
+
+Display 1 means primary. Other numbers follow desktop position and may differ from Windows Settings. A spanning window belongs to the monitor with the largest overlap. A position change within the same zone is not detected. Covered windows may appear. Supported identities are Notepad, Calculator, Explorer, VS Code, Chrome, Edge and Firefox. Unrecognized, inaccessible and minimized windows are omitted. The assistant panel itself can take foreground focus. A first change check establishes a baseline. A session or mode change invalidates that comparison.
+
+Get ready supports Notepad, Calculator and File Explorer. A failed focus attempt stops the task. GLIDE never uses the map as a click target or interprets OCR or webpage text as instructions. The existing browser pairing and native OCR setup above still apply.

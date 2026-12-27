@@ -174,7 +174,7 @@ def perform(plan, valid, retries=2):
         exe = known("local") / "Programs/Microsoft VS Code/Code.exe"
     if not exe.is_absolute() or not exe.is_file():
         return Outcome("Application unavailable.")
-    if plan.tool == "focus":
+    if plan.tool in ("focus", "ensure"):
         for attempt in range(1 + retries):
             if attempt:
                 sleep(.15)
@@ -183,16 +183,19 @@ def perform(plan, valid, retries=2):
             hwnd = find_window(app, exe)
             if hwnd:
                 break
-        if not hwnd:
+        if not hwnd and plan.tool == "focus":
             return Outcome(f"No matching {label} window found.", missing_window=launchable)
-        if valid() and focus(hwnd, valid):
-            return Outcome(f"Switched to {label}.", True)
-        return Outcome("Windows did not confirm the focus change.")
+        if hwnd:
+            if valid() and find_window(app, exe) == hwnd and focus(hwnd, valid):
+                return Outcome(f"Switched to {label}.", True)
+            return Outcome("Windows did not confirm the focus change.")
     if not valid():
         return Outcome("Cancelled before launch.")
     before = find_window(app, exe) if not (web or folder) else None
     if not valid():
         return Outcome("Cancelled before launch.")
+    if plan.tool == "ensure" and before:
+        return Outcome("Window appeared during the check. No second copy launched.")
     if plan.app and inspect(plan.target, exe, tuple(roots())) != plan.app:
         raise Refused("App changed before launch.")
     if not valid():

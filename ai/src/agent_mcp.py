@@ -16,6 +16,7 @@ QUERY = r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,59}"
 REGISTRY = {
     "list_apps": {},
     "system_status": {},
+    "workspace_map": {},
     "find_files": {"folder": {"type": "string", "enum": list(FOLDERS)},
                    "query": {"type": "string", "pattern": "^" + QUERY + "$"}},
 }

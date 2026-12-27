@@ -231,6 +231,9 @@ class Dialogue:
             return
         if isinstance(self.runner, Runner):
             try:
+                if self.runner.workspace_session != self.session:
+                    self.runner.workspace = None
+                    self.runner.workspace_session = self.session
                 self.runner.prepare(workflow)
             except (Refused, OSError) as exc:
                 self.session = None
@@ -266,7 +269,7 @@ class Dialogue:
         return True
 
     def _finish_tool(self, message):
-        private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "answer", "files")
+        private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "answer", "files", "workspace")
         self.running = False
         self.follow_session = self.session
         self.session = self.workflow = self.task = None
@@ -339,7 +342,9 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool == "answer":
+        if task.tool in ("workspace", "ensure"):
+            self.activity = task.label
+        elif task.tool == "answer":
             self.activity = "Checking Python" if task.target == "check" else "Saving answer"
         elif task.tool in ("web", "observe", "draft", "syntax"):
             self.activity = {"web": "Checking browser", "observe": "Reading Notepad",

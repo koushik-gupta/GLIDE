@@ -7,6 +7,7 @@ from agent_policy import Refused
 from agent_windows import Outcome, perform
 import agent_mcp
 import agent_local
+import agent_screen
 from agent_browser import Browser, CONNECT
 from agent_server import FILE
 from glide_assistant import metric, routing
@@ -16,6 +17,8 @@ class Runner:
     def __init__(self, folder=None, browser=False):
         self.folder = folder
         self.browser = Browser(folder) if browser else None
+        self.workspace = None
+        self.workspace_session = None
         self.target = None
         self.preview = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GLIDE tools")
@@ -43,6 +46,14 @@ class Runner:
     def local(self, step, check):
         if not check():
             return Outcome("Cancelled.")
+        if step.tool == "workspace":
+            session = self.workspace_session
+            current = agent_screen.checked(self.mcp.call("workspace_map", {}, check))
+            if not check() or self.workspace_session != session:
+                return Outcome("Screen check cancelled.")
+            answer = agent_screen.describe(current, step.target, self.workspace)
+            self.workspace = current
+            return answer
         if step.tool == "apps":
             if self.scanning:
                 return Outcome("Still discovering apps. Try again shortly.")
@@ -114,7 +125,7 @@ class Runner:
                     outcome = agent_local.draft(step.query, check)
                 elif step.tool == "syntax":
                     outcome = agent_local.syntax(step.query)
-                elif step.tool in ("refresh", "status", "files", "apps"):
+                elif step.tool in ("refresh", "status", "files", "apps", "workspace"):
                     try:
                         outcome = self.local(step, check)
                     except Exception:

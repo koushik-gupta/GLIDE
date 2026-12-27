@@ -169,10 +169,14 @@ def automate(step, valid, request):
             raise Refused("Cancelled.")
         return response
 
-    if step.target == "outline":
+    if step.target in ("outline", "heading"):
         summary = ask("outline").get("summary")
         if type(summary) is not str or not summary.isprintable() or len(summary) > 900:
             raise Refused(STALE)
+        if step.target == "heading":
+            hits = [h for h in summary.split(" · ")[1:] if step.query.casefold() in h.casefold()]
+            return Outcome("Matching visible headings · " + " · ".join(hits) if hits
+                           else "No match among the visible headings sampled.", True)
         return Outcome("Page headings · " + summary, True)
     if step.target == "highlight":
         if not ask("highlight").get("video"):

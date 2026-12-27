@@ -80,14 +80,25 @@ class Plan:
         if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
                 and all(c.isprintable() or c in "\n\t" for c in self.query)):
             return
+        if self.tool == "workspace":
+            if self.app is None and not self.query and self.target in (set(APPS)-{"browser"} | {"overview", "active", "changes", "primary", "secondary"}):
+                return
+            raise Refused(BLOCKED)
+        if self.tool == "ensure":
+            if self.app is None and not self.query and self.target in ("notepad", "calculator", "explorer"):
+                return
+            raise Refused(BLOCKED)
         if self.tool == "web":
+            if (self.target == "heading" and self.app is None and _safe_query(self.query)
+                    and re.fullmatch(QUERY, self.query)):
+                return
             if self.target in ("outline", "highlight") and not self.query:
                 return
             if (self.target == "youtube" and _safe_query(self.query)
                     and not re.search(r"\b(?:click|type|download|ignore|bypass|play)\b", self.query, re.I)):
                 return
             raise Refused(BLOCKED)
-        if self.tool == "observe" and self.target in ("controls", "ocr", "watch") and not self.query:
+        if self.tool == "observe" and self.target in ("controls", "ocr", "watch", "errors") and not self.query:
             return
         if (self.tool in ("draft", "syntax") and not self.target and 0 < len(self.query) <= 300
                 and self.query.isprintable() and not SENSITIVE.search(self.query)
@@ -122,6 +133,8 @@ class Plan:
         if self.tool == "web":
             return (self.target == "highlight" or self.target == "youtube"
                     and Plan("search", "youtube", self.query).automatic)
+        if self.tool in ("workspace", "ensure"):
+            return True
         if self.tool == "syntax" or self.tool == "answer" and self.target == "check":
             return True
         if self.app:
@@ -156,6 +169,14 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "workspace":
+            return "Check visible windows locally · " + APPS.get(self.target, self.target)
+        if self.tool == "ensure":
+            return "Switch to or open " + APPS[self.target]
+        if self.tool == "web" and self.target == "heading":
+            return "Find in visible page headings locally · " + self.query
+        if self.tool == "observe" and self.target == "errors":
+            return "Scan visible Notepad text locally for common errors"
         if self.tool == "answer":
             if self.target == "save":
                 return "Save this answer as a new .txt in %LOCALAPPDATA%\\GLIDE\\Drafts?\n" + self.query
@@ -210,6 +231,32 @@ def plan(request, catalog=()):
             r"\b(?:do not|don't|never|unless|not)\b.*\b(?:open|launch|search|visit|switch)\b", text, re.I):
         raise Refused(BLOCKED)
 
+    phrase = text.lower()
+    if re.fullmatch(r"(?:what(?: is|'s) on (?:my |the )?(?:screen|desktop)|what (?:apps|windows) are open|"
+                    r"(?:list|show|show me) (?:the |my )?(?:open|visible) (?:windows|apps)|inspect (?:my |the )?screen)", phrase):
+        return Plan("workspace", "overview")
+    display = re.fullmatch(r"what(?: is|'s) on (?:my |the )?(primary|main|second|secondary|external) (?:display|screen|monitor)", phrase)
+    if display:
+        return Plan("workspace", "primary" if display[1] in ("primary", "main") else "secondary")
+    if phrase in ("what changed on screen", "what changed on my screen", "what changed on the screen",
+                  "check screen changes", "what changed on my desktop"):
+        return Plan("workspace", "changes")
+    if phrase in ("what app is active", "which window is active", "what window is in focus", "what app am i using"):
+        return Plan("workspace", "active")
+    match = re.fullmatch(r"(?:where is|which (?:display|monitor|screen) is) (.+?)(?: on)?", phrase)
+    if match:
+        app = ALIASES.get(match[1], match[1])
+        if app in APPS and app != "browser":
+            return Plan("workspace", app)
+    match = re.fullmatch(r"(?:get (.+) ready|switch to or open (.+)|open or focus (.+))", phrase)
+    if match:
+        app = next(part for part in match.groups() if part)
+        return Plan("ensure", ALIASES.get(app, app))
+    match = re.fullmatch(r"find (.+) in (?:the )?(?:page )?headings", phrase)
+    if match:
+        return Plan("web", "heading", match[1])
+    if phrase in ("check notepad for errors", "find errors in notepad", "explain the error in notepad"):
+        return Plan("observe", "errors")
     local = {"read page headings": ("web", "outline"), "read this page": ("web", "outline"),
              "highlight the first video": ("web", "highlight"), "highlight first video": ("web", "highlight"),
              "watch notepad": ("observe", "watch"), "read notepad": ("observe", "ocr"), "read my notepad": ("observe", "ocr"),

@@ -33,6 +33,9 @@ def files(folder, query):
 
 def invoke(name, args):
     validate(name, args)
+    if name == "workspace_map":
+        from agent_screen import workspace
+        return workspace()
     if name == "list_apps":
         return inventory()
     if name == "system_status":

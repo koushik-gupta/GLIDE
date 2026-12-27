@@ -86,7 +86,29 @@ def watch(proc, valid, target, update):
     return Outcome("Notepad changed or observation stopped.")
 
 
+def explain_errors(text):
+    hints = {
+        "ModuleNotFoundError": "Check whether the package is installed in the active environment.",
+        "NameError": "Check the name spelling and where it is defined.",
+        "SyntaxError": "Check punctuation, brackets and the preceding line.",
+        "IndentationError": "Check indentation around the reported block.",
+        "TypeError": "Check argument types and the function signature.",
+        "ValueError": "Check whether the value is valid for the operation.",
+        "KeyError": "Check that the requested dictionary key exists.",
+        "IndexError": "Check the index against the sequence length.",
+        "FileNotFoundError": "Check the working directory and file path.",
+        "PermissionError": "Check access permissions for the requested resource.",
+        "ZeroDivisionError": "Check for a zero denominator.",
+    }
+    matches = [key + " · " + hint for key, hint in hints.items()
+               if re.search(r"\b" + key + r"\b", text, re.I)]
+    return "\n".join(matches[:4]) or "No familiar Python error names in the visible text."
+
+
 def read_window(folder, mode, valid, target, update=None):
+    errors = mode == "errors"
+    if errors:
+        mode = "ocr"
     if mode not in ("ocr", "controls", "watch") or not target or not valid() or target != notepad():
         raise Refused("Notepad changed. Ask again.")
     binary = folder / "glide_perception.exe"
@@ -108,7 +130,7 @@ def read_window(folder, mode, valid, target, update=None):
                 if proc.returncode or not output or not valid() or target != notepad():
                     break
                 plain = "".join(c if c.isprintable() else " " for c in output.decode("utf8")[:1000])
-                return Outcome("Notepad · " + plain, True)
+                return Outcome(explain_errors(plain) if errors else "Notepad · " + plain, True)
         finally:
             if proc.poll() is None:
                 proc.kill()
