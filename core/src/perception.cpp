@@ -13,12 +13,14 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Ocr.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <cstring>
 #include <iostream>
 #include <string>
 
 using namespace winrt;
-using namespace Windows::Graphics;
-using namespace Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics;
+using namespace winrt::Windows::Graphics::Capture;
 
 static std::wstring controls(HWND hwnd) {
     com_ptr<IUIAutomation> automation;
@@ -59,7 +61,7 @@ static std::wstring read_window(HWND hwnd) {
     GraphicsCaptureItem target{nullptr};
     check_hresult(factory->CreateForWindow(hwnd, guid_of<GraphicsCaptureItem>(), put_abi(target)));
     const auto size = target.Size();
-    auto ocr = Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
+    auto ocr = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
     if (!ocr || size.Width < 1 || size.Height < 1 ||
         size.Width > 4096 || size.Height > 4096) return {};
     com_ptr<ID3D11Device> gpu;
@@ -72,7 +74,7 @@ static std::wstring read_window(HWND hwnd) {
     auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(device,
         DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
     auto session = pool.CreateCaptureSession(target);
-    if (Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+    if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
         L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsCursorCaptureEnabled"))
         session.IsCursorCaptureEnabled(false);
     session.StartCapture();
@@ -95,8 +97,16 @@ static std::wstring read_window(HWND hwnd) {
         if (next) {
             const auto changed = next.ContentSize();
             if (changed.Width != size.Width || changed.Height != size.Height) break;
-            latest = Imaging::SoftwareBitmap::CreateCopyFromSurfaceAsync(next.Surface()).get();
-            continue;
+            auto candidate = Imaging::SoftwareBitmap::CreateCopyFromSurfaceAsync(next.Surface()).get();
+            const auto capacity = static_cast<uint32_t>(size.Width * size.Height * 4);
+            winrt::Windows::Storage::Streams::Buffer a(capacity), b(capacity);
+            latest.CopyToBuffer(a);
+            candidate.CopyToBuffer(b);
+            if (a.Length() != capacity || b.Length() != capacity ||
+                std::memcmp(a.data(), b.data(), capacity) != 0) {
+                latest = candidate;
+                continue;
+            }
         }
         result = std::wstring(text.Text().c_str()).substr(0, 1000);
         break;
