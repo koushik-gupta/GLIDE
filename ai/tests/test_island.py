@@ -589,3 +589,30 @@ def test_wake_cue_animates_without_expanding(panel):
     assert idle != preparing and preparing != ready and idle != ready
     assert ready != strip("listening", "Speak now", 1.2)
     assert idle == strip("idle", "", 1.)
+
+
+def test_minimized_thought_expires_without_focus_or_resize(panel, monkeypatch):
+    from PySide6.QtCore import Qt
+    clock = [200.]
+    monkeypatch.setattr("island.window.monotonic", lambda: clock[0])
+    panel.toggle()
+    settle(panel)
+    rect = panel.geometry()
+    panel.link.view = replace(panel.view, status="calibrating")
+    panel.tick()
+    bubble = panel.thought
+    assert bubble.isVisible() and "Calibrating" in bubble.text
+    assert bubble.windowFlags() & Qt.WindowTransparentForInput
+    assert bubble.windowFlags() & Qt.WindowDoesNotAcceptFocus
+    clock[0] += .5
+    panel.link.view = replace(panel.view, status="tracking")
+    panel.tick()
+    assert bubble.text == "Head tracking"
+    clock[0] += 2.2
+    panel.tick()
+    assert not bubble.isVisible() and panel.geometry() == rect
+    panel.link.view = replace(panel.view, phase="thinking", activity="Opening VS Code")
+    panel.tick()
+    assert bubble.text == "Opening VS Code" and bubble.isVisible()
+    panel.toggle()
+    assert not bubble.isVisible()

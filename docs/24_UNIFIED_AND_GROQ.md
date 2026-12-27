@@ -25,6 +25,15 @@ cmake --build build --config Release --target gestureflow_core --parallel
 
 The app starts paused in head mode. On Windows in Extend mode, arm on either display. Head and hand movement span the desktop, including displays above or left of the main screen. Ctrl+Alt+Home centers on the current monitor. Physical mouse input still pauses automation. Press Ctrl+Shift+G to resume. Toggle off and on after changing the display layout. Re-arming at a similar camera distance reuses calibration within this run and uses a fresh pointer anchor. A new hand or a large change in distance may require holding still again.
 
+### Voice and extended screens
+
+Press Ctrl+Shift+G once to arm. Voice does not need a calibrated face or hand. Add `--voice-only` to skip the camera entirely. GLIDE also continues with voice if the webcam cannot start. Camera capture runs separately so a blocked read cannot stall voice indefinitely. Restart with the camera available to restore tracking after voice-only fallback.
+
+- Say **center** or **centre** to move to the middle of the current monitor and anchor there. Say **calibrate** to center and measure a new neutral or hand noise level. Hold still briefly for this second option. These phrases work directly or after Hey Glide. Neither command arms a paused session.
+- Head sensitivity stays unchanged within the monitor where you anchored. Beyond its edge, movement slows according to that monitor’s share of the desktop. For two equal side-by-side displays, horizontal gain halves after crossing. Look back to return. There is no automatic snap. Hand sensitivity stays unchanged.
+- With no active tracking, direct voice clicks and single wheel steps require two fresh matching cursor readings. Check the target first. A click can still activate any button under the pointer. Hold and drag require tracking. New commands cannot bypass a physical mouse override.
+- The minimized logo briefly shows tracking changes and local action names. A confirmation bubble means you need to open the panel to review. Search terms and cloud replies stay out of these bubbles.
+
 Use --mode hand for PIP. Only the selected tracker runs inference. Omit --assistant for local controls without the cloud or wake phrase. With --assistant, [local desktop tools](26_LOCAL_AGENT.md) and the wake phrase work without a Groq key. Only cloud questions require that key. Model setup may require an initial download. Use --device INDEX for a specific input. The previously tested standalone launchers remain available.
 
 - Ctrl+Shift+G arms or pauses local pointer control. Physical mouse use pauses it. Voice cannot rearm the native gate. Ctrl+Shift+Q stops the engine. Q quits the focused panel outside text entry. Click the [floating glider](25_GLIDE_ISLAND.md) near the lower right to open the panel. Esc backs out or returns to the logo. Use --classic for the OpenCV panel.

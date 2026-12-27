@@ -57,6 +57,11 @@ class DesktopBridge:
     def _anchor(self, xy):
         self.pointer.xy = self.sent = xy
         self.pointer.recenter()
+        self.pointer.desktop_bounds = None
+        if self.layout:
+            monitor, _ = self.layout.project(xy)
+            self.pointer.desktop_bounds = tuple(zip(self.layout.position(monitor, 0., 0.),
+                                                    self.layout.position(monitor, 1., 1.)))
         self.status = "calibrating"
 
     def _rejected(self):

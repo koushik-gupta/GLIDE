@@ -17,6 +17,7 @@ class View:
     level: float = 0.
     expiry: int = 0
     event: int = 0
+    activity: str = ""
 
     @property
     def identity(self):
@@ -46,7 +47,7 @@ def snapshot(dialogue, control, ready, level, event):
     elif not ready:
         phase = "starting"
     return View(phase, detail, control.mode, status, control.message, ready,
-                dialogue.request is not None, level, dialogue.expiry, event)
+                dialogue.request is not None, level, dialogue.expiry, event, dialogue.activity)
 
 
 class Link:

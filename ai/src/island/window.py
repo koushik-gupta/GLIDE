@@ -155,12 +155,87 @@ def bounded(pos, width, height, area):
                   max(area.top(), min(pos.y(), area.bottom()-height+1)))
 
 
+class Thought(QWidget):
+    """Small, input-transparent companion window. The glider never resizes."""
+    def __init__(self, owner):
+        super().__init__(owner, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFont(font(13, 600))
+        self.text = ""
+        self.started = 0.
+        self.last = {}
+        self.above = True
+
+    def pulse(self, text, now):
+        if now - self.last.get(text, -10.) < 4:
+            return
+        self.last[text] = self.started = now
+        self.text = text
+        self.resize(self.fontMetrics().horizontalAdvance(text)+44, 55)
+        self.place()
+        self.show()
+        self.update()
+
+    def place(self):
+        owner = self.parentWidget()
+        area = owner.screen().availableGeometry()
+        box = owner.geometry()
+        self.above = box.top()-self.height() >= area.top()
+        y = box.top()-self.height() if self.above else box.bottom()+1
+        self.move(bounded(QPoint(box.center().x()-self.width()//2, y),
+                          self.width(), self.height(), area))
+        self.tail = box.center().x()-self.x()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        age = monotonic()-self.started
+        opacity = ease(age, 0, .14)*(1-ease(age, 1.75, 2.1))
+        p.setOpacity(opacity)
+        sign = 1 if self.above else -1
+        p.translate(0, (1-opacity)*4*sign)
+        top = 2 if self.above else 18
+        p.setPen(QPen(QColor(255, 255, 255, 95), 1))
+        p.setBrush(QColor(21, 31, 37, 235))
+        p.drawRoundedRect(QRectF(2, top, self.width()-4, 35), 17.5, 17.5)
+        p.setBrush(QColor(91, 128, 118, 245))
+        for dx, dy, r in ((-6, 24, 4), (0, 31, 2)):
+            p.drawEllipse(QPointF(self.tail+dx, top+17.5+dy*sign), r, r)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(LIVE))
+        p.drawEllipse(QPointF(17, top+17.5), 3, 3)
+        p.setPen(QColor(INK))
+        p.drawText(QRectF(27, top, self.width()-37, 35), LEFT, self.text)
+
+
+def thought_text(old, v):
+    # Only display short local labels, never search text, transcripts or replies.
+    if v.activity and v.activity != old.activity:
+        return v.activity
+    if v.phase != old.phase and v.phase in ("review", "proposal"):
+        return "Review request" if v.phase == "review" else "Confirm action"
+    if v.event != old.event:
+        label = {"centered": "Centered", "calibrating": "Calibrating…",
+                 "scroll up": "Scrolling up", "scroll down": "Scrolling down",
+                 "stop scrolling": "Scrolling stopped", "contacting windows media": "Media control",
+                 "release the button first": "Release the button first"}.get(v.message.lower())
+        if label:
+            return label
+    if v.phase != "listening" and not v.activity and (old.mode, old.status) != (v.mode, v.status):
+        return {"tracking": v.mode.title()+" tracking", "calibrating": "Calibrating…",
+                "paused": "Controls paused", "voice only": "Voice ready"}.get(v.status)
+
+
 class Island(QWidget):
     def __init__(self, link, *, preview=False, liquid=False, stage=None, start_collapsed=False):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setWindowTitle("GLIDE Assistant")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.thought = Thought(self)
         self.link = link
         self.preview = preview
         self.lens_demo = stage is not None
@@ -339,6 +414,8 @@ class Island(QWidget):
 
     def moveEvent(self, event):
         super().moveEvent(event)
+        if self.thought.isVisible():
+            self.thought.place()
         self.place_glass()
 
     def resizeEvent(self, event):
@@ -346,6 +423,7 @@ class Island(QWidget):
         self.place_glass()
 
     def hideEvent(self, event):
+        self.thought.hide()
         self.backdrop.hide()
         super().hideEvent(event)
 
@@ -427,6 +505,7 @@ class Island(QWidget):
         self.update()
 
     def toggle(self):
+        self.thought.hide()
         if self.intro and self.intro.state() == QAbstractAnimation.Running:
             self.intro.setCurrentTime(self.intro.duration())
         reversing = bool(self.anim.state().value)
@@ -472,7 +551,17 @@ class Island(QWidget):
         v = self.link.view
         old = self.view
         self.view = v
-        self.t = monotonic() * .86
+        now = monotonic()
+        self.t = now * .86
+        if self.collapsed and self.isVisible() and self.progress == 0:
+            text = thought_text(old, v)
+            if text:
+                self.thought.pulse(text, now)
+            if self.thought.isVisible():
+                if now - self.thought.started >= 2.1 or v.phase == "listening":
+                    self.thought.hide()
+                else:
+                    self.thought.update()
         self.energy += (v.level-self.energy)*.36
         if (old.mode, old.status) != (v.mode, v.status):
             self.record(v.mode.title()+"  ·  "+v.status.capitalize())

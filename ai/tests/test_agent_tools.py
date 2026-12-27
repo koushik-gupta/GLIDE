@@ -380,3 +380,31 @@ def test_review_before_dispatch(session, request_text):
     d.runner.submit.assert_not_called()
     d.update(89, c)
     d.runner.submit.assert_called_once()
+
+
+@pytest.mark.parametrize("phrase,action", [("centre", "center"), ("calibrate", "calibrate"),
+                                           ("switch to hand mode", "hand mode")])
+def test_wake_command_local_and_epoch_bound(session, phrase, action):
+    d, c = session
+    c.pointer.status = "calibrating"
+    d.begin(c)
+    d.review(phrase, c)
+    assert c.command.call_args.args[0] == action
+    assert not d.draft and not d.proposal
+    d.begin(c)
+    c.epoch += 2
+    d.review(phrase, c)
+    c.command.assert_called_once()
+    d.pool.submit.assert_not_called()
+
+
+def test_activity_shows_only_destination(session):
+    d, c = session
+    d.typed("Open VS Code", c)
+    assert d.proposal and not d.activity
+    d.update(89, c)
+    assert snapshot(d, c, True, 0, 1).activity == "Opening VS Code"
+    d.interrupt()
+    d.typed("Search Google for yellow flowers", c)
+    d.update(-1, c)
+    assert snapshot(d, c, True, 0, 2).activity == "Searching Google"

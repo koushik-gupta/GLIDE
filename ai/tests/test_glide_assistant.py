@@ -214,3 +214,120 @@ def test_rejected_wheel_stops(controller):
     controller.command("scroll up", 100, 500)
     assert not controller.scroll_until
     assert "rejected" in controller.message
+
+
+@pytest.mark.parametrize("status", ["calibrating", "lost", "voice only"])
+@pytest.mark.parametrize("action", ["click", "scroll down"])
+def test_stationary_voice_without_tracking(controller, status, action):
+    from input_client import CursorInfo
+    c = controller
+    c.voice_only = status == "voice only"
+    c.head.status = status
+    c.client.query_cursor.return_value = CursorInfo(x=.27, y=.36, ok=True, fresh=True)
+    c.step(None, 200)
+    c.onset(300)
+    c.step(None, 450)
+    c.command(action, 300, 600)
+    c.command(action, 300, 620)
+    assert c.client.scroll.call_count == int(action == "scroll down")
+    assert c.client.set_button.call_count == int(action == "click")
+    assert not c.scroll_until and not c.held_until
+    c.client.move.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["drift", "monitor", "stale", "hold", "override"])
+def test_stationary_voice_never_uses_changed_target(controller, reason):
+    from input_client import CursorInfo
+    c = controller
+    c.head.status = "lost"
+    cursor = CursorInfo(x=.27, y=.36, ok=True, fresh=True)
+    c.client.query_cursor.return_value = cursor
+    c.onset(300)
+    if reason == "drift":
+        cursor.x = .28
+    if reason == "monitor":
+        cursor.display_id = "other"
+    if reason == "stale":
+        cursor.fresh = False
+    if reason == "override":
+        c.reset(400)
+    c.command("hold" if reason == "hold" else "click", 300, 600)
+    c.client.set_button.assert_not_called()
+
+
+@pytest.mark.parametrize("phrase", ["centre", "center", "please centre the cursor",
+                                    "calibrate", "recalibrate", "calibrate tracking"])
+def test_spoken_center_during_loss(controller, phrase):
+    from input_client import CursorInfo
+    from voice.commands import interpret
+    c = controller
+    c.head.status = "lost"
+    c.head.pointer.calibrated_span = 100
+    c.client.query_cursor.return_value = CursorInfo(x=.9, y=.1, ok=True, fresh=True)
+    c.step(None, 450)
+    c.command(interpret(phrase), 300, 600)
+    assert c.client.move.call_args.args == (.5, .5)
+    assert c.head.pointer.calibrated_span == (None if "calibrate" in phrase else 100)
+    c.command("center", 300, 700)
+    c.client.move.assert_called_once()
+
+
+def test_switch_mode_without_pose(controller):
+    controller.head.status = "lost"
+    controller.step(None, 550)
+    controller.command("hand mode", 300, 600)
+    assert controller.mode == "hand"
+
+
+def test_audio_gap_does_not_restart_calibration(controller):
+    c = controller
+    c.audio_gap(200)
+    assert c.head.epoch == 5 and c.anchor is None
+    c.command("hand mode", 100, 500)
+    assert c.mode == "head"
+
+
+def test_stuck_driver_cannot_block_voice_loop(monkeypatch):
+    import glide
+    started, unblock = Event(), Event()
+    tracker = Mock()
+    def stalled(**kwargs):
+        started.set()
+        unblock.wait(3)
+        return glide.TrackerFrame(None, 0, 0, 0)
+    tracker.read_with_status.side_effect = stalled
+    monkeypatch.setattr(glide, "HybridTracker", lambda **kwargs: tracker)
+    feed = glide.CameraFeed(0, "head")
+    try:
+        assert started.wait(2)
+        assert feed.read("head").status == glide.FrameStatus.CAMERA_PROCESSING_STALL
+        assert feed.worker.is_alive()
+    finally:
+        unblock.set()
+        feed.close()
+    tracker.stop.assert_called_once()
+
+
+def test_missing_camera_falls_back_to_voice(monkeypatch):
+    import glide
+    tracker = Mock()
+    tracker.start.return_value = False
+    monkeypatch.setattr(glide, "HybridTracker", lambda **kwargs: tracker)
+    feed = glide.CameraFeed(0, "head")
+    feed.close()
+    assert feed.read("head") is None
+    tracker.stop.assert_called_once()
+
+
+def test_stationary_command_can_finish_after_calibration(controller):
+    from input_client import CursorInfo
+    c = controller
+    c.head.status = "calibrating"
+    c.client.query_cursor.return_value = CursorInfo(x=.5, y=.5, ok=True, fresh=True)
+    c.onset(300)
+    c.step(None, 400)
+    c.head.status = "tracking"
+    c.step(None, 500)
+    c.command("click", 300, 700)
+    c.client.set_button.assert_called_once()
+    c.client.move.assert_not_called()

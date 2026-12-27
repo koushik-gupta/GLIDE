@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 
 COMMANDS = ("click", "double click", "right click", "hold", "release",
-            "scroll up", "scroll down", "stop scrolling", "center",
+            "scroll up", "scroll down", "stop scrolling", "center", "calibrate",
             "head mode", "hand mode",
             "pause video", "play video")
 MEDIA = {"pause video", "play video"}
@@ -18,7 +18,10 @@ PHRASES = {
     "hold": ("click and hold", "hold it", "hold down the mouse button", "start dragging"),
     "release": ("let go", "release it", "drop it", "stop dragging", "release the mouse"),
     "stop scrolling": ("stop scroll", "stop the scroll", "stop scrolling the page"),
-    "center": ("centre", "recenter", "re centre", "re center", "center the cursor",
+    "calibrate": ("recalibrate", "re calibrate", "calibrate the cursor", "calibrate tracking",
+                  "calibrate the pointer", "calibrate glide"),
+    "center": ("centre", "centre the cursor", "center cursor", "centre cursor", "recentre",
+               "center the pointer", "centre the pointer", "recenter", "re centre", "re center", "center the cursor",
                "move the cursor to the center", "bring the cursor back to the center"),
 }
 for direction in ("up", "down"):

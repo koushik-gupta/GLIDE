@@ -8,22 +8,23 @@ from queue import Empty, Queue
 import subprocess
 import sys
 import textwrap
-from threading import Event, Thread
+from threading import Condition, Event, Thread
+from time import perf_counter
 import uuid
 
 import cv2
 import numpy as np
 
-from agent_policy import plan, Refused
+from agent_policy import APPS, FOLDERS, plan, Refused
 from agent_runner import Runner
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
 from desktop_audio import Media, Speaker
-from voice.commands import COMMANDS, MEDIA
+from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
 from island.state import snapshot
-from tracker import HybridTracker
+from tracker import FrameStatus, HybridTracker, TrackerFrame
 from unified_control import UnifiedControl
 from voice.preview import listen
 from voice.schemas import now_monotonic_ms as clock
@@ -38,6 +39,7 @@ class Dialogue:
         self.cloud = cloud
         self.stopping = stopping or Event()
         self.task = None
+        self.activity = ""
         self.running = False
         self.speaker = speaker
         self.request, self.pool = request, pool
@@ -62,7 +64,7 @@ class Dialogue:
         return bool(self.session and self.session == self._session(control)
                     and not control.hand.down and not control.held_until
                     and not control.scroll_until
-                    and (self.proposal in MEDIA or
+                    and (self.proposal in MEDIA or self.proposal in ("center", "calibrate", "head mode", "hand mode") or
                          (control.pointer.status == "tracking"
                           and control.pointer.epoch == control.epoch
                           and control.since <= self.sent_at)))
@@ -92,7 +94,7 @@ class Dialogue:
         if self.speaker and self.speaker.busy.is_set():
             return
         self.session = self._session(control)
-        self.review(text)
+        self.review(text, control)
 
     def interrupt(self):
         if self.running:
@@ -102,6 +104,7 @@ class Dialogue:
         if self.request:
             self.request.clear()
         self.future = self.task = self.session = None
+        self.activity = ""
         self.running = self.waiting = False
         self.proposal = self.draft = ""
         self.expiry = 0
@@ -125,6 +128,7 @@ class Dialogue:
             if result is not None:
                 self.running = False
                 self.session = None
+                self.activity = ""
                 self.text = result
                 if self.speaker:
                     self.speaker.say(result)
@@ -146,9 +150,38 @@ class Dialogue:
 
         self.running = self.runner.submit(task, authorized)
         self.text = "Working..." if self.running else "Another tool is still busy."
+        if self.running:
+            if task.tool == "search":
+                self.activity = "Searching " + ("YouTube" if task.target == "youtube" else "Google")
+            elif task.tool == "visit":
+                self.activity = "Opening " + {"youtube": "YouTube", "github": "GitHub"}.get(
+                    task.target, task.target.title())
+            elif task.tool == "folder":
+                self.activity = "Opening " + FOLDERS[task.target]
+            else:
+                self.activity = ("Switching to " if task.tool == "focus" else "Opening ") + APPS[task.target]
 
-    def review(self, text):
+    def review(self, text, control=None, media=None):
         self.waiting = False
+        # Wake-word dictation uses the same whole-phrase local commands.
+        # Never turn a transcription into an unreviewed click or drag.
+        command = interpret(text)
+        local = command in {"center", "calibrate", "head mode", "hand mode",
+                            "scroll up", "scroll down", "stop scrolling"}
+        if control is not None and (local or (media is not None and command in MEDIA)):
+            if not self.session or self.session != self._session(control):
+                self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
+                return
+            now = clock()
+            if command in MEDIA:
+                control.message = media.submit(command, control, now, now)
+            else:
+                control.message = command.capitalize()
+                control.onset(now)
+                control.command(command, now, now)
+            self.text = control.message
+            self.session = None
+            return
         if self.runner and text.strip():
             try:
                 task = plan(text)
@@ -250,6 +283,55 @@ class Dialogue:
             self.future = None
 
 
+class CameraFeed:
+    """Camera I/O may block. Only the control loop has access to native input."""
+
+    def __init__(self, index, mode):
+        self.condition = Condition()
+        self.mode = mode
+        self.latest = None
+        self.stop = Event()
+        self.worker = Thread(target=self.capture, args=(index,), daemon=True, name="GLIDE camera")
+        self.worker.start()
+
+    def capture(self, index):
+        try:
+            with ExitStack() as resources:
+                camera = HybridTracker(camera_index=index, enable_face=True, enable_hands=True,
+                                       hand_edge_padding=True, refine_landmarks=False)
+                resources.callback(camera.stop)
+                if not camera.start():
+                    print("GLIDE: Camera unavailable. Continuing with voice only.")
+                    return
+                while not self.stop.is_set():
+                    with self.condition:
+                        mode = self.mode
+                    frame = camera.read_with_status(run_face=mode == "head", run_hand=mode == "hand")
+                    with self.condition:
+                        if self.mode == mode:
+                            self.latest = frame
+                            self.condition.notify()
+                    if not frame.is_usable:
+                        self.stop.wait(.04)
+        except Exception as exc:
+            print(f"GLIDE: Camera stopped ({type(exc).__name__}). Continuing with voice only.")
+
+    def read(self, mode):
+        with self.condition:
+            if self.mode != mode:
+                self.mode, self.latest = mode, None
+            # Bound the wait even if a webcam driver blocks indefinitely.
+            self.condition.wait_for(lambda: self.latest is not None, timeout=.12)
+            frame, self.latest = self.latest, None
+        if frame is None and self.worker.is_alive():
+            return TrackerFrame(None, 0, 0, perf_counter(), status=FrameStatus.CAMERA_PROCESSING_STALL)
+        return frame
+
+    def close(self):
+        self.stop.set()
+        self.worker.join(timeout=.5)
+
+
 def run(args, link=None):
     if sys.platform != "win32":
         raise RuntimeError("Use tools/assistant.py for text chat outside Windows.")
@@ -266,11 +348,10 @@ def run(args, link=None):
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
-        camera = HybridTracker(camera_index=args.camera, enable_face=True, enable_hands=True,
-                               hand_edge_padding=True, refine_landmarks=False)
-        stack.callback(camera.stop)
-        if not camera.start():
-            raise RuntimeError("Camera unavailable. Close other GLIDE windows.")
+        camera = None
+        if not args.voice_only:
+            camera = CameraFeed(args.camera, args.mode)
+            stack.callback(camera.close)
         endpoint = rf"\\.\pipe\gestureflow-input-bridge-{uuid.uuid4().hex}"
         proc = subprocess.Popen([str(args.engine.resolve()), "--hand-only", "--enable-hand-buttons",
                                  "--voice-controls", "--parent-pid", str(os.getpid()),
@@ -282,6 +363,7 @@ def run(args, link=None):
         if not client.connect(timeout=4) or not client.backend_ready or not client.paused:
             raise RuntimeError("Cannot open paused desktop session.")
         control = UnifiedControl(client, args.mode)
+        control.voice_only = camera is None
         info = control.hand.health()
         if info["bridge_active"] or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
@@ -314,7 +396,16 @@ def run(args, link=None):
             if link and link.stop.is_set():
                 break
             head = control.mode == "head"
-            frame = camera.read_with_status(run_face=head, run_hand=not head)
+            if camera is None:
+                if stop.wait(.04):
+                    break
+                frame = None
+            else:
+                frame = camera.read(control.mode)
+                if frame is None:
+                    control.reset(clock())
+                    control.voice_only = True
+                    camera = None
             if link:
                 if link.stop.is_set():
                     break
@@ -356,7 +447,7 @@ def run(args, link=None):
                         dialogue.interrupt()
                     if offline:
                         offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")
-                    control.reset(clock())
+                    control.audio_gap(clock())
                     control.message = data[0]
                 elif kind == "wake":
                     dialogue.begin(control)
@@ -367,7 +458,8 @@ def run(args, link=None):
                     dialogue.text = "Transcribing..."
                 elif kind == "draft" and dialogue.waiting:
                     key = -1
-                    dialogue.review(data[0])
+                    dialogue.review(data[0], control, media)
+                    event += 1
                 elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
                 elif kind == "result" and not (dialogue.waiting or dialogue.draft):
@@ -432,6 +524,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--enable-cursor", action="store_true", required=True,
                         help="Enable real movement, pinch buttons and local voice actions")
+    parser.add_argument("--voice-only", action="store_true", help="Skip the camera and use voice without tracking")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and optional confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")

@@ -134,3 +134,23 @@ def test_secondary_resume_cross_and_center(session, x, y):
     _, projected = layout.project((0 if x < 0 else 1, 0 if y < 0 else 1))
     assert layout.project(projected)[1] == pytest.approx(projected)
     assert projected != (0 if x < 0 else 1, 0 if y < 0 else 1)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_bridge_reduces_gain_beyond_seam_and_returns_without_recenter(session, sign):
+    from input_client import DisplayGeometry
+    bridge, client, tick = session
+    client.query_health.return_value.update(bridge_virtual=True)
+    client.query_displays.return_value = [
+        DisplayGeometry(width=1920, height=1080),
+        DisplayGeometry("other", 1920*sign, 0, 1920, 1080, 1., False)]
+    client.query_cursor.return_value.x = .5
+    for _ in range(10):
+        tick()
+    base = bridge.sent[0]
+    for dx, low, high in [(6, .09, .16), (32, .48, .55), (56, .74, .76), (0, -.02, .02)]:
+        for _ in range(25):
+            tick(300+sign*dx)
+        assert low <= sign*(bridge.sent[0]-base) <= high
+        assert bridge.status == "tracking"
+    assert client.query_cursor.call_count == 1

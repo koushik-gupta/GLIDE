@@ -21,12 +21,15 @@ class UnifiedControl:
         self.mode = mode
         self.epoch = None
         self.armed = False
+        self.voice_only = False
         self.armed_since = 0
         self.anchor = None
         self.held_until = 0
         self.scroll_until = 0
         self.message = "Waiting for microphone"
         self.since = 0
+        self.voice_since = 0
+        self.stationary = None
 
     @property
     def pointer(self):
@@ -46,7 +49,18 @@ class UnifiedControl:
         self.head.epoch = self.hand.epoch = None
         self.hand.pointer.reset()
         self.hand.wheel = "NEUTRAL"
-        self.since = now
+        self.since = self.voice_since = now
+        self.stationary = None
+
+    def audio_gap(self, now):
+        # Invalidate speech in flight. Only reset the tracker if we must
+        # cancel a grip or voice drag to avoid leaving a button down.
+        if self.held_until or self.hand.down or self.hand.pointer.button:
+            self.reset(now)
+            return
+        self.release()
+        self.stationary = None
+        self.voice_since = now
 
     def step(self, frame, now, center=False):
         info = self.hand.health()
@@ -67,7 +81,10 @@ class UnifiedControl:
         if self.held_until and now >= self.held_until:
             self.reset(now)
         # A voice drag owns the left button until release or loss.
-        if self.mode == "head":
+        if frame is None and self.voice_only:
+            if p._prepare(center, info):
+                p.status = "voice only"
+        elif self.mode == "head":
             p.step(estimate(frame, min_confidence=0.), center=center, info=info)
         elif self.held_until:
             if p._prepare(center, info):
@@ -79,9 +96,12 @@ class UnifiedControl:
             p.step(frame, center=center, info=info)
         if p is self.hand and self.hand.wheel != "NEUTRAL" and not self.held_until:
             # Finger scrolling owns the wheel but is still valid tracking.
-            self.anchor = None
+            self.anchor = self.stationary = None
             self.scroll_until = 0
             return
+        if self.stationary and (p.status in ("holding", "dragging")
+                                or now - self.stationary[0] > 5000):
+            self.stationary = None
         if p.status not in ("tracking", "holding", "dragging") or p.epoch != self.epoch:
             self.release()
             self.since = now
@@ -101,9 +121,24 @@ class UnifiedControl:
             self.message = "Wheel rejected - check native session"
         self.next_scroll = now + 200
 
+    def _cursor_sample(self):
+        # A stationary click needs two matching native samples. Never move
+        # back to an old camera position when calibration is unavailable.
+        cursor = self.client.query_cursor(timeout=.35)
+        if (cursor and cursor.ok and cursor.fresh and not cursor.physical_button_down
+                and cursor.coordinate_space == "normalized"
+                and 0 <= cursor.x <= 1 and 0 <= cursor.y <= 1):
+            return cursor.display_id, cursor.x, cursor.y
+
     def onset(self, start):
         p = self.pointer
-        self.anchor = None
+        self.anchor = self.stationary = None
+        if (self.armed and self.voice_since <= start and p.epoch == self.epoch
+                and p.status in ("calibrating", "lost", "voice only")
+                and not self.hand.down and not self.held_until):
+            sample = self._cursor_sample()
+            if sample:
+                self.stationary = start, sample
         if (start >= self.since and p.status == "tracking" and p.sent is not None
                 and not self.hand.down and not self.held_until and self.armed):
             self.anchor = start, p.sent
@@ -113,6 +148,7 @@ class UnifiedControl:
         if command not in POINTER_COMMANDS or not self.armed:
             return
         anchor, self.anchor = self.anchor, None
+        stationary, self.stationary = self.stationary, None
         if command == "release":
             if self.held_until or self.hand.down:
                 self.reset(now)
@@ -121,41 +157,66 @@ class UnifiedControl:
             self.hand.stop_scroll()
             self.scroll_until = 0
             return
-        if not command or not self.epoch or not (self.epoch & 1) or start < self.since:
-            if command in ("scroll up", "scroll down"):
-                self.message = "Scroll needs active tracking"
+        if not self.epoch or not (self.epoch & 1) or start < max(self.armed_since, self.voice_since):
             return
         if not 0 <= now - start <= 5000:
             return
         if command in ("head mode", "hand mode"):
+            if self.voice_only:
+                self.message = "Restart without --voice-only to use tracking"
+                return
+            if self.mode == command.split()[0]:
+                return
             self.reset(now)
             self.mode = command.split()[0]
             return
-        if command == "center":
-            self.reset(now)
-            self.pointer._prepare(True)
-            return
+
         if self.hand.down or self.held_until:
             self.message = "Release the button first"
             return
         if self.mode == "hand" and (self.hand.pointer.button or self.hand.pointer.action):
             return
+        if command in ("center", "calibrate"):
+            if self.voice_only and command == "calibrate":
+                self.message = "Voice needs no calibration"
+                return
+            self.reset(now)
+            if command == "calibrate":
+                if self.mode == "head":
+                    self.head.pointer.calibrated_span = None
+                else:
+                    self.hand.pointer.calibration = None
+            self.pointer._prepare(True)
+            self.message = "Calibrating" if command == "calibrate" else "Centered"
+            return
         if command in ("scroll up", "scroll down"):
-            # Wheel commands use the current pointer, never a click target.
-            if self.pointer.status != "tracking" or self.pointer.epoch != self.epoch:
-                self.message = "Scroll needs active tracking"
+            if self.pointer.epoch != self.epoch:
+                return
+            if stationary or self.pointer.status in ("calibrating", "lost", "voice only"):
+                if not stationary or stationary[0] != start or self._cursor_sample() != stationary[1]:
+                    self.message = "Cursor changed - repeat scroll"
+                    return
+                # Without tracking, allow one deliberate step, never a latched scroll.
+                self.scroll_until = 0
+                self.direction = 1 if command == "scroll up" else -1
+                self._tick(now)
+                return
+            if self.pointer.status != "tracking" or start < self.since:
                 return
             self.direction = 1 if command == "scroll up" else -1
             self.scroll_until = now + 3000
             self._tick(now)
             return
-        if not anchor or anchor[0] != start:
+        fixed = (stationary and stationary[0] == start and command != "hold"
+                 and self.pointer.status in ("calibrating", "lost", "voice only", "tracking")
+                 and self.pointer.epoch == self.epoch and self._cursor_sample() == stationary[1])
+        if not fixed and (not anchor or anchor[0] != start or start < self.since):
             self.message = "Target moved - hold still and repeat"
             return
         if command not in ("click", "right click", "double click", "hold"):
             return
         self.scroll_until = 0
-        if not self.pointer._move(anchor[1]):
+        if not fixed and not self.pointer._move(anchor[1]):
             return
         button = MouseButton.RIGHT if command == "right click" else MouseButton.LEFT
         for _ in range(2 if command == "double click" else 1):

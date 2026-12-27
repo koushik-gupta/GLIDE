@@ -42,6 +42,7 @@ class Pointer:
         self.xy = (.5, .5)
         self.last_t = None
         self.calibrated_span = None
+        self.desktop_bounds = None
         self.recenter()
 
     def recenter(self, state="calibrating"):
@@ -100,8 +101,15 @@ class Pointer:
                 self.state = "tracking"
                 return self.xy
             self.recenter()
-        if dt > cfg.max_gap or (self.previous is not None and
-                                math.dist(angles, self.previous) > max(6., 320 * dt)):
+        jump = self.previous is not None and math.dist(angles, self.previous) > max(6., 320 * dt)
+        if jump and self.desktop_bounds and self.reference is not None:
+            # A quick turn between screens can exceed the outlier threshold.
+            # Drop this frame and use the normal loss recovery path. This
+            # invalidates click targets without making the turn the new neutral.
+            self.previous = None
+            self.state = "lost"
+            return self.xy
+        if dt > cfg.max_gap or jump:
             self.recenter()
             angles = self._control_point(pose)
         self.previous = angles
@@ -142,8 +150,17 @@ class Pointer:
             step = tuple(outside(a - b) for a, b in zip(self.accepted, self.reference))
         gains = (gain * cfg.gain_x, gain * cfg.gain_y)
         # Before axis gains and dead bands, half-screen travel is 18° yaw or 12° pitch.
-        target = tuple(min(1., max(0., a + g * d / width))
-                       for a, g, d, width in zip(base, gains, step, (36., 24.)))
+        target = tuple(a + g * d / width for a, g, d, width in zip(base, gains, step, (36., 24.)))
+        if self.desktop_bounds is not None:
+            # Keep the calibrated monitor unchanged. Beyond each seam, apply
+            # one monitor's gain instead of the entire desktop's gain. Do this
+            # before clamping so the outermost pixels remain reachable.
+            def across(value, bounds):
+                lo, hi = bounds
+                edge = min(hi, max(lo, value))
+                return edge + (value-edge) * (hi-lo)
+            target = tuple(map(across, target, self.desktop_bounds))
+        target = tuple(min(1., max(0., v)) for v in target)
         length = math.dist(target, self.xy)
         limit = min(.09, 2.5 * dt)
         fraction = min(1., limit / length) if length else 1.
