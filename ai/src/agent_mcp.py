@@ -6,7 +6,7 @@ from queue import Queue, Empty
 import re
 import subprocess
 import sys
-from threading import Thread
+from threading import Thread, Lock
 from time import monotonic
 
 VERSION = "2025-06-18"
@@ -41,7 +41,7 @@ def unique(pairs):
     return obj
 
 
-def exchange(proc, name, args, valid, deadline):
+def exchange(proc, name, args, valid, deadline, seq=3):
     def send(method, params, seq=None):
         if monotonic() >= deadline or not valid():
             raise TimeoutError()
@@ -76,16 +76,17 @@ def exchange(proc, name, args, valid, deadline):
             raise ValueError()
         return msg["result"]
 
-    init = send("initialize", {"protocolVersion": VERSION, "capabilities": {},
-                "clientInfo": {"name": "glide", "version": "1"}}, 1)
-    if (init.get("protocolVersion") != VERSION or init.get("capabilities") != {"tools": {}}
-            or init.get("serverInfo") != {"name": "glide-local", "version": "1"}):
-        raise ValueError()
-    send("notifications/initialized", {})
-    listed = send("tools/list", {}, 2)
-    if listed != {"tools": [schema(n) for n in REGISTRY]}:
-        raise ValueError()
-    reply = send("tools/call", {"name": name, "arguments": args}, 3)
+    if seq == 3:
+        init = send("initialize", {"protocolVersion": VERSION, "capabilities": {},
+                    "clientInfo": {"name": "glide", "version": "1"}}, 1)
+        if (init.get("protocolVersion") != VERSION or init.get("capabilities") != {"tools": {}}
+                or init.get("serverInfo") != {"name": "glide-local", "version": "1"}):
+            raise ValueError()
+        send("notifications/initialized", {})
+        listed = send("tools/list", {}, 2)
+        if listed != {"tools": [schema(n) for n in REGISTRY]}:
+            raise ValueError()
+    reply = send("tools/call", {"name": name, "arguments": args}, seq)
     content = reply.get("content")
     if (reply.get("isError", False) is not False or type(content) is not list or len(content) != 1
             or type(content[0]) is not dict or content[0].get("type") != "text"
@@ -94,26 +95,68 @@ def exchange(proc, name, args, valid, deadline):
     return json.loads(content[0]["text"], object_pairs_hook=unique)
 
 
-def call(name, args, valid, timeout=3):
-    validate(name, args)
-    if not valid():
-        raise TimeoutError()
+def launch():
     server = Path(__file__).resolve().with_name("agent_server.py")
     env = {k: v for k, v in os.environ.items() if k.lower() in
            {"systemroot", "windir", "temp", "tmp", "userprofile", "appdata", "localappdata"}}
-    deadline = monotonic() + timeout
-    with subprocess.Popen([sys.executable, "-I", "-u", str(server)], cwd=server.parent,
+    return subprocess.Popen([sys.executable, "-I", "-u", str(server)], cwd=server.parent,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          env=env, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                          env=env, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+class Session:
+    """Serial, lazy MCP connection. Poisoned streams are never reused or replayed."""
+    def __init__(self):
+        self.lock = Lock()
+        self.closed = False
+        self.proc = None
+
+    def drop(self):
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            with proc:
+                proc.kill()
+
+    def call(self, name, args, valid, timeout=3):
+        validate(name, args)
+        deadline = monotonic() + timeout
+        while not self.lock.acquire(timeout=.05):
+            if not valid() or monotonic() >= deadline:
+                raise TimeoutError()
         try:
-            return exchange(proc, name, args, valid, deadline)
+            if not valid() or self.closed or monotonic() >= deadline:
+                raise TimeoutError()
+            if self.proc is None or self.proc.poll() is not None:
+                self.drop()
+                self.proc = launch()
+                self.seq = 3
+            result = exchange(self.proc, name, args, lambda: not self.closed and valid(),
+                              deadline, self.seq)
+            self.seq += 1
+            return result
+        except Exception:
+            self.drop()
+            raise
         finally:
-            proc.kill()
+            self.lock.release()
+
+    def close(self):
+        self.closed = True
+        with self.lock:
+            self.drop()
 
 
-def discover(valid):
+def call(name, args, valid, timeout=3):
+    session = Session()
+    try:
+        return session.call(name, args, valid, timeout)
+    finally:
+        session.close()
+
+
+def discover(valid, invoke=call):
     from agent_catalog import App
-    rows = call("list_apps", {}, valid, timeout=12)
+    rows = invoke("list_apps", {}, valid, timeout=12)
     if type(rows) is not list or len(rows) > 512:
         raise ValueError()
     apps = tuple(App(r["name"], r["path"], tuple(r["stamp"])) for r in rows)

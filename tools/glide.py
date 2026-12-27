@@ -134,6 +134,13 @@ class Dialogue:
         if not self.session:
             self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
             return
+        if isinstance(self.runner, Runner):
+            try:
+                self.runner.prepare(workflow)
+            except (Refused, OSError) as exc:
+                self.session = None
+                self.text = str(exc) if isinstance(exc, Refused) else "Window unavailable."
+                return
         self.workflow = workflow.check(self.limit)
         self.recoveries = 0
         self.index = 0
@@ -164,11 +171,12 @@ class Dialogue:
         return True
 
     def _finish_tool(self, message):
+        private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "files")
         self.running = False
         self.session = self.workflow = self.task = None
         self.activity = self.proposal = ""
         self.text = message
-        if self.speaker:
+        if self.speaker and not private:
             self.speaker.say(message)
 
     def _update_tool(self, key, control, now):
@@ -229,7 +237,10 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool == "search":
+        if task.tool in ("web", "observe", "draft", "syntax"):
+            self.activity = {"web": "Checking browser", "observe": "Reading Notepad",
+                             "draft": "Creating local draft", "syntax": "Checking syntax"}[task.tool]
+        elif task.tool == "search":
             self.activity = "Searching " + ("YouTube" if task.target == "youtube" else "Google")
         elif task.tool in ("refresh", "status", "files", "apps"):
             self.activity = task.label
@@ -486,7 +497,7 @@ def run(args, link=None):
         args.speaker = Speaker() if args.question and not args.no_speech else None
         if args.speaker:
             stack.callback(args.speaker.close)
-        runner = Runner()
+        runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
         stack.callback(runner.close)
         if args.question:
             runner.start_discovery()
@@ -652,6 +663,7 @@ if __name__ == "__main__":
                         help="Enable real movement, pinch buttons and local voice actions")
     parser.add_argument("--voice-only", action="store_true", help="Skip the camera and use voice without tracking")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
+    parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and optional confirmed Groq questions")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",
@@ -664,6 +676,8 @@ if __name__ == "__main__":
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
         args = parser.parse_args()
+        if args.browser and not args.assistant:
+            parser.error("--browser requires --assistant")
         if not args.classic:
             try:
                 from island.app import launch

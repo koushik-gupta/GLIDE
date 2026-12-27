@@ -1,0 +1,162 @@
+"""Browser requests travel only to the pinned relay launched by Edge or Chrome."""
+import ctypes
+import json
+from pathlib import Path
+import struct
+from time import monotonic, sleep, time
+import uuid
+
+from agent_mcp import unique
+from agent_policy import Refused
+from agent_windows import executable, Outcome
+
+CONNECT = "Start with --browser and click the GLIDE extension in Edge or Chrome."
+STALE = "Tab, document or target unavailable. Stopped without retrying the action."
+
+
+class Browser:
+    def __init__(self, folder):
+        import win32pipe
+        import winreg
+        self.binary = (folder / "glide_browser.exe").resolve(strict=True)
+        self.session = uuid.uuid4().hex
+        self.pipe = win32pipe.CreateNamedPipe(
+            r"\\.\pipe\glide-browser-" + self.session, 3 | 0x80000,
+            1 | 8, 1, 16384, 16384, 0, None)  # NOWAIT, REJECT_REMOTE_CLIENTS
+        self.connected = False
+        self.data = bytearray()
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\GLIDE") as key:
+            winreg.SetValueEx(key, "BrowserSession", 0, winreg.REG_SZ, self.session)
+
+    def close(self):
+        import winreg
+        self.pipe.Close()
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\GLIDE", 0,
+                                winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                if winreg.QueryValueEx(key, "BrowserSession")[0] == self.session:
+                    winreg.DeleteValue(key, "BrowserSession")
+        except OSError:
+            pass
+
+    def reset(self):
+        import win32pipe
+        self.connected = False
+        self.data.clear()
+        try:
+            win32pipe.DisconnectNamedPipe(self.pipe)
+        except Exception:
+            pass
+
+    def connect(self):
+        import psutil
+        import pywintypes
+        import win32pipe
+        if self.connected:
+            return
+        try:
+            win32pipe.ConnectNamedPipe(self.pipe, None)
+        except pywintypes.error as exc:
+            if exc.winerror != 535:  # already connected
+                raise Refused(CONNECT) from None
+        pid = ctypes.c_ulong()
+        if not ctypes.windll.kernel32.GetNamedPipeClientProcessId(
+                ctypes.c_void_p(int(self.pipe)), ctypes.byref(pid)):
+            raise Refused(CONNECT)
+        process = psutil.Process(pid.value)
+        if Path(process.exe()) != self.binary:
+            raise Refused(CONNECT)
+        ancestor = process.parent()
+        # Some Chromium versions launch the native host through the system command processor.
+        import win32api
+        if Path(ancestor.exe()) == Path(win32api.GetSystemDirectory()) / "cmd.exe":
+            ancestor = ancestor.parent()
+        parent = Path(ancestor.exe())
+        for browser in ("chrome", "edge"):
+            try:
+                if parent == executable(browser):
+                    self.connected = True
+                    return
+            except Refused:
+                continue
+        raise Refused(CONNECT)
+
+    def send(self, request):
+        import win32file
+        data = json.dumps(request).encode()
+        packet = struct.pack("<I", len(data)) + data
+        if win32file.WriteFile(self.pipe, packet)[1] != len(packet):
+            raise OSError()
+
+    def request(self, ident, op, valid, **fields):
+        import win32file
+        import win32pipe
+        if not valid():
+            raise Refused("Cancelled.")
+        self.send(dict(id=ident, op=op, until=int(time()*1000)+1400, **fields))
+        end = monotonic() + 1.6
+        while monotonic() < end and valid():
+            size = win32pipe.PeekNamedPipe(self.pipe, 0)[1]
+            if size:
+                self.data.extend(win32file.ReadFile(self.pipe, min(8192, size))[1])
+            if len(self.data) >= 4:
+                length = struct.unpack_from("<I", self.data)[0]
+                if not 0 < length <= 8192:
+                    raise ValueError()
+                if len(self.data) >= 4+length:
+                    reply = json.loads(self.data[4:4+length], object_pairs_hook=unique)
+                    del self.data[:4+length]
+                    if reply.get("id") != ident or reply.get("failed") or not valid():
+                        raise Refused(STALE)
+                    return reply
+            sleep(.02)
+        raise TimeoutError()
+
+    def run(self, step, valid):
+        try:
+            self.connect()
+            return automate(step, valid, self.request)
+        except Refused:
+            if not self.connected or not valid():
+                self.reset()
+            raise
+        except Exception:
+            self.reset()
+            raise Refused(CONNECT) from None
+
+
+def automate(step, valid, request):
+    ident = uuid.uuid4().hex
+
+    def ask(op, **args):
+        if not valid():
+            raise Refused("Cancelled.")
+        response = request(ident, op, valid, **args)
+        if not valid():
+            raise Refused("Cancelled.")
+        return response
+
+    if step.target == "outline":
+        summary = ask("outline").get("summary")
+        if type(summary) is not str or not summary.isprintable() or len(summary) > 900:
+            raise Refused(STALE)
+        return Outcome("Page headings · " + summary, True)
+    if step.target == "highlight":
+        if not ask("highlight").get("video"):
+            raise Refused(STALE)
+        return Outcome("Highlighted the first visible YouTube result.", True)
+    if step.target != "youtube" or ask("search", query=step.query).get("ok") is not True:
+        raise Refused(STALE)
+    for _ in range(24):
+        sleep(.24)
+        if ask("candidate").get("ok") is True:
+            break
+    else:
+        return Outcome("No stable YouTube result. Check the tab for a consent prompt.")
+    if ask("commit").get("ok") is not True:
+        raise Refused(STALE)
+    for _ in range(18):
+        sleep(.32)
+        if ask("playing").get("playing") is True:
+            return Outcome("Verified playback of the selected YouTube video.", True)
+    return Outcome("Opened the video. Playback unverified. Check autoplay or ads.")

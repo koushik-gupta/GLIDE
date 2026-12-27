@@ -77,7 +77,7 @@ def executable(app):
     raise Refused(f"I couldn't find a system installation of {APPS[app]}.")
 
 
-def find_window(app, exe):
+def find_window(app, exe, *, unique=False):
     import psutil
     import win32gui
     import win32process
@@ -102,6 +102,8 @@ def find_window(app, exe):
             pass
 
     win32gui.EnumWindows(visit, None)
+    if unique and len(windows) > 1:
+        raise Refused("Multiple windows found. Leave one Notepad window open.")
     return windows[0] if windows else None
 
 

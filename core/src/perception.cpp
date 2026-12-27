@@ -70,9 +70,9 @@ static std::wstring read_window(HWND hwnd) {
         gpu.put(), nullptr, nullptr));
     com_ptr<::IInspectable> inspectable;
     check_hresult(CreateDirect3D11DeviceFromDXGIDevice(gpu.as<IDXGIDevice>().get(), inspectable.put()));
-    auto device = inspectable.as<DirectX::Direct3D11::IDirect3DDevice>();
+    auto device = inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
     auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(device,
-        DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+        winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
     auto session = pool.CreateCaptureSession(target);
     if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
         L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsCursorCaptureEnabled"))

@@ -77,6 +77,19 @@ class Plan:
     def validate(self):
         if any(type(x) is not str for x in (self.tool, self.target, self.query)):
             raise Refused(BLOCKED)
+        if self.tool == "web":
+            if self.target in ("outline", "highlight") and not self.query:
+                return
+            if (self.target == "youtube" and _safe_query(self.query)
+                    and not re.search(r"\b(?:click|type|download|ignore|bypass|play)\b", self.query, re.I)):
+                return
+            raise Refused(BLOCKED)
+        if self.tool == "observe" and self.target in ("controls", "ocr") and not self.query:
+            return
+        if (self.tool in ("draft", "syntax") and not self.target and 0 < len(self.query) <= 300
+                and self.query.isprintable() and not SENSITIVE.search(self.query)
+                and not CHAIN.search(self.query)):
+            return
         if self.app is not None:
             if (type(self.app) is App and self.app.safe() and self.app.name == self.target
                     and self.target not in APPS and self.tool in ("open", "focus") and not self.query):
@@ -103,6 +116,11 @@ class Plan:
     def automatic(self):
         """Only known low-impact operations may bypass the local prompt."""
         self.validate()
+        if self.tool == "web":
+            return (self.target == "highlight" or self.target == "youtube"
+                    and Plan("search", "youtube", self.query).automatic)
+        if self.tool == "syntax":
+            return True
         if self.app:
             return self.tool == "focus"
         if self.tool in ("files", "status", "refresh", "apps"):
@@ -135,6 +153,17 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "web":
+            return {"outline": "Read visible headings of the connected HTTPS tab locally",
+                    "highlight": "Highlight first YouTube video",
+                    "youtube": "Search YouTube and open the first video for “" + self.query + "”"}[self.target]
+        if self.tool == "observe":
+            return ("Capture visible Notepad text locally with OCR" if self.target == "ocr"
+                    else "Inspect visible Notepad controls locally")
+        if self.tool == "draft":
+            return "Create a new plain text draft in %LOCALAPPDATA%\\GLIDE\\Drafts · " + self.query
+        if self.tool == "syntax":
+            return "Check Python syntax locally"
         if self.app:
             return ("Open " if self.tool == "open" else "Switch to ") + self.target + " · " + self.app.path
         if self.tool == "domain":
@@ -172,6 +201,26 @@ def plan(request, catalog=()):
             r"\b(?:do not|don't|never|unless|not)\b.*\b(?:open|launch|search|visit|switch)\b", text, re.I):
         raise Refused(BLOCKED)
 
+    local = {"read page headings": ("web", "outline"), "read this page": ("web", "outline"),
+             "highlight the first video": ("web", "highlight"), "highlight first video": ("web", "highlight"),
+             "read notepad": ("observe", "ocr"), "read my notepad": ("observe", "ocr"),
+             "inspect notepad": ("observe", "controls"), "list notepad controls": ("observe", "controls")}
+    if text.lower() in local:
+        return Plan(*local[text.lower()])
+    match = re.fullmatch(r"(?:create|save|write) (?:a )?(?:local )?(?:note|draft) (?:saying |with )?(.+)", text, re.I)
+    if match:
+        return Plan("draft", "", match[1])
+    match = re.fullmatch(r"check python syntax (?:for )?(.+)", text, re.I)
+    if match:
+        return Plan("syntax", "", match[1])
+    match = re.fullmatch(r"(?:open you ?tube (?:and )?)?search (?:on )?you ?tube (?:for )?(.+?),? "
+                         r"(?:and then|and|then) play (?:the )?first (?:video|result|one)", text, re.I)
+    if match:
+        return Plan("web", "youtube", match[1])
+    match = re.fullmatch(r"(?:open you ?tube and search for (.+?)|search for (.+?) on you ?tube),? "
+                         r"(?:and then|and|then) play (?:the )?first (?:video|result|one)", text, re.I)
+    if match:
+        return Plan("web", "youtube", match[1] or match[2])
     if re.fullmatch(r"search (?:on )?(?:google|you ?tube)(?: for)?", text, re.I):
         raise Refused(UNKNOWN)
     if text.lower() in ("list apps", "list installed apps", "show installed apps"):
