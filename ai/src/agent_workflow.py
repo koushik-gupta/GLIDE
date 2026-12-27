@@ -43,6 +43,18 @@ class Workflow:
                 raise Refused("Put a website, folder or search last. GLIDE cannot verify its contents yet.")
         return self
 
+    def recover_focus(self, index, limit):
+        # Only replace an unexecuted focus operation, never a launch with
+        # uncertain results. Check the full history to prevent duplicate opens.
+        step = self.steps[index]
+        if step.tool != "focus":
+            return None
+        replacement = Plan("open", step.target)
+        if replacement in self.steps:
+            return None
+        updated = self.steps[:index] + (replacement,) + self.steps[index+1:]
+        return Workflow(updated, reviewed=True).check(limit)
+
     @property
     def approval(self):
         return self.reviewed or any(not s.automatic for s in self.steps)
@@ -63,6 +75,8 @@ def classify(request, limit):
     if PLANNER.match(text) and len({t for group in TOOLS.values() for t in group if named(t, text)}) >= 2:
         if NEGATED.search(text) or FORBIDDEN.search(text):
             raise Refused(BLOCKED)
+        if limit < 2:
+            raise Refused("Multiple steps are disabled. Ask for one action.")
         return "planner"
     pair = re.fullmatch(r"(?:please )?(?:open|launch) ([\w ]{1,40}) and ([\w ]{1,40})", text, re.I)
     if pair and not NEGATED.search(text):

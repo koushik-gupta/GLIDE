@@ -266,3 +266,80 @@ def test_full_worker_path_with_fake_windows(tmp_path, monkeypatch, session):
         assert not d.task and not d.running
     finally:
         runner.close()
+
+
+def test_missing_focus_offers_reviewed_replacement_without_replay(session):
+    from island.state import snapshot
+    d, c, clock = session
+    d.typed("Open Notepad then switch to Calculator then visit GitHub", c)
+    deadline = d.deadline
+    d.update(-1, c)
+    d.runner.poll.return_value = Outcome("Ready", True)
+    d.update(-1, c)
+    between = snapshot(d, c, True, 0., 1)
+    assert between.phase == "thinking" and between.activity == "Verified 1/3"
+    d.update(-1, c)
+    stale = d.runner.submit.call_args.args[1]
+    d.runner.poll.return_value = Outcome("No matching window", missing_window=True)
+    clock[0] += 500
+    d.update(89, c)
+    assert not stale() and d.deadline == deadline
+    assert "2. Open Calculator" in d.proposal and "Notepad" not in d.proposal
+    assert snapshot(d, c, True, 0., 1).phase == "proposal"
+    d.update(13, c)
+    d.update(-1, c)
+    assert d.runner.submit.call_count == 2
+    d.update(89, c)
+    assert d.runner.submit.call_args.args[1]()
+    d.runner.poll.return_value = Outcome("Available", True)
+    d.update(-1, c)
+    d.update(-1, c)
+    assert [call.args[0] for call in d.runner.submit.call_args_list] == [
+        Plan("open", "notepad"), Plan("focus", "calculator"), Plan("open", "calculator"),
+        Plan("visit", "github")]
+
+
+@pytest.mark.parametrize("case", ["cancel", "expired", "disarmed", "disabled", "uncertain"])
+def test_recovery_requires_fresh_consent(session, case):
+    d, c, clock = session
+    if case == "disabled":
+        d.retry_limit = 0
+    d.typed("Switch to Notepad", c)
+    d.update(-1, c)
+    d.runner.poll.return_value = Outcome("Could not focus", missing_window=case != "uncertain")
+    d.update(-1, c)
+    if case in ("disabled", "uncertain"):
+        assert not d.proposal
+    elif case == "expired":
+        clock[0] = d.expiry
+    elif case == "disarmed":
+        c.armed = False
+    else:
+        d.update(88, c)
+    d.update(89, c)
+    assert not d.task and not d.running
+    d.runner.submit.assert_called_once()
+
+
+def test_recovery_never_duplicates_a_launch():
+    flow = planner.classify("Open Notepad then switch to Notepad", 5)
+    assert flow.recover_focus(1, 5) is None
+    assert flow.recover_focus(0, 5) is None
+    with pytest.raises(Refused):
+        planner.classify(REQUEST, 1)
+
+
+def test_no_window_is_distinct_from_failed_focus(tmp_path, monkeypatch):
+    exe = tmp_path/"app.exe"
+    exe.touch()
+    monkeypatch.setattr(windows, "executable", lambda _: exe)
+    monkeypatch.setattr(windows, "sleep", lambda _: None)
+    monkeypatch.setattr(windows, "spawn", Mock())
+    monkeypatch.setattr(windows, "find_window", Mock(return_value=None))
+    step = Plan("focus", "notepad")
+    assert windows.perform(step, lambda: True, 1).missing_window
+    assert windows.find_window.call_count == 2
+    windows.find_window.return_value = 1
+    monkeypatch.setattr(windows, "focus", lambda *args: False)
+    assert not windows.perform(step, lambda: True).missing_window
+    windows.spawn.assert_not_called()

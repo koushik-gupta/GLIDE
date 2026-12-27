@@ -59,7 +59,7 @@ Steps can be limited to 1–10. Retries can be set to 0–2 and apply to checkin
 
 ### What GLIDE verifies
 
-A newly observed app window or a matching foreground window satisfies an open step. A focus step checks the foreground window. The check does not establish that a new process was created. GLIDE stops on missing evidence. Searches, website visits and folder opens can only be last because GLIDE cannot inspect page or folder contents. GLIDE reports an unverified destination separately from verified steps.
+A newly observed app window or a matching foreground window satisfies an open step. A focus step checks the foreground window. The check does not establish that a new process was created. When a focus step finds no window for an installed app, GLIDE can offer to open that same app. Review the remaining steps. Only Y approves the change. X stops the workflow. The original deadline remains in effect, and already completed actions are never repeated. Setting GLIDE_MAX_RETRIES to zero disables recovery. A launch with uncertain results always stops the workflow. Searches, website visits and folder opens can only be last because GLIDE cannot inspect page or folder contents. GLIDE reports an unverified destination separately from verified steps.
 
 The cloud planner is for setup requests naming at least two supported targets, such as “Set up Notepad and Calculator”. Each model step is checked against the registry, the reviewed wording and the limits. Searches must match an explicit search clause. Plans cannot include arbitrary mouse input, installation, file changes, unlisted URLs, scripts or messaging. Browser content inspection and MCP connections are outside this phase.
 

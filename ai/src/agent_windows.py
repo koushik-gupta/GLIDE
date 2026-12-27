@@ -126,6 +126,7 @@ def spawn(exe, args):
 class Outcome:
     message: str
     verified: bool = False
+    missing_window: bool = False
 
 
 def execute(plan, valid):
@@ -150,12 +151,14 @@ def perform(plan, valid, retries=2):
         if not path.is_dir():
             return Outcome("Folder unavailable.")
         args = [str(path)]
+    launchable = True
     try:
         exe = executable(app)
     except Refused:
         # User installs may be focused but never started from a writable path.
         if plan.tool != "focus" or app != "code":
             raise
+        launchable = False
         exe = known("local") / "Programs/Microsoft VS Code/Code.exe"
     if not exe.is_absolute() or not exe.is_file():
         return Outcome("Application unavailable.")
@@ -169,7 +172,7 @@ def perform(plan, valid, retries=2):
             if hwnd:
                 break
         if not hwnd:
-            return Outcome(f"No matching {APPS[app]} window found.")
+            return Outcome(f"No matching {APPS[app]} window found.", missing_window=launchable)
         if valid() and focus(hwnd, valid):
             return Outcome(f"Switched to {APPS[app]}.", True)
         return Outcome("Windows did not confirm the focus change.")

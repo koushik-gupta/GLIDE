@@ -41,7 +41,10 @@ class Dialogue:
         self.runner = runner
         self.cloud = cloud
         self.stopping = stopping or Event()
-        self.limit = routing().steps if runner else 10
+        config = routing() if runner else None
+        self.limit = config.steps if config else 10
+        self.retry_limit = config.retries if config else 0
+        self.recoveries = 0
         self.workflow = None
         self.index = 0
         self.deadline = 0
@@ -132,6 +135,7 @@ class Dialogue:
             self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
             return
         self.workflow = workflow.check(self.limit)
+        self.recoveries = 0
         self.index = 0
         self.task = workflow.steps[0]
         self.deadline = now + 60000
@@ -140,6 +144,24 @@ class Dialogue:
         self.expiry = now + (15000 if self.proposal else 1500)
         self.text = (self.proposal + " — Y to confirm or X to cancel."
                      if self.proposal else "Working...")
+
+    def _offer_recovery(self, now):
+        if self.recoveries >= self.retry_limit:
+            return False
+        revised = self.workflow.recover_focus(self.index, self.limit)
+        if revised is None:
+            return False
+        self.workflow = revised
+        self.recoveries += 1
+        self.task = revised.steps[self.index]
+        self.expiry = min(now + 15000, self.deadline)
+        self.activity = ""
+        remaining = revised.steps[self.index:]
+        preview = "\n".join(f"{i}. {step.label}" for i, step in enumerate(remaining, self.index+1))
+        self.proposal = (f"No matching {APPS[self.task.target]} window. Open it instead?\n"
+                         f"{self.index} verified. Remaining steps\n{preview}")
+        self.text = self.proposal + "\nY to approve or X to cancel."
+        return True
 
     def _finish_tool(self, message):
         self.running = False
@@ -168,6 +190,9 @@ class Dialogue:
             self.running = False
             verified = type(result) is Outcome and result.verified is True
             message = result.message if type(result) is Outcome else str(result)
+            if (not verified and type(result) is Outcome and result.missing_window is True
+                    and self._offer_recovery(now)):
+                return
             if total == 1:
                 self._finish_tool(message)
             elif not verified:
