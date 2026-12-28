@@ -55,5 +55,11 @@ class RustSpeech:
         return NativeResult(text, normalize_transcript(text),
                             NativeMetrics((perf_counter()-started)*1000), now_monotonic_ms())
 
+    def reset(self):
+        # Serialized behind any outstanding decode when the microphone is muted.
+        self.turn, self.sent = None, 0
+        if self.worker.call({"reset": True}, timeout=2).get("cleared") is not True:
+            raise RuntimeError("Could not clear the native speech buffer")
+
     def close(self):
         self.worker.close()

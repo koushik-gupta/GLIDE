@@ -205,12 +205,15 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
     if step.target == "select":
         step.validate()
         if ask("select", rank=int(step.query)).get("ok") is not True:
-            return Outcome("Open a YouTube search results tab in the paired window first.")
+            return Outcome("Open the YouTube home or search results page in the paired window first.")
     else:
         if progress:
             progress("Searching YouTube in background" if background else "Searching YouTube")
         op = "background_search" if background else "search"
-        if step.target != "youtube" or ask(op, query=step.query).get("ok") is not True:
+        fields = {"query": step.query}
+        if step.target in ("youtube2", "youtube3"):
+            fields["rank"] = int(step.target[-1])
+        if step.target not in ("youtube", "youtube2", "youtube3") or ask(op, **fields).get("ok") is not True:
             raise Refused(STALE)
     if progress:
         progress("Checking the selected video")

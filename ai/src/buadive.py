@@ -26,12 +26,16 @@ def voice_installed(model):
     return False
 
 
-class Worker:
-    def __init__(self, *args):
-        self.proc = subprocess.Popen([str(EXE), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def spawn(*args):
+    return subprocess.Popen([str(EXE), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env={k: v for k, v in os.environ.items() if k.upper() in {
                 "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATH", "APPDATA"}})
+
+
+class Worker:
+    def __init__(self, *args):
+        self.proc = spawn(*args)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="BUADive pipe")
         try:
             if self.call(None, timeout=45 if args[0] == "voice" else 4).get("ready") != 1:
@@ -84,8 +88,11 @@ class Worker:
 
 
 def foreground():
-    import win32gui
-    import win32process
+    try:
+        import win32gui
+        import win32process
+    except ImportError:
+        raise Refused("Windows UI Automation requires pywin32.") from None
     hwnd = win32gui.GetForegroundWindow()
     if not hwnd:
         raise Refused("No foreground window.")
@@ -100,6 +107,7 @@ PROCESSES = {"chrome": "chrome", "edge": "msedge", "firefox": "firefox",
 class Desktop:
     def __init__(self):
         self.worker = None
+        self.sampling = False
 
     def run(self, step, valid, binding, run_id, seq, epoch):
         from agent_windows import Outcome
@@ -114,6 +122,8 @@ class Desktop:
                     isinstance(v, str) for v in window[1:]):
                 raise Refused("No usable foreground window.")
             if excluded(*window[1:], step.query):
+                if self.sampling:
+                    return None
                 raise Refused("Protected window or control.")
             observed = foreground()
             if (observed[0] != window[0] or (isinstance(binding, tuple) and binding != observed)
@@ -122,6 +132,10 @@ class Desktop:
             result = self.worker.call(dict(op=step.target, name=step.query, window=window,
                 run=run_id, step=seq, epoch=epoch), valid=valid, timeout=7)
             if "authorize" in result:
+                label = result.get("label", "")
+                if (type(label) is not str or excluded(label) or
+                        (step.target == "switch" and (not label.isprintable() or step.query.casefold() not in label.casefold()))):
+                    raise Refused("Tab or control unavailable.")
                 if (step.automatic or result.get("authorize") != run_id or result.get("step") != seq
                         or not valid() or foreground() != observed):
                     raise Refused("Window changed or authorization expired.")
@@ -130,14 +144,20 @@ class Desktop:
         except Exception:
             self.close()
             raise
+        if step.target == "guide":
+            if result.get("guided") is True:
+                return Outcome("Highlight requested for " + step.query, True)
+            return Outcome("I couldn't find a single visible match. Try list controls.")
         if step.target in {"controls", "tabs", "find"}:
             labels = result.get("labels")
             if not isinstance(labels, list):
                 raise Refused("No accessible controls or tabs in the active window.")
-            safe = [v for v in labels if isinstance(v, str) and v.isprintable() and
+            safe = [v.strip() for v in labels if isinstance(v, str) and v.isprintable() and
                     0 < len(v) <= 120 and not excluded(v)]
             if step.target == "tabs" and step.query:
                 safe = [v for v in safe if step.query.casefold() in v.casefold()]
+            if step.target == "controls" and self.sampling:
+                return observed, frozenset(safe), hash(window[2])
             return Outcome(" · ".join(dict.fromkeys(safe))[:900] or "No matching public labels.", bool(safe))
         if result.get("verified") is True:
             return Outcome("Verified " + step.label, True)
@@ -147,3 +167,52 @@ class Desktop:
         if self.worker:
             self.worker.close()
             self.worker = None
+
+
+class ControlWatch:
+    """Compare local UIA metadata only. Never expose the sampler to the action path."""
+    def __init__(self):
+        from agent_screen import WorkspaceWatch
+        self.reader = Desktop()
+        self.reader.sampling = True
+        self.watch = WorkspaceWatch(self.sample, validate=lambda snapshot: snapshot)
+
+    def configure(self, scope, active=False):
+        self.watch.configure(scope, active)
+
+    def sample(self):
+        from agent_policy import Plan
+        scope = self.watch.session
+        valid = lambda: scope is not None and self.watch.session == scope and not self.watch.closed
+        return self.reader.run(Plan("uia", "controls"), valid, foreground(), "read", 0, 0)
+
+    def compare(self, session, binding, valid):
+        from agent_windows import Outcome
+        with self.watch.condition:
+            before, after = self.watch.previous, self.watch.latest
+            if (session != self.watch.session or not valid() or not before or not after
+                    or before[0] != binding or after[0] != binding or foreground() != binding
+                    or before[2] != after[2] or monotonic() - self.watch.sampled_at > 5):
+                return Outcome("No comparable samples for this window yet.")
+            import win32gui
+            title = win32gui.GetWindowText(binding[0])
+            if excluded(title) or hash(title) != after[2]:
+                return Outcome("Window changed or protected.")
+            changes = []
+            for label, names in (("Appeared", after[1]-before[1]), ("Disappeared", before[1]-after[1])):
+                public = [n for n in sorted(names) if not excluded(n)]
+                if public:
+                    changes.append(label + " · " + ", ".join(public[:6]))
+            return Outcome("  ".join(changes)[:900] or "No public control changes.", True)
+
+    def close(self):
+        self.watch.close()
+        # A worker may still be starting. Close it only after the sampler exits.
+        if self.watch.worker.is_alive():
+            from threading import Thread
+            def clean():
+                self.watch.worker.join()
+                self.reader.close()
+            Thread(target=clean, daemon=True).start()
+        else:
+            self.reader.close()

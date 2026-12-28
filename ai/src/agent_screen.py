@@ -144,11 +144,13 @@ def describe(snapshot, target, previous=None):
 
 class WorkspaceWatch:
     """One off-thread sampler. Cached metadata is for comparison only, never dispatch."""
-    def __init__(self, sample=workspace, log=None):
+    def __init__(self, sample=workspace, log=None, *, validate=checked):
+        self.validate = validate
         from threading import Condition, Thread
         self.sample, self.log = sample, log
         self.condition = Condition()
         self.session = self.latest = self.previous = None
+        self.sampled_at = 0.
         self.interval = 2.
         self.closed = False
         self.worker = Thread(target=self.run, name="GLIDE workspace", daemon=True)
@@ -179,7 +181,7 @@ class WorkspaceWatch:
                 session = self.session
             start = monotonic()
             try:
-                current = checked(self.sample())
+                current = self.validate(self.sample())
             except Exception:
                 current = None
             with self.condition:
@@ -187,6 +189,7 @@ class WorkspaceWatch:
                     return
                 if session != self.session:
                     continue
+                self.sampled_at = monotonic()
                 if current is None:
                     self.previous = self.latest = None
                 elif current != self.latest:

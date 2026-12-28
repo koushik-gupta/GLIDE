@@ -3,6 +3,7 @@ mod desktop;
 #[allow(dead_code)]
 #[path = "../vendor/installer/install.rs"]
 mod install;
+mod planner;
 
 use anyhow::{Context, Result, ensure};
 use buadive_core::SpeechModel;
@@ -44,6 +45,14 @@ fn voice(model: SpeechModel, vulkan: bool) -> Result<()> {
     let mut total = 0;
     send(json!({"ready":1,"model":engine.model_label()}))?;
     while let Some(req) = receive(&mut input)? {
+        if req["reset"] == true {
+            engine.reset();
+            steering.reset();
+            active = None;
+            total = 0;
+            send(json!({"cleared":true}))?;
+            continue;
+        }
         let id = req["id"].as_u64().context("missing turn")?;
         let n = req["samples"].as_u64().context("missing sample count")?;
         let done = req["final"].as_bool().context("missing boundary")?;
@@ -104,6 +113,21 @@ fn pack(model: SpeechModel) -> Result<PathBuf> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|x| x == "planner") {
+        return planner::run();
+    }
+    if args.get(1).is_some_and(|x| x == "microphone") {
+        let mut out = io::stdout().lock();
+        return buadive_voice::capture::glide_microphone(|packet| {
+            let mut bytes = Vec::with_capacity(packet.len() * 4);
+            for sample in packet {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            out.write_all(&bytes)?;
+            out.flush()?;
+            Ok(())
+        });
+    }
     if args.get(1).is_some_and(|x| x == "desktop") {
         return desktop::run().await;
     }

@@ -782,6 +782,7 @@ dependencies = [
  "anyhow",
  "buadive-agent",
  "buadive-core",
+ "buadive-cursor",
  "buadive-providers",
  "buadive-uia",
  "buadive-voice",

@@ -398,3 +398,17 @@ def test_slow_interruption_keeps_launch_deadline():
     assert recognize(stt, 100, 1000, target, "", live=True).question
     stt.transcript_raw = "Glide open calculator"
     assert not recognize(stt, 100, 1000, target, "", live=True)
+
+
+def test_stop_midstream_then_resume_explanation(monkeypatch):
+    d, c = session(monkeypatch)
+    d.pool.submit.return_value = Future()
+    d._ask("Explain recursion", 100, automatic=True)
+    d.stream.publish("Recursion is a technique. It")
+    d.update(-1, c)
+    assert d.barge(interrupt("Glide stop", d.interruption_target(c)), c, 1500)
+    assert d.saved_answer and not d.future
+    d.session = (1, "head")
+    d.review(addressed("Now continue explaining"), c)
+    assert d.pool.submit.call_args.args == (streaming.answer, "Explain recursion")
+    assert d.pool.submit.call_count == 2

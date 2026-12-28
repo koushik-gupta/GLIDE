@@ -18,7 +18,7 @@ from agent_policy import SENSITIVE
 PRIVATE = re.compile(
     r"https?://|www\.|[\\/]|@|\b(?:gsk_|sk-|ghp_|github_pat_|bearer\b)|"
     r"\b[\w-]{28,}\b|\b(?:api[ _-]?key|secret|password|token|authorization|passphrase|"
-    r"private|credential|otp|pin|clipboard|read|watch|inspect|draft|note|save|paste|type)\b", re.I)
+    r"private|credential|otp|pin|clipboard|read|watch|inspect|draft|note|save|paste|type|tab|field|button|highlight|control|project)\b", re.I)
 
 
 def protected(text):

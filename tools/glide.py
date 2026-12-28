@@ -1,4 +1,4 @@
-"""Windows head, hand and local voice control with optional Groq questions."""
+"""Windows head, hand and local voice control with optional local or hosted models."""
 import argparse
 from contextlib import ExitStack
 import os
@@ -66,6 +66,8 @@ class Dialogue:
         self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
+        self.provider = "Groq"
+        self.native_plan = None
         self.review_questions = False
         self.answer_only = False
         self.stopping = stopping or Event()
@@ -337,7 +339,15 @@ class Dialogue:
         else:
             was_running = self.running
             history, answer = self.history, self.last_answer
+            session = self._session(control)
+            checkpoint = None
+            if self.live_voice and session and kind in ("speech", "stream", "request"):
+                if request and not finished and self.answer_only and self.current_question and not self.planning:
+                    checkpoint = (session, now+120000, history, self.current_question, "")
+                else:
+                    checkpoint = self._bookmark(session, now)
             self.interrupt()
+            self.saved_answer = checkpoint
             if (self.live_voice and action.target[0] == "speech" and history and answer
                     and answer[0] == self._session(control) and now < answer[1]):
                 self.history, self.last_answer = history, answer
@@ -403,7 +413,7 @@ class Dialogue:
     def _stage(self, workflow, now):
         # A follow-on app launch can arrive after playback was already cut.
         # Keep ordinary conversation separate from tool output and approvals.
-        if self.live_voice and self.session and workflow.steps[0].tool in ("open", "focus", "ensure"):
+        if self.live_voice and self.session and workflow.steps[0].tool in ("open", "focus", "ensure", "uia", "web"):
             bookmark = self._bookmark(self.session, now)
             if bookmark:
                 self.saved_answer = bookmark
@@ -452,7 +462,7 @@ class Dialogue:
 
     def _finish_tool(self, message):
         self.pause_after_step = False
-        private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace")
+        private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace", "project", "revision")
         self.running = False
         self.follow_session = self.session
         self.session = self.workflow = self.task = None
@@ -535,7 +545,7 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool in ("uia", "workspace", "ensure"):
+        if task.tool in ("uia", "workspace", "ensure", "project", "revision"):
             self.activity = task.label
         elif task.tool == "answer":
             self.activity = "Checking Python" if task.target == "check" else "Saving answer"
@@ -579,6 +589,8 @@ class Dialogue:
                         # Restart only the original answer request. Never re-route through tools.
                         if self.cloud and not self.review_questions and not requires_disclosure_review(saved[3]):
                             self._ask(saved[3], now, automatic=True)
+                        else:
+                            self.text = "Please ask the question again for review."
                         return
                     else:
                         self.last_answer = (self.session, saved[1], saved[4])
@@ -588,6 +600,8 @@ class Dialogue:
                             if self.speaker.start_stream():
                                 self.speaker.append_stream(saved[5])
                                 self.speaker.end_stream()
+                                return
+                            self.text = saved[5]
                             return
                         text = "continue explaining"
             elif tool:
@@ -662,7 +676,7 @@ class Dialogue:
                     return
                 self.planning = True
         if not self.cloud:
-            self.text = "Local tools only. Configure Groq for general questions."
+            self.text = "Local tools only. Configure a model provider for general questions."
             return
         text = text.strip()
         now = clock()
@@ -681,7 +695,7 @@ class Dialogue:
             self.private_turn = True
             self.draft = text
             self.expiry = now + 30000
-            self.text = "Share this text with Groq? Y allows once. X discards.\\n" + text
+            self.text = f"Share this text with {self.provider}? Y allows once. X discards.\\n" + text
             return
         if self.planning:
             self._plan(text, now)
@@ -704,9 +718,14 @@ class Dialogue:
         self.answer_only = False
         self.sent_at = now
         self.expiry = now + 20000
-        self.text = "Asking Groq..."
+        self.text = f"Asking {self.provider}..."
         self.activity = "Planning steps"
-        self.future = self.pool.submit(propose, text, self.limit)
+        self.native_plan = None
+        if isinstance(self.runner, Runner) and self.runner.desktop:
+            from agent_workflow import NativePlan
+            self.native_plan = NativePlan()
+        planner = self.native_plan.propose if self.native_plan else propose
+        self.future = self.pool.submit(planner, text, self.limit)
 
     def _ask(self, question, now, *, automatic=False):
         self.answer_only = automatic
@@ -726,7 +745,7 @@ class Dialogue:
             self.stream = None
             self.future = self.pool.submit(resolve, question, **self._context())
         self.expiry = now + 20000
-        self.text = "Asking Groq..."
+        self.text = f"Asking {self.provider}..."
 
     def _context(self):
         return {"history": self.history} if self.answer_only and self.history else {}
@@ -803,6 +822,8 @@ class Dialogue:
             self.interrupt()
             self.text = "Session changed. Answer discarded."
             return
+        if self.future and self.planning and self.native_plan:
+            self.activity = self.native_plan.progress
         if self.future and self.stream and not self.future.done():
             first = not self.stream.shown
             partial = self.stream.drain(self.speaker)
@@ -939,13 +960,18 @@ def run(args, link=None):
     args.follow_until = 0
     args.engines = ("vosk",)
     cloud = False
+    provider = "Groq"
+    provider_id = None
     args.question = Event() if args.assistant else None
     if args.assistant:
         try:
+            from glide_assistant import PROVIDERS
             settings()
+            provider_id = routing().provider
+            provider = PROVIDERS[provider_id][0]
             cloud = True
             if not getattr(args, "review_questions", False):
-                print("GLIDE: Ordinary chat and planning requests go to Groq automatically. Use --review-questions for manual review.")
+                print(f"GLIDE: Ordinary chat and planning requests go to {provider} automatically. Use --review-questions for manual review.")
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
@@ -966,7 +992,7 @@ def run(args, link=None):
                                  "--voice-controls", *(["--hands-free"] if args.hands_free else []),
                                  "--parent-pid", str(os.getpid()),
                                  "--endpoint", endpoint],
-                                env={k: v for k, v in os.environ.items() if k.upper() != "GROQ_API_KEY"})
+                                env={k: v for k, v in os.environ.items() if k.upper() not in {"GROQ_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"}})
         stack.callback(stop_engine, proc)
         client = InputClient(endpoint=endpoint, auto_reconnect=False, auto_recover_quarantine=False)
         stack.callback(close_session, client)
@@ -981,6 +1007,7 @@ def run(args, link=None):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
         events, stop = Queue(maxsize=64), Event()
         pool = RequestPool(max_workers=2)
+        pool.provider = provider_id
         stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         media = Media()
         stack.callback(media.close)
@@ -1002,8 +1029,12 @@ def run(args, link=None):
             runner.start_discovery()
         if args.hands_free and getattr(args, "watch_workspace", False):
             runner.watch = WorkspaceWatch(log=log)
+            if runner.desktop:
+                from buadive import ControlWatch
+                runner.controls = ControlWatch()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
+        dialogue.provider = provider
         dialogue.log = log
         dialogue.live_voice = args.live_voice
         dialogue.barge_in = args.live_voice or getattr(args, "barge_in", False)
@@ -1079,6 +1110,9 @@ def run(args, link=None):
                     scope = dialogue._session(control) if ready and control.assistant_active and not offline else None
                     if scope != runner.workspace_session:
                         runner.workspace_session, runner.workspace = scope, None
+                    if runner.controls:
+                        runner.controls.configure(scope if not dialogue.mic_paused else None,
+                                                  active=bool(dialogue.running or args.follow_until > clock()))
                     runner.watch.configure(scope, active=bool(dialogue.running or dialogue.future or
                                                              args.follow_until > clock()))
                 args.interrupt_target = dialogue.interruption_target(control)
@@ -1272,12 +1306,14 @@ if __name__ == "__main__":
     parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for YouTube playback with --browser")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
-    parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when Groq is configured")
-    parser.add_argument("--review-questions", action="store_true", help="Require Y before sharing any request with Groq")
+    parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when a model is configured")
+    parser.add_argument("--review-questions", action="store_true", help="Require Y before sharing any request with the model")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
     parser.add_argument("--classic", action="store_true", help="Use the original OpenCV status window")
+    parser.add_argument("--native", action="store_true",
+                        help="Use Rust voice, UIA and app planning with live captions and cursor avoidance")
     parser.add_argument("--rust-uia", action="store_true", help="Enable local BUADive Windows UI Automation")
     languages.options(parser)
     parser.add_argument("--model")
@@ -1287,6 +1323,9 @@ if __name__ == "__main__":
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
         args = parser.parse_args()
+        if args.native:
+            args.assistant = args.rust_uia = args.live_captions = args.avoid_cursor = True
+            args.voice_backend = "rust"
         if args.rust_uia:
             from buadive import EXE
             if not args.assistant or not EXE.is_file():

@@ -13,16 +13,48 @@ Start with a working [GLIDE assistant](../../docs/27_LIVE_AGENT.md) including py
 
 The preview prints local transcripts and final recognition delay. It cannot execute commands. Say “Glide, open Calculator” and “Glide, explain recursion”. Exit with Ctrl+C. Repeat with the Python backend for a comparison on the same microphone. Recognition speed, GPU availability and accuracy need measurement on your device.
 
-To start the full assistant with the existing browser relay installed, run
+Rebuild the helper after updating GLIDE. If the pack is already installed, run the build command without `--install-voice cohere`. Reload the unpacked extension in Edge or Chrome after pulling browser changes. Start the assistant with the existing browser relay installed and click the extension once to connect.
 
 ~~~powershell
-.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --live-captions --browser --voice-backend rust --rust-uia --engine build-windows\bin\Release\gestureflow_core.exe
+.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --native --liquid --browser --watch-workspace --engine build-windows\bin\Release\gestureflow_core.exe
 ~~~
 
 - Omit `--browser` if the relay is unavailable. UIA tab inspection is independent. “Click the first video” still uses GLIDE's connected browser extension and a current result set.
-- For UIA alone, omit `--install-voice cohere` during build and `--voice-backend rust` at launch. Omit both native flags to restore the original backends.
+- The `--native` preset enables assistant mode, Rust voice, UI Automation, streamed app planning, live captions and cursor avoidance. Replace it with `--assistant --rust-uia` for Python voice or `--assistant` for the original backends. Use `--portaudio` or an explicit `--device` index to keep Rust recognition with the Python microphone path.
 - For Moonshine, build with `--install-voice moonshine` and add `--rust-model moonshine` at launch and preview. CPU is the baseline. Try `--rust-vulkan` separately. Use Python for forced Hindi or Bengali.
 - The installer verifies upstream download sizes and hashes. Allow about 372 MB for Cohere or 333 MB for Moonshine including runtime files, plus Rust build dependencies. Models live under `%LOCALAPPDATA%\GLIDE\voice-0.6`. A compatible existing `BUADive-Computer\voice-0.6` pack under local app data can be reused by skipping installation. No new API key is required.
+
+## Local installation check
+
+Run `python tools/check_native.py` from the configured environment. This checks the parser with a split message, matches the foreground window and sends silence to the selected recognizer. It makes no desktop changes or network requests. Add `--mic` to explicitly open the default microphone, discard samples, mute and reopen. Add `--model moonshine` or `--vulkan` to match your launch settings. A successful check does not establish recognition accuracy or latency.
+
+## Workflows to try
+
+| Say | Expected result |
+| --- | --- |
+| “Prepare Chrome and Notepad” | With a configured model, show planning progress. Check the complete plan before approving with Y. X cancels. |
+| “Show me where the Settings button is” | Show a temporary click-through box for a unique accessible name. For ambiguous names use “list controls” first. |
+| “Switch to the Gmail tab” | Require confirmation, match one accessible tab in the foreground browser, select it without cursor input and check the selected title. |
+| “What changed in this window?” | With `--watch-workspace`, compare the last two distinct sets of up to 32 filtered control names. Switching windows or titles invalidates the comparison. |
+| “Search YouTube for Python and play the second video” | Use the paired browser, check the result twice, then check playback. First, second and third are supported. Browser autoplay policy can prevent playback. |
+| “Create a draft saying First paragraph”, “Append Second paragraph to my draft”, “Undo last draft edit” | Confirm each change. Every revision creates a separate text file. The current session retains up to five versions in memory. No existing files are overwritten. |
+| “Read the README” or “List project files” | Set `$env:GLIDE_PROJECT = (Get-Location).Path` before launch in a trusted project. Approve the local read. The bundled MCP server exposes only the configured root’s README.md preview and a limited source file listing for these commands. |
+
+The watcher uses accessibility and window metadata. It does not collect general desktop pixels. An app can omit accessible labels. Use `GLIDE_PRIVATE` to exclude sensitive apps, titles and labels. Project summaries and UI results stay out of model prompts. The bundled MCP server is read-only. Its tool calls are available to a process that launches the server with the project variable set. Unset the variable to disable those project reads.
+
+## Model selection
+
+Set `GLIDE_PROVIDER` in the repository root .env or environment. Restart after changing providers. Groq remains the default. For other providers choose a supported `GLIDE_LLM_MODEL`, or set both `GLIDE_FAST_MODEL` and `GLIDE_REASONING_MODEL`. Model capabilities vary. Structured requests need JSON schema support and live chat needs streaming. A rejected request will not be silently forwarded to another provider.
+
+| Provider | Configuration |
+| --- | --- |
+| groq | GROQ_API_KEY |
+| openai | OPENAI_API_KEY |
+| gemini | GEMINI_API_KEY through the OpenAI-compatible endpoint |
+| ollama | Local server on 127.0.0.1 port 11434 with the chosen model installed |
+| lmstudio | Local server on 127.0.0.1 port 1234 with the chosen model loaded |
+
+External provider keys are omitted from local HTTP requests. The user controls whether the chosen local server uses a local model. Use `--review-questions` to review questions before sending.
 
 ## Windows acceptance checks
 
@@ -36,6 +68,6 @@ All six BUADive crates, the voice installer and embedded fonts are checked into 
 
 A fresh machine still needs Rust, the Windows build tools and Cargo registry packages. With those dependencies cached, use `python tools/build_buadive.py --offline` to rebuild without network access. To populate the cache in advance, run `cargo fetch --locked --manifest-path native/buadive/Cargo.toml`. Keep your voice pack for offline recognition. Installing a new pack still downloads the model from Hugging Face and runtime files from PyPI and the Silero project. Cloud chat and web commands retain their own network requirements.
 
-- The speech worker loads one BUADive TranscribeEngine, its word steerer and speech corrector. GLIDE keeps its existing microphone, VAD, owner checks, optional echo cancellation and interruption rules. Audio travels over inherited pipes in 16 kHz mono blocks. The assistant's configured chat provider can still receive accepted questions.
+- The speech worker loads one BUADive TranscribeEngine, its word steerer and speech corrector. BUADive CPAL captures the default input and resamples it to 16 kHz. GLIDE keeps its existing VAD, owner checks, optional echo cancellation and interruption rules. Audio travels over inherited pipes in 16 kHz mono blocks. The assistant's configured chat provider can still receive accepted questions.
 - The desktop worker uses UiaEngine, candidate ranking, ExecutionGate, live target checks and post-action verification. GLIDE validates the full workflow, checks the foreground app and requests confirmation for changes. Only read operations can follow a named app launch. A second authorization check runs just before dispatch. Verification can repeat observations without repeating a mutation.
-- Labels are filtered locally and treated as private tool results. Filtering is heuristic. No generic shell, free-form model dispatch, unattended clicks or full BUADive desktop app is enabled. Neither worker listens on a network port.
+- Labels are filtered locally and treated as private tool results. Filtering is heuristic. No generic shell, free-form model dispatch, unattended clicks or full BUADive desktop app is enabled. No native worker listens on a network port.

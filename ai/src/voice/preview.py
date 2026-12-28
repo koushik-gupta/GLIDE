@@ -264,9 +264,12 @@ def _listen_once(args, stop, events, recovering=False):
                 send("notice", "Output reference unavailable. Check WASAPI at 44.1/48 kHz or remove --echo-cancel.")
                 raise
             delayed = None
-        capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6, prefer_native=live,
-                                                   callback_stall_ms=1500 if desktop else 500),
-                               start_stream=False)
+        source = AudioCapture
+        if native and args.device is None and not getattr(args, "portaudio", False):
+            from .audio.buadive_mic import RustCapture
+            source = RustCapture
+        capture = source(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6, prefer_native=live,
+                                            callback_stall_ms=1500 if desktop else 500), start_stream=False)
         stack.callback(capture.stop)
         if stop.is_set():
             return
@@ -314,6 +317,8 @@ def _listen_once(args, stop, events, recovering=False):
                     delayed = None
                     echo.enable(False)
                 capture.set_software_mute(True)
+                if native:
+                    pending["reset"] = pool.submit(whisper.reset)
                 args.mic_state = audio_state = "muted"
                 while mic_paused.is_set():
                     if stop.wait(.04):

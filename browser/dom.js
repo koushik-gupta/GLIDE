@@ -36,10 +36,14 @@ async function observe(mode, expected, background = false, rank = 1) {
     "ytd-rich-item-renderer a#video-title-link[href], ytd-rich-item-renderer a.yt-lockup-metadata-view-model__title[href]" :
     "ytd-video-renderer a#video-title[href], ytd-video-renderer a#video-title-link[href], " +
     "ytd-search yt-lockup-view-model a.yt-lockup-metadata-view-model__title[href]";
+  const titleOf = link => clean(link.innerText || link.getAttribute?.("title") ||
+    link.getAttribute?.("aria-label") || "");
   const pick = () => {
     const seen = new Set();
     for (const link of document.querySelectorAll(selector)) {
       if (link.closest("ytd-ad-slot-renderer,ytd-promoted-sparkles-web-renderer,ytd-reel-shelf-renderer,[hidden]")) continue;
+      if (!link.getBoundingClientRect().width || !link.getBoundingClientRect().height ||
+          getComputedStyle(link).visibility === "hidden" || link.closest("[aria-hidden=true]")) continue;
       const u = new URL(link.href);
       const id = u.searchParams.get("v");
       if (u.origin !== location.origin || u.pathname !== "/watch" || !/^[\w-]{11}$/.test(id || "") || seen.has(id)) continue;
@@ -49,7 +53,7 @@ async function observe(mode, expected, background = false, rank = 1) {
   };
   const first = pick();
   if (!first || !visible(first) || first.closest("ytd-ad-slot-renderer,[hidden]")) return null;
-  const rect = first.getBoundingClientRect(), href = first.href, title = clean(first.innerText);
+  const rect = first.getBoundingClientRect(), href = first.href, title = titleOf(first);
   const url = new URL(href), video = url.searchParams.get("v");
   if (!title || url.origin !== location.origin || url.pathname !== "/watch" || !/^[\w-]{11}$/.test(video || "")) return null;
   let changed = false;
@@ -61,7 +65,7 @@ async function observe(mode, expected, background = false, rank = 1) {
   else await Promise.resolve();
   watcher.disconnect();
   const after = first.getBoundingClientRect();
-  if (changed || first !== pick() || !visible(first) || first.href !== href ||
+  if (changed || first !== pick() || !visible(first) || first.href !== href || titleOf(first) !== title ||
       unavailable() || !samePage() ||
       ["x","y","width","height"].some(k => Math.abs(rect[k]-after[k]) > 1)) return null;
   if (mode === "highlight") {

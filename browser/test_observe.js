@@ -32,6 +32,13 @@ const observe = context.observe;
   assert.equal(await observe("highlight","glide",true),null);
   assert.equal(await observe("outline","",true),null);
   assert.equal((await observe("candidate","glide",true)).video,"abcdefghijk");
+  const placeholder = {...first,href:"https://www.youtube.com/watch?v=qqqqqqqqqqq",
+    getBoundingClientRect:()=>({width:0,height:0})};
+  document.querySelectorAll=()=>[placeholder,first];
+  first.innerText = "";
+  first.getAttribute = key => key === "title" ? "Accessible lesson" : "";
+  assert.equal((await observe("candidate","glide",true)).title,"Accessible lesson");
+  first.innerText = "Lesson";
   const another = {...first,href:"https://www.youtube.com/watch?v=zzzzzzzzzzz"};
   document.querySelectorAll=()=>[first,first,another];
   assert.equal((await observe("candidate","glide",true,2)).video,"zzzzzzzzzzz");

@@ -32,8 +32,43 @@ def files(folder, query):
     return {"names": matches, "limited": False}
 
 
+def project(readme):
+    """One configured local directory, no caller-supplied paths or recursion."""
+    import stat
+    root = Path(os.environ.get("GLIDE_PROJECT", ""))
+    if (not root.is_absolute() or ".." in root.parts or root.drive.startswith(chr(92))
+            or excluded(str(root)) or not local(root) or not root.is_dir()):
+        raise ValueError()
+    if readme:
+        path = root / "README.md"
+        info = path.lstat()
+        if (not plain(path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size > 65536 or excluded(path.name)):
+            raise ValueError()
+        with path.open("rb") as source:
+            data = source.read(65537)
+            if len(data) > 65536 or not os.path.samestat(info, os.fstat(source.fileno())):
+                raise ValueError()
+        text = " ".join(data.decode("utf-8-sig").split())
+        if excluded(text) or not text.isprintable():
+            raise ValueError()
+        return {"summary": text[:900]}
+    names = []
+    with os.scandir(root) as entries:
+        for i, entry in enumerate(entries):
+            if i >= 500 or len(names) == 25:
+                break
+            if (re.fullmatch(r"[\w][\w .-]{0,70}\.(?:rs|py|md|js|ts|cpp|hpp|css|html)", entry.name, re.I)
+                    and not excluded(entry.name) and entry.is_file(follow_symlinks=False)
+                    and plain(Path(entry.path)) and not getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 6):
+                names.append(entry.name)
+    return {"summary": " · ".join(sorted(names))[:900]}
+
+
 def invoke(name, args):
     validate(name, args)
+    if name in ("project_files", "project_readme"):
+        return project(name == "project_readme")
     if name == "workspace_map":
         from agent_screen import workspace
         return workspace()

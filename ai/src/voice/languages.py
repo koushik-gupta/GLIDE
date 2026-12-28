@@ -58,6 +58,7 @@ def conversational(text):
 
 def options(parser):
     parser.add_argument("--voice-backend", choices=("python", "rust"), default="python")
+    parser.add_argument("--portaudio", action="store_true", help="Use PortAudio instead of the Rust default mic")
     parser.add_argument("--rust-model", choices=("cohere", "moonshine"), default="cohere")
     parser.add_argument("--rust-vulkan", action="store_true", help="Request Vulkan for BUADive recognition")
     parser.add_argument("--language", choices=("auto", "en", "hi", "bn"), default="en",

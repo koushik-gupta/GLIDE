@@ -1,4 +1,4 @@
-"""Text-only Groq gateway. No desktop, microphone or tool access."""
+"""Text-only provider gateway. No desktop, microphone or tool access."""
 import http.client
 import agent_requests
 import json
@@ -14,6 +14,17 @@ SYSTEM = ("You are GLIDE, a concise desktop assistant. Answer the user's questio
           "You cannot see the screen, use tools, or take actions. Never claim you have.")
 
 
+# Fixed destinations. A provider never sees another provider's credentials.
+# (display, address, route, key environment variable)
+PROVIDERS = {
+    "groq": ("Groq", "api.groq.com", "/openai/v1/chat/completions", "GROQ_API_KEY"),
+    "openai": ("OpenAI", "api.openai.com", "/v1/chat/completions", "OPENAI_API_KEY"),
+    "gemini": ("Gemini", "generativelanguage.googleapis.com", "/v1beta/openai/chat/completions", "GEMINI_API_KEY"),
+    "ollama": ("Ollama", "127.0.0.1:11434", "/v1/chat/completions", None),
+    "lmstudio": ("LM Studio", "127.0.0.1:1234", "/v1/chat/completions", None),
+}
+
+
 class AssistantError(Exception):
     pass
 
@@ -24,10 +35,11 @@ class Routing:
     reasoning: str = DEFAULT_MODEL
     steps: int = 10
     retries: int = 2
+    provider: str = "groq"
 
 
 def _values(path):
-    names = ("GROQ_API_KEY", "GLIDE_LLM_MODEL", "GLIDE_FAST_MODEL",
+    names = ("GLIDE_PROVIDER", "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "GLIDE_LLM_MODEL", "GLIDE_FAST_MODEL",
              "GLIDE_REASONING_MODEL", "GLIDE_MAX_AGENT_STEPS", "GLIDE_MAX_RETRIES")
     values = {}
     try:
@@ -49,15 +61,18 @@ def routing(path=ROOT / ".env"):
 
 def _routing(v):
     legacy = v["GLIDE_LLM_MODEL"]
+    provider = (v.get("GLIDE_PROVIDER") or "groq").lower()
+    if provider not in PROVIDERS:
+        raise AssistantError("Unknown GLIDE_PROVIDER.")
     fast = v["GLIDE_FAST_MODEL"] or legacy or Routing.fast
     reasoning = v["GLIDE_REASONING_MODEL"] or legacy or Routing.reasoning
-    if not all(re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", m) for m in (fast, reasoning)):
+    if not all(re.fullmatch(r"[A-Za-z0-9._/:-]{1,120}", m) for m in (fast, reasoning)):
         raise AssistantError("Invalid GLIDE model name.")
     steps = v["GLIDE_MAX_AGENT_STEPS"] or "10"
     retries = v["GLIDE_MAX_RETRIES"] or "2"
     if not re.fullmatch(r"[1-9]|10", steps) or not re.fullmatch(r"[0-2]", retries):
         raise AssistantError("Set GLIDE_MAX_AGENT_STEPS to 1–10 and GLIDE_MAX_RETRIES to 0–2.")
-    return Routing(fast, reasoning, int(steps), int(retries))
+    return Routing(fast, reasoning, int(steps), int(retries), provider)
 
 
 def settings(path=ROOT / ".env"):
@@ -67,10 +82,15 @@ def settings(path=ROOT / ".env"):
 
 def _credentials(path):
     values = _values(path)
-    key = values["GROQ_API_KEY"]
-    if not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key):
-        raise AssistantError("Set GROQ_API_KEY in the project root .env and restart.")
-    return key, _routing(values)
+    config = _routing(values)
+    if config.provider != "groq" and not values["GLIDE_LLM_MODEL"] and not (
+            values["GLIDE_FAST_MODEL"] and values["GLIDE_REASONING_MODEL"]):
+        raise AssistantError("Choose GLIDE_LLM_MODEL for this provider.")
+    variable = PROVIDERS[config.provider][3]
+    key = values.get(variable, "")
+    if variable and not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key):
+        raise AssistantError(f"Set {variable} in the project root .env and restart.")
+    return key, config
 
 
 COMPLEX = re.compile(
@@ -97,6 +117,9 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=(),
     if not 1 <= len(question) <= 4000:
         raise AssistantError("Use 1 to 4000 characters.")
     key, config = _credentials(ROOT / ".env")
+    expected = getattr(agent_requests.current.get(), "provider", None)
+    if expected and expected != config.provider:
+        raise AssistantError("Model provider changed. Restart GLIDE to use it.")
     tier = tier or route(question)
     model = config.fast if tier == "fast" else config.reasoning
     started = perf_counter()
@@ -114,20 +137,25 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=(),
         request["stream"] = True
     if response_format is not None:
         request["response_format"] = response_format
-    conn = http.client.HTTPSConnection("api.groq.com", timeout=18)
+    label, host, path, variable = PROVIDERS[config.provider]
+    headers = {"Content-Type": "application/json"}
+    if variable:
+        headers["Authorization"] = "Bearer " + key
+    if config.provider in ("ollama", "lmstudio", "gemini"):
+        request["max_tokens"] = request.pop("max_completion_tokens")
+    conn = (http.client.HTTPSConnection if variable else http.client.HTTPConnection)(host, timeout=18)
     try:
         cancellation = agent_requests.current.get()
         if cancellation:
             cancellation.bind(conn)
             conn.connect()
             cancellation.bind(conn)  # Cancel during DNS/TLS before sending the body.
-        conn.request("POST", "/openai/v1/chat/completions", json.dumps(request),
-                     {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        conn.request("POST", path, json.dumps(request), headers)
         response = conn.getresponse()
         if response.status != 200:
-            message = {401: "Check GROQ_API_KEY.", 403: "Groq access denied.",
-                       429: "Groq rate limit reached. Try again later."}
-            raise AssistantError(message.get(response.status, f"Groq returned HTTP {response.status}."))
+            message = {401: f"Check {label} credentials.", 403: f"{label} access denied.",
+                       429: f"{label} rate limit reached. Try again later."}
+            raise AssistantError(message.get(response.status, f"{label} returned HTTP {response.status}."))
         if publish is not None:
             from voice.streaming import read_answer
             value = read_answer(response, publish)
@@ -147,7 +175,7 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=(),
         success = True
         return "".join(c for c in answer if c.isprintable() or c == "\n").strip()
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
-        raise AssistantError("Groq unavailable or invalid reply. Check your connection.") from None
+        raise AssistantError(f"{label} unavailable or invalid reply. Check your connection.") from None
     finally:
         conn.close()
-        metric("groq", started, tier=tier, model=model, success=success, **tokens)
+        metric(config.provider, started, tier=tier, model=model, success=success, **tokens)

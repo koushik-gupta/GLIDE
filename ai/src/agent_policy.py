@@ -80,12 +80,20 @@ class Plan:
         if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
                 and all(c.isprintable() or c in "\n\t" for c in self.query)):
             return
+        if self.tool == "project" and self.app is None and not self.query and self.target in ("readme", "files"):
+            return
+        if self.tool == "revision" and self.app is None:
+            if self.target == "undo" and not self.query:
+                return
+            if self.target == "append" and _safe_query(self.query):
+                return
+            raise Refused(BLOCKED)
         if self.tool == "uia":
             if self.app is not None:
                 raise Refused(BLOCKED)
-            if not self.query and self.target in ("controls", "tabs"):
+            if not self.query and self.target in ("controls", "tabs", "changes"):
                 return
-            if (self.target in ("find", "tabs", "focus", "check", "uncheck")
+            if (self.target in ("find", "guide", "tabs", "switch", "focus", "check", "uncheck")
                     and _safe_query(self.query) and len(self.query) <= 80
                     and not re.search(r"\b(?:click|ignore|bypass|disable|allow|accept|confirm|approve|submit|purchase|buy|enable|then|and|or)\b", self.query, re.I)):
                 return
@@ -106,7 +114,7 @@ class Plan:
                 return
             if self.target in ("outline", "highlight") and not self.query:
                 return
-            if (self.target == "youtube" and _safe_query(self.query)
+            if (self.target in ("youtube", "youtube2", "youtube3") and self.app is None and _safe_query(self.query)
                     and not re.search(r"\b(?:click|type|download|ignore|bypass|play)\b", self.query, re.I)):
                 return
             raise Refused(BLOCKED)
@@ -143,9 +151,9 @@ class Plan:
         """Only known low-impact operations may bypass the local prompt."""
         self.validate()
         if self.tool == "uia":
-            return self.target in ("controls", "tabs", "find")
+            return self.target in ("controls", "tabs", "find", "changes", "guide")
         if self.tool == "web":
-            return (self.target in ("highlight", "select") or self.target == "youtube"
+            return (self.target in ("highlight", "select") or self.target in ("youtube", "youtube2", "youtube3")
                     and Plan("search", "youtube", self.query).automatic)
         if self.tool in ("workspace", "ensure"):
             return True
@@ -183,8 +191,13 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "project":
+            return "Read local project README" if self.target == "readme" else "List project files"
+        if self.tool == "revision":
+            return ("Save the previous draft as a new copy" if self.target == "undo"
+                    else "Append to a new copy of the last draft · " + self.query)
         if self.tool == "uia":
-            return {"controls": "List UI controls", "find": "Find control", "tabs": "Inspect browser tabs",
+            return {"switch": "Switch browser tab", "changes": "Compare controls", "guide": "Highlight control", "controls": "List UI controls", "find": "Find control", "tabs": "Inspect browser tabs",
                     "focus": "Focus control", "check": "Check box", "uncheck": "Uncheck box"}[self.target] + (
                         " · " + self.query if self.query else "")
         if self.tool == "workspace":
@@ -203,6 +216,8 @@ class Plan:
             return {"outline": "Read visible headings of the connected HTTPS tab locally",
                     "select": "Play YouTube result " + self.query,
                     "highlight": "Highlight first YouTube video",
+                    "youtube2": "Play second YouTube result for " + self.query,
+                    "youtube3": "Play third YouTube result for " + self.query,
                     "youtube": "Search YouTube and open the first video for “" + self.query + "”"}[self.target]
         if self.tool == "observe":
             if self.target == "watch":
@@ -251,6 +266,20 @@ def plan(request, catalog=()):
         raise Refused(BLOCKED)
 
     phrase = text.lower()
+    if phrase in ("read the readme", "read project readme", "read the project readme", "read readme"):
+        return Plan("project", "readme")
+    if phrase in ("list project files", "show me the project files"):
+        return Plan("project", "files")
+    if phrase in ("undo last draft edit", "restore previous draft"):
+        return Plan("revision", "undo")
+    append = re.fullmatch(r"append (.+?) to (?:the |my )?(?:last )?draft", text, re.I)
+    if append:
+        return Plan("revision", "append", append[1])
+    if phrase in ("what changed in this window", "what changed in this app", "what controls changed"):
+        return Plan("uia", "changes")
+    guide = re.fullmatch(r"(?:highlight|point to|show me where|where is|show me) (?:the )?(.+?) (?:button|field|control)(?: is)?", phrase)
+    if guide:
+        return Plan("uia", "guide", guide[1])
     if phrase in ("list controls", "list visible controls", "show me the controls"):
         return Plan("uia", "controls")
     if phrase in ("list browser tabs", "list tabs", "show me my tabs"):
@@ -262,6 +291,9 @@ def plan(request, catalog=()):
     if ui:
         action = {"find tab":"tabs", "find control":"find"}.get(ui[1], ui[1].split()[0])
         return Plan("uia", action, ui[2])
+    tab = re.fullmatch(r"(?:switch to|focus) (?:the )?(?:tab (.+)|(.+) tab)", phrase)
+    if tab:
+        return Plan("uia", "switch", tab[1] or tab[2])
     ui = re.fullmatch(r"which tab has (.+?) open", phrase)
     if ui:
         return Plan("uia", "tabs", ui[1])
@@ -307,14 +339,13 @@ def plan(request, catalog=()):
     match = re.fullmatch(r"check python syntax (?:for )?(.+)", text, re.I)
     if match:
         return Plan("syntax", "", match[1])
-    match = re.fullmatch(r"(?:open you ?tube (?:and )?)?search (?:on )?you ?tube (?:for )?(.+?),? "
-                         r"(?:and then|and|then) play (?:the )?first (?:video|result|one)", text, re.I)
-    if match:
-        return Plan("web", "youtube", match[1])
-    match = re.fullmatch(r"(?:open you ?tube(?:,? and|,)? search for (.+?)|search for (.+?) on you ?tube),? "
-                         r"(?:and then|and|then) play (?:the )?first (?:video|result|one)", text, re.I)
-    if match:
-        return Plan("web", "youtube", match[1] or match[2])
+    ranked = re.fullmatch(
+        r"(?:(?:open you ?tube,? (?:and )?)?search (?:on )?you ?tube (?:for )?(.+?)|"
+        r"open you ?tube,? (?:and )?search for (.+?)|search for (.+?) on you ?tube),? "
+        r"(?:and then|and|then) (?:play|open|click(?: on)?) (?:the )?(first|1st|second|2nd|third|3rd) (?:video|result|one)", text, re.I)
+    if ranked:
+        suffix = {"first":"", "1st":"", "second":"2", "2nd":"2", "third":"3", "3rd":"3"}[ranked[4].lower()]
+        return Plan("web", "youtube"+suffix, ranked[1] or ranked[2] or ranked[3])
     if re.fullmatch(r"search (?:on )?(?:google|you ?tube)(?: for)?", text, re.I):
         raise Refused(UNKNOWN)
     if text.lower() in ("list apps", "list installed apps", "show installed apps"):

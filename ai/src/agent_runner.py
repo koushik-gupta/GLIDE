@@ -23,7 +23,7 @@ class Runner:
         self.finished = None
         self.browser = Browser(folder) if browser else None
         self.workspace = None
-        self.watch = None
+        self.watch = self.controls = None
         self.progress = ""
         self.workspace_session = None
         self.target = None
@@ -31,6 +31,8 @@ class Runner:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GLIDE tools")
         self.job = None
         self.mcp = agent_mcp.Session()
+        self.versions = ()
+        self.draft_session = None
         self.catalog = ()
         self.scanning = False
         self.cancelled = Event()
@@ -53,6 +55,13 @@ class Runner:
     def local(self, step, check):
         if not check():
             return Outcome("Cancelled.")
+        if step.tool == "project":
+            from agent_privacy import excluded
+            data = self.mcp.call("project_" + step.target, {}, check)
+            summary = data.get("summary")
+            if not check() or type(summary) is not str or not summary.isprintable() or len(summary) > 900 or excluded(summary):
+                return Outcome("No public project information available.")
+            return Outcome(summary, True)
         if step.tool == "workspace":
             session = self.workspace_session
             current = agent_screen.checked(self.mcp.call("workspace_map", {}, check))
@@ -94,13 +103,35 @@ class Runner:
         message = ", ".join(names) or "No matching files found."
         return Outcome(message + (" (Partial scan)" if limited else ""), True)
 
+    def save(self, step, session, valid):
+        versions = self.versions if session and session == self.draft_session else ()
+        if step.tool == "revision":
+            if not versions or (step.target == "undo" and len(versions) < 2):
+                return Outcome("No matching draft revision in this session.")
+            if step.target == "undo":
+                versions = versions[:-1]
+            else:
+                versions = (*versions[-4:], versions[-1] + "\n" + step.query)
+        else:
+            versions = (step.query,)
+        if len(versions[-1]) > 6000 or not valid():
+            return Outcome("Draft unavailable or too long.")
+        outcome = agent_local.draft(versions[-1], valid)
+        if outcome.verified and valid() and self.workspace_session == session:
+            self.draft_session, self.versions = session, versions
+        return outcome
+
     def prepare(self, workflow):
+        if self.draft_session != self.workspace_session:
+            self.versions = ()
         self.native_run = None
         for index, step in enumerate(workflow.steps):
             if step.tool != "uia":
                 continue
             if not self.desktop:
                 raise Refused("Start GLIDE with --rust-uia for local control and tab inspection.")
+            if step.target == "changes" and (not self.controls or index):
+                raise Refused("Use --watch-workspace with --rust-uia and ask about the active window separately.")
             if not step.automatic and len(workflow.steps) != 1:
                 raise Refused("Request the control change separately in its foreground window.")
             from buadive import foreground
@@ -131,6 +162,7 @@ class Runner:
         self.preview = None
         self.progress = ""
         native_run = self.native_run
+        draft_session = self.workspace_session
         self.deadline = deadline = monotonic() + {"uia": 14, "refresh": 14, "web": 22, "observe": 14 if plan.target == "watch" else 8}.get(plan.tool, 4)
 
         def valid():
@@ -150,7 +182,14 @@ class Runner:
                     bound, ident, index, session = native_run
                     def active():
                         return self.workspace_session == session and check()
-                    outcome = self.desktop.run(step, active, bound, ident, index, session[0])
+                    self.progress = step.label
+                    try:
+                        if step.target == "changes":
+                            outcome = self.controls.compare(session, bound, active)
+                        else:
+                            outcome = self.desktop.run(step, active, bound, ident, index, session[0])
+                    finally:
+                        self.progress = ""
                 elif step.tool == "web":
                     if not self.browser:
                         raise Refused(CONNECT)
@@ -170,11 +209,11 @@ class Runner:
                     outcome = agent_local.read_window(self.folder, step.target, check, target, publish)
                 elif step.tool == "answer" and step.target == "check":
                     outcome = agent_local.check_answer(step.query)
-                elif step.tool in ("draft", "answer"):
-                    outcome = agent_local.draft(step.query, check)
+                elif step.tool in ("draft", "answer", "revision"):
+                    outcome = self.save(step, draft_session, check)
                 elif step.tool == "syntax":
                     outcome = agent_local.syntax(step.query)
-                elif step.tool in ("refresh", "status", "files", "apps", "workspace"):
+                elif step.tool in ("refresh", "status", "files", "apps", "workspace", "project"):
                     try:
                         outcome = self.local(step, check)
                     except Exception:
@@ -220,6 +259,8 @@ class Runner:
         self.cancel()
         if self.watch:
             self.watch.close()
+        if self.controls:
+            self.controls.close()
         self.mcp.close()
         if self.desktop:
             self.pool.submit(self.desktop.close)

@@ -49,8 +49,8 @@ class Turn:
 # An imperative must start the utterance. Never extract an action from narration.
 DIRECT = re.compile(
     r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|pull up|fire up|start up|go to|take me to|search|"
-    r"look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|"
-    r"check|uncheck box|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
+    r"look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
+    r"check|uncheck box|append|undo last draft edit|restore previous draft|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
 NEGATIVE = re.compile(
     r"\b(?:never|not|don't|dont|do not|no|instead|avoid|unless|if|cancel|actually|"
     r"said|saying that|told|asked|asking|he says|she says|you should|subscribe|"
@@ -88,7 +88,9 @@ def addressed(raw, followup=False):
         text = verb[gerund[1].lower()] + " " + gerund[2]
     polite = re.match(r"^(?:(?:please|could you|can you|would you|will you|i need you to|i want you to|i'd like you to|i would like you to)[, ]+){1,3}", text, re.I)
     body = text[polite.end():] if polite else text
-    if body.casefold() in {"continue explaining", "resume explanation", "resume task", "continue task"}:
+    if re.fullmatch(r"(?:(?:ok|okay|now)[, ]+)?(?:continue|resume) (?:explaining|the explanation)(?: please)?", body, re.I):
+        return "continue explaining"
+    if body.casefold() in {"resume explanation", "resume task", "continue task"}:
         return body
     if conversational(body):
         return body

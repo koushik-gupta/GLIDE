@@ -4,6 +4,6 @@ GLIDE includes local copies of the BUADive 4.0.0 core, voice, UIA, cursor, provi
 
 The upstream workspace declares MIT and names Ali Sharjeel as author. GLIDE includes the standard [MIT terms](LICENSE-MIT) with that attribution. The pinned revision has no standalone project license file and the crate manifests do not explicitly inherit the workspace license. Confirm the scope with the author before distributing a release. Keep these notices with copies.
 
-The local workspace omits the desktop app, unused Rune git dependencies, standalone examples and integration tests. The installer moved from crates/buadive-app/src/install.rs to installer/install.rs. The Rust source files are unchanged at import.
+The local workspace omits the desktop app, unused Rune git dependencies, standalone examples and integration tests. The installer moved from crates/buadive-app/src/install.rs to installer/install.rs. The Rust source files were unchanged at import. GLIDE subsequently added a bounded CPAL microphone bridge in buadive-voice/src/capture.rs.
 
 Inter Regular and SemiBold are bundled under the [SIL Open Font License 1.1](assets/fonts/Inter-LICENSE.txt), copyright 2016 The Inter Project Authors. The speech models and native inference runtimes have separate terms and are downloaded independently when requested.

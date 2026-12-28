@@ -17,6 +17,8 @@ REGISTRY = {
     "list_apps": {},
     "system_status": {},
     "workspace_map": {},
+    "project_readme": {},
+    "project_files": {},
     "find_files": {"folder": {"type": "string", "enum": list(FOLDERS)},
                    "query": {"type": "string", "pattern": "^" + QUERY + "$"}},
 }
@@ -99,7 +101,7 @@ def exchange(proc, name, args, valid, deadline, seq=3):
 def launch():
     server = Path(__file__).resolve().with_name("agent_server.py")
     env = {k: v for k, v in os.environ.items() if k.lower() in
-           {"systemroot", "windir", "temp", "tmp", "userprofile", "appdata", "localappdata", "glide_private"}}
+           {"systemroot", "windir", "temp", "tmp", "userprofile", "appdata", "localappdata", "glide_private", "glide_project"}}
     return subprocess.Popen([sys.executable, "-I", "-u", str(server)], cwd=server.parent,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           env=env, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

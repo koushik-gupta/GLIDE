@@ -79,6 +79,36 @@ async fn perform(
         "changed"
     );
     let name = q["name"].as_str().context("label")?;
+    if op == "guide" {
+        let n = exact(&before, name)?;
+        ensure!(
+            matches!(
+                ui.verify_target(&n.id, &n.role, &n.name, n.rect).await?,
+                TargetVerification::Matched { .. }
+            ),
+            "stale"
+        );
+        ensure!(
+            window(&ui.foreground_window_info().await?) == window(&w),
+            "changed"
+        );
+        let r = n.rect;
+        ensure!(r.width() <= 8192 && r.height() <= 8192, "bounds");
+        buadive_cursor::show_screen_annotations(
+            vec![buadive_cursor::AnnotationItem::Box {
+                x: r.left,
+                y: r.top,
+                width: r.width(),
+                height: r.height(),
+                color: Some("#4BE6C2".into()),
+                label: None,
+                fill_alpha: Some(28),
+            }],
+            3500,
+            false,
+        )?;
+        return Ok(json!({"guided":true}));
+    }
     let labels: Vec<String> = match op {
         "controls" => before
             .nodes
@@ -114,11 +144,31 @@ async fn perform(
         return Ok(json!({"labels":labels}));
     }
     ensure!(
-        matches!(op, "focus" | "check" | "uncheck") && !name.is_empty(),
+        matches!(op, "focus" | "check" | "uncheck" | "switch") && !name.is_empty(),
         "unsupported"
     );
-    let n = exact(&before, name)?;
-    let toggle = op != "focus";
+    let switching = op == "switch";
+    let n = if switching {
+        ensure!(
+            buadive_uia::is_browser_process(&w.process_name),
+            "not browser"
+        );
+        let mut tabs = before
+            .nodes
+            .iter()
+            .filter(|n| n.role == "tab" && n.name.to_lowercase().contains(&name.to_lowercase()));
+        let tab = tabs.next().context("no tab")?;
+        ensure!(
+            tabs.next().is_none()
+                && tab.actions.contains(&UiAction::Select)
+                && tab.name.len() <= 180,
+            "ambiguous tab"
+        );
+        exact(&before, tab.name.trim())?
+    } else {
+        exact(&before, name)?
+    };
+    let toggle = matches!(op, "check" | "uncheck");
     let want = op == "check";
     if toggle {
         ensure!(
@@ -131,7 +181,14 @@ async fn perform(
         ensure!(checked(&before, name, !want), "unknown state");
     }
     let step = PlannedStep {
-        tool: if toggle { "toggle" } else { "focus" }.into(),
+        tool: if switching {
+            "select"
+        } else if toggle {
+            "toggle"
+        } else {
+            "focus"
+        }
+        .into(),
         args: json!({"id":n.id,"name":n.name,"expect_window":w.process_name}),
     };
     let started = Instant::now();
@@ -142,7 +199,7 @@ async fn perform(
         ),
         "stale"
     );
-    send(json!({"authorize":q["run"], "step":q["step"]}))?;
+    send(json!({"authorize":q["run"], "step":q["step"],"label":n.name}))?;
     let approval = receive(input)?.context("cancelled")?;
     ensure!(
         approval["approved"] == q["run"] && approval["step"] == q["step"],
@@ -174,6 +231,26 @@ async fn perform(
         gate.check_and_commit(&request) == GateVerdict::Allow,
         "blocked"
     );
+    if switching {
+        ensure!(ui.select(&n.id).await?.used_pattern, "no UIA selection");
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let current = ui.foreground_window_info().await?;
+            ensure!(
+                current.hwnd == w.hwnd && current.process_name == w.process_name,
+                "switched window"
+            );
+            let tabs = ui.list_browser_tabs(w.hwnd).await?;
+            if tabs.iter().any(|t| {
+                t.is_selected
+                    && (t.hwnd == w.hwnd || t.hwnd == 0)
+                    && t.title.trim().eq_ignore_ascii_case(n.name.trim())
+            }) {
+                return Ok(json!({"verified":true}));
+            }
+        }
+        return Ok(json!({"verified":false}));
+    }
     if toggle {
         ui.toggle(&n.id).await?;
     } else {

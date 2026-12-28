@@ -1141,3 +1141,17 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
         total_frames
     ))
 }
+
+/// GLIDE adapter for the same CPAL capture path without a second recognizer.
+/// Backpressure is limited to a few packets. Quitting drops the device handle.
+pub fn glide_microphone(mut emit: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+    let device = select_input_device(None)?;
+    let (config, format) = open_default_input_config(&device)?;
+    let (tx, rx) = mpsc::sync_channel(4);
+    let stream = build_resampled_input_stream(&device, &config, format, tx)?;
+    stream.play()?;
+    loop {
+        let packet = rx.recv_timeout(Duration::from_millis(1500))?;
+        emit(&packet)?;
+    }
+}

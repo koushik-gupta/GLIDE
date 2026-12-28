@@ -37,7 +37,9 @@ chrome.action.onClicked.addListener(tab => {
       if (m.op === "search" || m.op === "background_search") {
         if (typeof m.query !== "string" || !m.query || m.query.length > 150) throw Error();
         const background = m.op === "background_search";
-        task = {id:m.id, query:m.query, background, windowId:grant.windowId};
+        const rank = m.rank ?? 1;
+        if (![1,2,3].includes(rank)) throw Error();
+        task = {id:m.id, query:m.query, background, rank, windowId:grant.windowId};
         const current = task;
         const tab = await chrome.tabs.create({windowId:current.windowId, active:!background,
           url:"https://www.youtube.com/results?search_query="+encodeURIComponent(m.query)});

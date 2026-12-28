@@ -42,6 +42,7 @@ class Request:
 class RequestPool(ThreadPoolExecutor):
     def submit(self, fn, /, *args, **kwargs):
         request = Request()
+        request.provider = getattr(self, "provider", None)
         future = super().submit(request.run, fn, args, kwargs)
         future.abort_request = request.cancel
         return future

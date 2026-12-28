@@ -54,6 +54,13 @@ async function setup(){
   assert.ok((await run("select",3)).ok);
   assert.ok((await run("select",4)).failed);
   await setup();
+  assert.ok((await run("background_search", 3)).ok);
+  assert.ok((await run("candidate")).ok);
+  assert.equal(scripts.at(-1).args[3], 3);
+  const count = opened.length;
+  assert.ok((await run("background_search", 99)).failed);
+  assert.equal(opened.length, count);
+  await setup();
   tab.windowId=99;
   assert.ok((await run("select",1)).failed);
   async function background() {
