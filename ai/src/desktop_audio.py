@@ -132,9 +132,13 @@ class Speaker:
         self.cancel = Event()
         self.busy = Event()
         self.quiet_until = 0
+        self.sequence = 0
+        self.spoken = ""
 
     def say(self, text):
         if not self.disabled and not self.busy.is_set():
+            self.sequence += 1
+            self.spoken = text
             self.cancel.clear()
             self.busy.set()
             if self.log:
@@ -142,13 +146,14 @@ class Speaker:
             self.pool.submit(self._read, text)
 
     def _read(self, text):
+        started = monotonic()
         try:
             result = speak(text, self.cancel) or "done"
             if result in ("failed", "timeout"):
                 self.disabled = True
                 print("GLIDE: Speech unavailable. Continuing with text replies and voice input.")
             if self.log:
-                self.log.emit("playback_end", result=result)
+                self.log.emit("playback_end", result=result, elapsed_ms=round((monotonic()-started)*1000))
         finally:
             self.quiet_until = monotonic() + .16
             self.busy.clear()

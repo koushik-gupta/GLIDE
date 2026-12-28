@@ -1,8 +1,12 @@
 // Runs in the extension's isolated world. No page-provided scripts or selectors.
-async function observe(mode, expected) {
+async function observe(mode, expected, background = false) {
+  const inactive = background === true && ["candidate","commit","playing"].includes(mode);
+  const unavailable = () => (!inactive && (document.hidden || (mode !== "outline" && !document.hasFocus()))) ||
+    /1password|bitwarden|keepass|lastpass|dashlane|banking|checkout|password|passcode|sign[ -]?in|log[ -]?in|authenticator|private|confidential/i.test(
+      location.hostname + " " + location.pathname + " " + document.title) ||
+    document.querySelector('input[type=password],input[autocomplete*="one-time-code" i],input[autocomplete*="cc-" i],[aria-modal=true],dialog[open]');
   const clean = s => s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ").trim().slice(0, 100);
-  if (location.protocol !== "https:" || document.hidden || (mode !== "outline" && !document.hasFocus()) ||
-      document.querySelector('input[type=password],input[autocomplete="one-time-code"],input[autocomplete^="cc-"],[aria-modal=true],dialog[open]'))
+  if (location.protocol !== "https:" || unavailable())
     return null;
   const visible = el => {
     const r = el.getBoundingClientRect();
@@ -37,7 +41,7 @@ async function observe(mode, expected) {
   watcher.disconnect();
   const after = first.getBoundingClientRect();
   if (changed || first !== document.querySelector(selector) || !visible(first) || first.href !== href ||
-      !document.hasFocus() || document.hidden || document.querySelector('[aria-modal=true],dialog[open]') ||
+      unavailable() || location.pathname !== "/results" || new URL(location.href).searchParams.get("search_query") !== expected ||
       ["x","y","width","height"].some(k => Math.abs(rect[k]-after[k]) > 1)) return null;
   if (mode === "highlight") {
     const animation = first.animate([{outline:"3px solid #17c9a5"},{outline:"3px solid transparent"}], 1800);

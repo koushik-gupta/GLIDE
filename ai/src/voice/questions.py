@@ -2,6 +2,7 @@
 import re
 import unicodedata
 
+from agent_privacy import excluded
 from agent_policy import SENSITIVE
 
 QUESTION = re.compile(
@@ -83,6 +84,6 @@ def refers_back(text):
 # the wording is outside QUESTION. Local tools have already handled their input.
 def requires_disclosure_review(raw):
     text = unicodedata.normalize("NFKC", raw).replace("’", "'").strip()
-    return bool(len(text) > 300 or not text.isprintable() or SENSITIVE.search(text)
+    return bool(excluded(text) or len(text) > 300 or not text.isprintable() or SENSITIVE.search(text)
                 or PRIVATE.search(text)
                 or re.search(r"\b(?:gsk_|sk-|ghp_|github_pat_|bearer\b)|\b[\w-]{28,}\b", text, re.I))

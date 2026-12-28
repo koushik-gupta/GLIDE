@@ -7,6 +7,7 @@ from threading import Event, Thread, Lock
 from time import monotonic, sleep, time
 import uuid
 
+from agent_privacy import excluded
 from agent_mcp import unique
 from agent_policy import Refused
 from agent_windows import executable, Outcome
@@ -24,6 +25,9 @@ class Browser:
         self.pipe = win32pipe.CreateNamedPipe(
             r"\\.\pipe\glide-browser-" + self.session, 3 | 0x80000,
             1 | 8, 1, 16384, 16384, 0, None)  # NOWAIT, REJECT_REMOTE_CLIENTS
+        self.background = True
+        self.progress = None
+        self.log = None
         self.connected = False
         self.data = bytearray()
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\GLIDE") as key:
@@ -104,6 +108,7 @@ class Browser:
         for browser in ("chrome", "edge"):
             try:
                 if parent == executable(browser):
+                    self.browser_name = browser
                     self.connected = True
                     return
             except Refused:
@@ -148,7 +153,11 @@ class Browser:
     def dispatch(self, step, valid):
         try:
             self.connect()
-            return automate(step, valid, self.request)
+            if excluded(self.browser_name, "Microsoft Edge" if self.browser_name == "edge" else "Google Chrome",
+                        "msedge.exe" if self.browser_name == "edge" else "chrome.exe"):
+                raise Refused("Browser access blocked by local privacy settings.")
+            return automate(step, valid, self.request, background=self.background,
+                            progress=self.progress, log=self.log)
         except Refused:
             if not self.connected or not valid():
                 self.reset()
@@ -158,13 +167,16 @@ class Browser:
             raise Refused(CONNECT) from None
 
 
-def automate(step, valid, request):
+def automate(step, valid, request, *, background=False, progress=None, log=None):
     ident = uuid.uuid4().hex
 
     def ask(op, **args):
         if not valid():
             raise Refused("Cancelled.")
+        started = monotonic()
         response = request(ident, op, valid, **args)
+        if log:
+            log.emit("browser_roundtrip", op=op, transport_ms=round((monotonic()-started)*1000))
         if not valid():
             raise Refused("Cancelled.")
         return response
@@ -173,6 +185,8 @@ def automate(step, valid, request):
         summary = ask("outline").get("summary")
         if type(summary) is not str or not summary.isprintable() or len(summary) > 900:
             raise Refused(STALE)
+        if excluded(summary):
+            raise Refused("Protected content hidden.")
         if step.target == "heading":
             hits = [h for h in summary.split(" · ")[1:] if step.query.casefold() in h.casefold()]
             return Outcome("Matching visible headings · " + " · ".join(hits) if hits
@@ -182,16 +196,25 @@ def automate(step, valid, request):
         if not ask("highlight").get("video"):
             raise Refused(STALE)
         return Outcome("Highlighted the first visible YouTube result.", True)
-    if step.target != "youtube" or ask("search", query=step.query).get("ok") is not True:
+    if progress:
+        progress("Searching YouTube in background" if background else "Searching YouTube")
+    op = "background_search" if background else "search"
+    if step.target != "youtube" or ask(op, query=step.query).get("ok") is not True:
         raise Refused(STALE)
+    if progress:
+        progress("Checking the first video")
     for _ in range(24):
         sleep(.24)
         if ask("candidate").get("ok") is True:
             break
     else:
         return Outcome("No stable YouTube result. Check the tab for a consent prompt.")
+    if progress:
+        progress("Rechecking video and opening it")
     if ask("commit").get("ok") is not True:
         raise Refused(STALE)
+    if progress:
+        progress("Verifying playback")
     for _ in range(18):
         sleep(.32)
         if ask("playing").get("playing") is True:

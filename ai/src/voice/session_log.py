@@ -10,6 +10,7 @@ from time import monotonic
 import unicodedata
 from uuid import uuid4
 
+from agent_privacy import excluded
 from agent_policy import SENSITIVE
 
 
@@ -21,7 +22,7 @@ PRIVATE = re.compile(
 
 def protected(text):
     text = unicodedata.normalize("NFKC", text)
-    return bool(SENSITIVE.search(text) or PRIVATE.search(text)
+    return bool(excluded(text) or SENSITIVE.search(text) or PRIVATE.search(text)
                 or re.search(r"\d{5}|(?:\d[ .-]*){6}|\b(?:bank|credit|debit|account|medical|health|"
                              r"passcode|address|phone|salary|aadhaar|passport|confidential|personal)\b", text, re.I))
 

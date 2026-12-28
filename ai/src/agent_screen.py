@@ -1,7 +1,8 @@
-"""On-demand Windows workspace metadata. Never return titles, paths, pixels or handles."""
+"""Windows workspace metadata. Never return titles, paths, pixels or handles."""
 from collections import Counter
 from pathlib import Path
 
+from agent_privacy import excluded
 from agent_policy import APPS, Refused
 from agent_windows import Outcome, executable, known
 
@@ -72,9 +73,13 @@ def workspace():
                         name = "notepad"
                     elif package.startswith("Microsoft.WindowsCalculator_") and path.name.lower() == "calculatorapp.exe":
                         name = "calculator"
-                cache[pid] = name
-            if cache[pid]:
-                rows.append([cache[pid], *pos, hwnd == foreground])
+                cache[pid] = name, path.name
+            name, image = cache[pid]
+            if name:
+                title = win32gui.GetWindowText(hwnd)
+                if not title or excluded(name, APPS[name], title, image):
+                    return
+                rows.append([name, *pos, hwnd == foreground])
         except (psutil.Error, OSError, win32gui.error):
             return
 
@@ -106,6 +111,12 @@ def describe(snapshot, target, previous=None):
     def label(row):
         return f"{APPS[row[0]]} · display {row[1]} {row[2]}"
 
+    if target == "secondary_changes":
+        if count < 2 and (not previous or previous[0] < 2):
+            return Outcome("No secondary display detected.", True)
+        def secondary(view):
+            return view[0], tuple(row for row in view[1] if row[1] > 1)
+        return describe(secondary(snapshot), "changes", secondary(previous) if previous else None)
     if target == "changes":
         if previous is None:
             return Outcome("First local snapshot saved. Ask what changed again to compare.", True)
@@ -129,3 +140,65 @@ def describe(snapshot, target, previous=None):
         return Outcome("No matching supported window on screen.", True)
     return Outcome(f"{count} display(s) · display 1 is primary\n" + "\n".join(lines[:20])
                    + ("\nMore windows omitted." if len(lines) > 20 else ""), True)
+
+
+class WorkspaceWatch:
+    """One off-thread sampler. Cached metadata is for comparison only, never dispatch."""
+    def __init__(self, sample=workspace, log=None):
+        from threading import Condition, Thread
+        self.sample, self.log = sample, log
+        self.condition = Condition()
+        self.session = self.latest = self.previous = None
+        self.interval = 2.
+        self.closed = False
+        self.worker = Thread(target=self.run, name="GLIDE workspace", daemon=True)
+        self.worker.start()
+
+    def configure(self, session, active=False):
+        with self.condition:
+            interval = .65 if active else 2.
+            if session != self.session:
+                self.latest = self.previous = None
+            if self.session != session or interval != self.interval:
+                self.session, self.interval = session, interval
+                self.condition.notify()
+
+    def baseline(self, session, fresh):
+        with self.condition:
+            if not session or session != self.session:
+                return None
+            return self.previous if fresh == self.latest else self.latest
+
+    def run(self):
+        from time import monotonic
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or self.session is not None)
+                if self.closed:
+                    return
+                session = self.session
+            start = monotonic()
+            try:
+                current = checked(self.sample())
+            except Exception:
+                current = None
+            with self.condition:
+                if self.closed:
+                    return
+                if session != self.session:
+                    continue
+                if current is None:
+                    self.previous = self.latest = None
+                elif current != self.latest:
+                    self.previous, self.latest = self.latest, current
+                if self.log:
+                    self.log.emit("observation", available=current is not None,
+                                  elapsed_ms=round((monotonic()-start)*1000))
+                self.condition.wait(self.interval if current else 3.)
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.latest = self.previous = self.session = None
+            self.condition.notify()
+        self.worker.join(timeout=.5)

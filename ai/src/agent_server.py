@@ -8,6 +8,7 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from agent_privacy import excluded
 from agent_catalog import inventory, local, plain
 from agent_mcp import LIMIT, REGISTRY, VERSION, schema, unique, validate
 
@@ -24,7 +25,7 @@ def files(folder, query):
         for i, entry in enumerate(entries):
             if i >= 3000 or len(matches) >= 5:
                 return {"names": matches, "limited": True}
-            if (query.lower() in entry.name.lower() and FILE.fullmatch(entry.name)
+            if (query.lower() in entry.name.lower() and FILE.fullmatch(entry.name) and not excluded(entry.name)
                     and entry.is_file(follow_symlinks=False) and plain(Path(entry.path))
                     and not getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 6):
                 matches.append(entry.name)
@@ -37,7 +38,7 @@ def invoke(name, args):
         from agent_screen import workspace
         return workspace()
     if name == "list_apps":
-        return inventory()
+        return [row for row in inventory() if not excluded(row["name"], row["path"].split("\\")[-1])]
     if name == "system_status":
         import psutil
         return {"memory": round(psutil.virtual_memory().percent),

@@ -15,6 +15,19 @@ CENTER = Qt.AlignCenter
 LEFT = Qt.AlignLeft | Qt.AlignVCenter
 
 
+def clear_cursor(dock, cursor, area):
+    """Move a folded logo once, on the same display. Holding Ctrl pins it."""
+    box = QRect(dock.x(), dock.y(), LOGO_W, LOGO_H)
+    if not box.adjusted(-8, -8, 8, 8).contains(cursor):
+        return dock
+    for offset in (QPoint(0, -LOGO_H-36), QPoint(0, LOGO_H+36),
+                   QPoint(-LOGO_W-36, 0), QPoint(LOGO_W+36, 0)):
+        pos = bounded(dock + offset, LOGO_W, LOGO_H, area)
+        if not box.translated(pos-dock).adjusted(-24, -24, 24, 24).contains(cursor):
+            return pos
+    return dock
+
+
 def label(p, text, x, y, width, size=13, color=INK, align=LEFT, weight=500, spacing=0):
     p.setFont(font(size, weight, spacing))
     visible = p.fontMetrics().elidedText(text, Qt.ElideRight, int(width))
@@ -247,6 +260,8 @@ class Island(QWidget):
         self.thought = Thought(self)
         self.link = link
         self.preview = preview
+        self.avoid_cursor = False
+        self.move_after = 0.
         self.lens_demo = stage is not None
         self.view = link.view
         self.collapsed = start_collapsed
@@ -564,6 +579,16 @@ class Island(QWidget):
         self.t = now * .86
         self.link.ui_pulse = (now, self.collapsed, v.phase)
         if self.collapsed and self.isVisible() and self.progress == 0:
+            if (self.avoid_cursor and now >= self.move_after and self.drag is None
+                    and not self.anim.state().value and not (self.intro and self.intro.state().value)
+                    and not QApplication.mouseButtons()
+                    and not QApplication.keyboardModifiers() & Qt.ControlModifier):
+                pos = clear_cursor(self.pos(), QCursor.pos(), self.screen().availableGeometry())
+                if pos != self.pos():
+                    self.move_after = now + 1.5
+                    self.dock = pos
+                    self.panel_offset = None
+                    self.move(pos)
             text = thought_text(old, v)
             if text:
                 self.thought.pulse(text, now, explicit=v.event != old.event and v.message in CALIBRATION_FEEDBACK)
@@ -725,6 +750,8 @@ class Island(QWidget):
         titles = {"menu": "Glide menu", "keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
                   "review": "Share with Groq?", "speaking": "Speaking", "proposal": "Review action",
                   "observing": "Notepad · Local only", "error": "Session stopped"}
+        if v.mic_state == "interrupt":
+            titles["speaking"] = "Speaking · Say Glide stop"
         title = titles.get(self.page or phase, "Glide")
         label(p, title, 28, 33, W-105, 19, INK, weight=600, spacing=-.5)
         if title == "Glide":

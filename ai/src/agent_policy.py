@@ -81,7 +81,7 @@ class Plan:
                 and all(c.isprintable() or c in "\n\t" for c in self.query)):
             return
         if self.tool == "workspace":
-            if self.app is None and not self.query and self.target in (set(APPS)-{"browser"} | {"overview", "active", "changes", "primary", "secondary"}):
+            if self.app is None and not self.query and self.target in (set(APPS)-{"browser"} | {"overview", "active", "changes", "primary", "secondary", "secondary_changes"}):
                 return
             raise Refused(BLOCKED)
         if self.tool == "ensure":
@@ -238,6 +238,8 @@ def plan(request, catalog=()):
     display = re.fullmatch(r"what(?: is|'s) on (?:my |the )?(primary|main|second|secondary|external) (?:display|screen|monitor)", phrase)
     if display:
         return Plan("workspace", "primary" if display[1] in ("primary", "main") else "secondary")
+    if re.fullmatch(r"what (?:has )?changed on (?:my |the )?(?:second|secondary|extended|external) (?:monitor|display|screen)", phrase):
+        return Plan("workspace", "secondary_changes")
     if phrase in ("what changed on screen", "what changed on my screen", "what changed on the screen",
                   "check screen changes", "what changed on my desktop"):
         return Plan("workspace", "changes")
@@ -273,7 +275,7 @@ def plan(request, catalog=()):
                          r"(?:and then|and|then) play (?:the )?first (?:video|result|one)", text, re.I)
     if match:
         return Plan("web", "youtube", match[1])
-    match = re.fullmatch(r"(?:open you ?tube and search for (.+?)|search for (.+?) on you ?tube),? "
+    match = re.fullmatch(r"(?:open you ?tube(?:,? and|,)? search for (.+?)|search for (.+?) on you ?tube),? "
                          r"(?:and then|and|then) play (?:the )?first (?:video|result|one)", text, re.I)
     if match:
         return Plan("web", "youtube", match[1] or match[2])

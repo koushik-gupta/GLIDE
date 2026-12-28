@@ -1,5 +1,6 @@
 """Text-only Groq gateway. No desktop, microphone or tool access."""
 import http.client
+import agent_requests
 import json
 import os
 from pathlib import Path
@@ -111,6 +112,11 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=())
         request["response_format"] = response_format
     conn = http.client.HTTPSConnection("api.groq.com", timeout=18)
     try:
+        cancellation = agent_requests.current.get()
+        if cancellation:
+            cancellation.bind(conn)
+            conn.connect()
+            cancellation.bind(conn)  # Cancel during DNS/TLS before sending the body.
         conn.request("POST", "/openai/v1/chat/completions", json.dumps(request),
                      {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
         response = conn.getresponse()

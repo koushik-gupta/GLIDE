@@ -22,7 +22,7 @@ def serve(link, session):
         link.done.set()
 
 
-def launch(session, *, preview=False, liquid=False, lens_demo=False):
+def launch(session, *, preview=False, liquid=False, lens_demo=False, avoid_cursor=False):
     app = QApplication([sys.argv[0]])
     app.setApplicationName("GLIDE")
     link = Link()
@@ -32,6 +32,7 @@ def launch(session, *, preview=False, liquid=False, lens_demo=False):
         stage = Stage()
         stage.show()
     window = Island(link, preview=preview, liquid=liquid, stage=stage, start_collapsed=not lens_demo)
+    window.avoid_cursor = avoid_cursor
     if stage:
         window.move(stage.geometry().center() - window.rect().center())
         window.dock = window.geometry().bottomRight() - QPoint(LOGO_W-1, LOGO_H-1)

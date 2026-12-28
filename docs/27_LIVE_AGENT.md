@@ -35,17 +35,63 @@ Registration writes a Native Messaging manifest beside the executable and a per-
 
 Omit --browser to disable the relay. Add --voice-only to skip the webcam. For browser actions, open an ordinary HTTPS page and click the pinned extension once **after** GLIDE starts. ON means the browser port opened. OFF indicates the native host disconnected. Click again to disconnect. Use a single connected browser per session. With --assistant, the new engine starts the first session automatically. Wait for the mint dot on the floating logo, then speak normally. You can also type in GLIDE.
 
+## Try the new features on Windows
+
+Reload **GLIDE Local Browser 1.1.0** in the extension manager after pulling these changes. The browser protocol now distinguishes background from foreground searches. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --barge-in --watch-workspace --avoid-cursor --engine build-windows\bin\Release\gestureflow_core.exe
+~~~
+
+Each new switch is optional. For a first test use headphones and harmless documents. Omit --browser until the relay is installed. Add --voice-only to test without the camera.
+
+| Feature | How to test | Limits |
+| --- | --- | --- |
+| --barge-in | Ask “Explain recursion.” During a long spoken reply, say “Wait, explain it with an example instead.” Try “Glide stop” or “Actually, cancel that” while waiting for a tool or a model. | Hands-free only. The existing VAD and single Whisper decoder wait for a complete phrase. Overlapping audio is restricted to stops and prefixed ordinary questions during playback. No approvals or desktop commands. A late interruption can be discarded when its target ends. X remains available. |
+| --watch-workspace | Move VS Code between displays while hands-free is active. Ask “What changed on my extended monitor?” | Samples recognized app, display, zone and focus locally about every 2 seconds at idle or 650 ms during activity plus sampling time. Each question still requests a fresh map. No pixel stream, cloud vision or generic screen reading. |
+| --browser | Keep typing in another app. Say “Open YouTube, search for a Python tutorial and play the first result.” | The extension creates inactive tabs in its paired browser window. It validates the result twice and checks playback. Browser throttling, ads, consent or autoplay can prevent success. It never switches to foreground automatically. For visible playback restart with --foreground-browser as well. |
+| --avoid-cursor | Move onto the folded logo. Hold Ctrl while approaching to keep the logo still for a click or drag. | Opt-in for the floating Qt interface only. Keeps the logo within its current display and waits 1.5 seconds between moves. |
+
+**Local privacy settings**
+
+Before launching, optionally set a semicolon-separated list of case-insensitive substrings in the same PowerShell window. Use specific app names, executable names or document labels. Omit this setting to keep only built-in exclusions.
+
+~~~powershell
+$env:GLIDE_PRIVATE = "notepad.exe;Project Apollo;Microsoft Edge"
+~~~
+
+The workspace filter checks app identities and titles locally before retaining any row. The Notepad reader checks the title and executable exclusion before launch and rechecks identity during the read. The browser checks the paired browser identity and filters returned headings. The extension also rejects sensitive page indicators. Local MCP file and app listings omit matches. Matching chat messages are redacted in session logs and require review for cloud chat. This setting is inherited from the launch environment. Do not put secrets in it.
+
+This is a heuristic filter. It can miss content, including unmarked passwords, short codes, obscured fields and partial OCR. It discards matching records and text results. It does not mask pixels inside the native helper, inspect other apps' internal fields or protect independent liquid-glass background sampling. Avoid opening sensitive material during approved capture. Explicit web searches still send the query to the chosen provider. Omit --liquid to disable the lens.
+
+**Diagnostics**
+
+With logging enabled, check speech_timing for speech duration and local decoding time, observation for workspace sample time, model_end for elapsed request time, browser_roundtrip for relay and DOM round-trip time, tool_timing for queue and worker time, tool_feedback for the delay until the desktop loop collects a result, and playback_end for speech duration. These intervals can overlap. Worker time includes checks and application waits. They do not measure pure network latency, display paint time or actual capture FPS. The new timing events exclude transcripts, page text and identifiers.
+
+**Validation**
+
+Run the following from the repository root. The browser fixtures run locally. The Playwright check needs a Chromium installation. On Windows, also verify cancellation mid-search, pause and rearm between workspace checks, and compare headset and speaker behavior. Use a dummy token in a scratch document to check filtering.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest ai/tests/test_assistant_integration.py ai/tests/test_handsfree.py ai/tests/test_island.py ai/tests/test_live_agent.py ai/tests/test_workspace.py -q
+node browser/test_worker.js
+node browser/test_observe.js
+.\.venv\Scripts\python.exe browser/test_dom.py
+~~~
+
+Design references include [Freefall](https://github.com/walidboulanouar/freefall) for echo handling, execution modes and timing, and [Open Skydive](https://github.com/Valen-Team/open-skydive) for interruption and privacy boundaries. These GLIDE implementations use the existing Windows, Python and extension stack.
+
 ## Hands-free listening
 
 Try “Open Notepad and Calculator”, “Could you check system status?”, “Scroll down” or “Pause the video”. For a pointer click, use “Click here” or “Please click”. A bare “click” or “hold” is ignored. For 12 seconds after a handled request, GLIDE accepts short media follow-ups such as “pause” and waits slightly less for the end of a sentence. After an answer the 12 seconds start again when playback and its short echo guard finish. This window does not grant extra permissions.
 
-Try “Hi”, “What is recursion?”, “Give me an example”, “Make it simpler”, then “Would you mind opening Calculator?” Wait for the mint listening dot between turns. Press X in the focused panel to stop a long reply. GLIDE does not listen over its own voice.
+Try “Hi”, “What is recursion?”, “Give me an example”, “Make it simpler”, then “Would you mind opening Calculator?” Wait for the mint listening dot between turns. Press X in the focused panel to stop a long reply. By default GLIDE suspends recognition during playback. The optional --barge-in mode uses transcript matching to reject likely echoes. It has no acoustic echo cancellation or speaker identification.
 
 Greetings and common social replies work locally. For related ordinary questions GLIDE may resend up to two recent ordinary exchanges to Groq (300 characters per question, 800 per answer). This context is held in memory for up to two minutes after the most recent answer. A new unrelated question, staged workflow, manual cloud review or session change clears the conversation context. Tool output and manually reviewed answers are excluded. Follow-up detection uses wording and timing, so restate the topic if a reference is ambiguous. The separate Save last answer shortcut still uses its own local copy.
 
 - While active, the microphone runs locally. The mint dot reacts to voice activity. GLIDE skips quiet blocks before Silero VAD, uses one CPU INT8 Whisper model for completed speech, and drops stale, overlapping and low-confidence turns. The first launch may download the model. Use --voice-only to save camera and tracking work. Keep the default tiny.en model for lower resource use.
 - Ordinary conversation, quoted commands and negations are filtered heuristically. This is not speaker identification. A person or a recording saying a clear request can trigger the assistant. Use headphones or append --wake-word for the previous manually armed workflow in shared spaces. That mode still recognizes short local commands while armed.
-- GLIDE ignores microphone input during its own spoken replies and while a proposal or review is pending. With Groq configured, ordinary spoken and typed questions like “How does a compiler work?” send the question text automatically. No audio is uploaded. Nearby voices can be mistaken for questions and private details can escape detection. Add `--review-questions` to require Y before sharing any cloud request. Sensitive or ambiguous requests may require review or be blocked locally. X discards a draft but cannot recall text already sent. Ordinary questions use answer-only mode. Free-form action proposals need confirmation. Y is still required for sensitive proposals. Press A for an explicit question if your wording is being filtered.
+- GLIDE ignores microphone input while a proposal or review is pending. During spoken replies the default is to ignore microphone input. With --barge-in, a clarification can be sent to Groq in answer-only mode. With --review-questions, only stop requests are handled during playback. With Groq configured, ordinary spoken and typed questions like “How does a compiler work?” send the question text automatically. No audio is uploaded. Nearby voices can be mistaken for questions and private details can escape detection. Add `--review-questions` to require Y before sharing any cloud request. Sensitive or ambiguous requests may require review or be blocked locally. X discards a draft but cannot recall text already sent. Ordinary questions use answer-only mode. Free-form action proposals need confirmation. Y is still required for sensitive proposals. Press A for an explicit question if your wording is being filtered.
 - Physical mouse activity stops cursor injection and invalidates pending work. New app and media requests remain available. Ctrl+Shift+G restores cursor control after mouse takeover. From active cursor control, Ctrl+Shift+G pauses both input and ambient recognition. The local microphone stream stays open during pause. Ctrl+Shift+Q exits and closes it. A reconnect or watchdog pause never automatically rearms.
 - Test on your own headset before relying on hands-free actions. With a harmless window focused, try “I told him to open Calculator”, “Do not click here”, “Open Calculator”, and “Check system status”. Only the final two should act. Verify a physical mouse movement cancels pending work and voice cannot approve a proposal.
 
@@ -74,13 +120,13 @@ To test, ask “What is Python?”, wait for listening, say “Okay, now open No
 | Check Python syntax for print(42) | Parses a short statement locally. Voice recognition can lose punctuation, so typing code is more reliable. |
 | Check last Python answer | Parses one fenced Python example from that recent chat response. Parsing never executes the code and cannot verify program behaviour. |
 
-Use a test document with no sensitive data. Keep just one Notepad window open. The Windows capture includes the visible contents of that window, potentially including its title and other tab names. It does not automatically redact secrets. Capture requires supported graphics hardware and Windows OCR language support. Very large windows over 4,096 pixels on either axis are rejected. Moving, resizing, changing the title, minimizing or replacing the target can abort the read. Reissue the request after a monitor change. A driver, package or language limitation can prevent OCR even when UI Automation works. The classic console panel displays the final result only.
+Use a test document with no sensitive data. Keep just one Notepad window open. The Windows capture includes the visible contents of that window, potentially including its title and other tab names. The local text filter may miss secrets. Capture requires supported graphics hardware and Windows OCR language support. Very large windows over 4,096 pixels on either axis are rejected. Moving, resizing, changing the title, minimizing or replacing the target can abort the read. Reissue the request after a monitor change. A driver, package or language limitation can prevent OCR even when UI Automation works. The classic console panel displays the final result only.
 
 ## Execution and privacy
 
 - The MCP subprocess is reused within a session. Timeouts, malformed responses, cancellation and shutdown invalidate the stream. The next request can start a fresh process. There is no automatic retry of side effects.
 - The extension uses Native Messaging and a local-only session pipe. The assistant checks the relay executable and browser parent. The user account, local installation, browser and extensions are trusted. Browser requests have a 22-second deadline and individual messages expire. A selected video is referenced by its validated ID. No screen coordinates or arbitrary page links are executed. The search and video visits reach YouTube and can appear in browser history.
-- The browser must remain on the intended tab. The reader uses DOM checks, a short mutation observation, visibility and hit testing. The video action fails closed if its document or target changes. Website changes can break matching. X prevents future dispatches but cannot undo a browser operation already handed over.
+- In foreground mode the browser must remain on the intended tab. In background mode selecting a task tab during a check can abort it. The reader uses DOM checks, a short mutation observation, visibility and hit testing. The video action fails closed if its document or target changes. Website changes can break matching. X prevents future dispatches but cannot undo a browser operation already handed over.
 - The read-only native helper uses a two-frame Direct3D capture pool and compares local buffers around OCR. The watch loop backs off on unchanged content and publishes only the latest reading. It runs outside the camera thread. This is a bounded window read, with no full-desktop stream. Text can lag while a page changes. No visual observations are used as click commands.
 - Results are shown as plain text. Browser and screen results are excluded from cloud planning, speech synthesis and draft saving. The existing optional liquid lens separately samples the panel background. Omit --liquid if that is undesirable.
 - Open GLIDE to approve with Y. X cancels. Ctrl+Shift+Q remains the emergency stop. Existing direct pointer clicks and pinches can still interact with sensitive controls. Never rely solely on recognition to protect a sensitive application.
@@ -97,11 +143,11 @@ Disconnect the extension, close GLIDE, remove the extension in the browser and r
 
 Run python -m pytest ai/tests/test_live_agent.py ai/tests/test_phase7.py ai/tests/test_island.py -q. GitHub Actions also builds the native binaries and runs the relay test. The browser workflow runs node browser/test_worker.js and a Playwright test against controlled HTML. It never signs in to a website.
 
-For a live check, use a harmless Notepad document on each monitor. First compare idle camera FPS with and without the browser flag. Measure latency, FPS, CPU and memory while reading and watching a scrolling document. Cancel during a read and verify the amber cue disappears. Try switching away from the YouTube results tab before selection. No additional watch tab should open after the change is detected. Verify that consent prompts remain untouched. No automated test can certify every website, graphics driver, language pack or screen layout.
+For a live check, use a harmless Notepad document on each monitor. First compare idle camera FPS with and without the browser flag. Measure latency, FPS, CPU and memory while reading and watching a scrolling document. Cancel during a read and verify the amber cue disappears. With --foreground-browser try switching away from the YouTube results tab before selection. No additional watch tab should open after the change is detected. Verify that consent prompts remain untouched. No automated test can certify every website, graphics driver, language pack or screen layout.
 
 ## Workspace awareness and conditional actions
 
-These commands run locally in the Windows assistant. The new read-only workspace_map MCP tool takes no arguments. It samples window metadata on request, without saving screenshots, titles, handles or process paths. Open the assistant panel to see results. Workspace, browser and Notepad results stay out of chat history, speech and transcript text.
+These commands run locally in the Windows assistant. The new read-only workspace_map MCP tool takes no arguments. It samples window metadata on request, without saving screenshots, titles, handles or process paths. The optional workspace watcher uses the same local window enumeration in a separate thread. Open the assistant panel to see results. Workspace, browser and Notepad results stay out of chat history, speech and transcript text.
 
 | Try saying | Expected result |
 | --- | --- |
@@ -114,6 +160,6 @@ These commands run locally in the Windows assistant. The new read-only workspace
 | Check Notepad for errors | After Y, use the existing glide_perception OCR helper to identify common Python error names and display local troubleshooting hints |
 | Find Python in page headings | After Y, filter up to five visible headings from the connected browser tab locally |
 
-Display 1 means primary. Other numbers follow desktop position and may differ from Windows Settings. A spanning window belongs to the monitor with the largest overlap. A position change within the same zone is not detected. Covered windows may appear. Supported identities are Notepad, Calculator, Explorer, VS Code, Chrome, Edge and Firefox. Unrecognized, inaccessible and minimized windows are omitted. The assistant panel itself can take foreground focus. A first change check establishes a baseline. A session or mode change invalidates that comparison.
+Display 1 means primary. Other numbers follow desktop position and may differ from Windows Settings. A spanning window belongs to the monitor with the largest overlap. A position change within the same zone is not detected. Covered windows may appear. Supported identities are Notepad, Calculator, Explorer, VS Code, Chrome, Edge and Firefox. Unrecognized, inaccessible and minimized windows are omitted. The assistant panel itself can take foreground focus. Without the watcher a first change check establishes a baseline. With it, the first check can compare the most recent distinct observations, then subsequent checks compare against the previous explicit workspace check. A session or mode change invalidates that comparison.
 
 Get ready supports Notepad, Calculator and File Explorer. A failed focus attempt stops the task. GLIDE never uses the map as a click target or interprets OCR or webpage text as instructions. The existing browser pairing and native OCR setup above still apply.

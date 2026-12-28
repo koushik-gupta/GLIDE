@@ -1,6 +1,5 @@
 """Windows head, hand and local voice control with optional Groq questions."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 import re
@@ -16,12 +15,15 @@ import uuid
 import cv2
 import numpy as np
 
+# Bootstrap ai/src for the documented direct launcher as well as pytest.
+from head_desktop import ROOT, close_session, stop_engine
+from agent_requests import RequestPool
 from agent_policy import APPS, FOLDERS, Plan, Refused, normalize_request
 from agent_windows import Outcome
 from agent_workflow import Workflow, classify, propose
 from glide_assistant import routing, route
 from agent_runner import Runner
-from head_desktop import ROOT, close_session, stop_engine
+from agent_screen import WorkspaceWatch
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
 from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
@@ -41,6 +43,8 @@ TITLE = "GLIDE | Desktop"
 class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
         self.log = None
+        self.barge_in = False
+        self.tool_started = 0
         self.capture_ticket = None
         self.private_turn = False
         self.mic_state = ""
@@ -198,15 +202,69 @@ class Dialogue:
         self.record_input(text, "typed")
         self.review(text, control)
 
+    def interruption_target(self, control):
+        session = self._session(control)
+        if (not self.barge_in or not self.hands_free or not session or not control.assistant_active
+                or self.voice_offline or self.waiting or self.proposal or self.draft
+                or self.stopping.is_set()):
+            return None
+        if self.running and session == self.session:
+            return ("tool", self.runner.cancelled, session)
+        if self.future and session == self.session:
+            return ("request", self.future, session)
+        if self.speaker and self.speaker.muted():
+            return ("speech", self.speaker.sequence, session)
+
+    def barge(self, action, control, now):
+        if (not action.target or action.target != self.interruption_target(control)
+                or action.start < max(control.armed_since, control.voice_since)
+                or not 0 <= now-action.end <= 2200):
+            return False
+        if action.question:
+            # Bypass all action routing. Only ordinary chat can supply context.
+            if (action.target[0] != "speech" or not ordinary_question(action.question)
+                    or requires_disclosure_review(action.question) or self.review_questions
+                    or not self.cloud or self.running or self.future):
+                return False
+            session = self._session(control)
+            previous = self.session
+            self.session = session
+            if not self._authorized(control, session):
+                self.session = previous
+                return False
+            self.speaker.cancel.set()
+            if not (self.last_answer and self.last_answer[0] == session and now < self.last_answer[1]
+                    and refers_back(action.question)):
+                self.history = ()
+            self.follow_session = None
+            self.record_input(action.question, "interrupt")
+            self._ask(action.question, now, automatic=True)
+        else:
+            was_running = self.running
+            self.interrupt()
+            self.text = ("Stopped. An operation already sent may still finish."
+                         if was_running else "Stopped.")
+        if self.log:
+            self.log.emit("interruption", kind=action.target[0], followup=bool(action.question))
+        return True
+
+    def cancel_request(self):
+        if self.future:
+            abort = getattr(self.future, "abort_request", None)
+            if abort:
+                abort()
+            self.future.cancel()
+
     def interrupt(self):
+        if self.speaker:
+            self.speaker.cancel.set()
         self.history = ()
         self.current_question = ""
         self.follow_session = None
         self.last_answer = None
         if self.running:
             self.runner.cancel()
-        if self.future:
-            self.future.cancel()
+        self.cancel_request()
         if self.request:
             self.request.ticket = self.capture_ticket = None
             self.request.clear()
@@ -293,13 +351,16 @@ class Dialogue:
             return self.text
         total = len(self.workflow.steps)
         if self.running:
+            if isinstance(self.runner, Runner) and self.runner.progress:
+                self.activity = self.runner.progress
             result = self.runner.poll()
             if result is None:
                 return
             self.running = False
             verified = type(result) is Outcome and result.verified is True
             if self.log:
-                self.log.emit("tool_end", step=self.index + 1, verified=verified)
+                self.log.emit("tool_end", step=self.index + 1, verified=verified,
+                              elapsed_ms=now-self.tool_started)
             message = result.message if type(result) is Outcome else str(result)
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
@@ -338,6 +399,7 @@ class Dialogue:
         task.validate()
         if self.log:
             self.log.emit("tool_start", tool=task.tool, step=self.index + 1)
+        self.tool_started = now
         self.running = self.runner.submit(task, authorized)
         if not self.running:
             self._finish_tool("Another tool is still busy. No further steps started.")
@@ -531,7 +593,7 @@ class Dialogue:
                     control.command(action, now, now)
             return
         if self.future and (cancel or now >= self.expiry):
-            self.future.cancel()
+            self.cancel_request()
             self.current_question = ""
             self.future = None
             self.fast_request = ""
@@ -570,6 +632,8 @@ class Dialogue:
             original, self.fast_request = self.fast_request, ""
             try:
                 reply = self.future.result()
+                if self.log:
+                    self.log.emit("model_end", elapsed_ms=now-self.sent_at, planning=planning)
                 if planning:
                     if (type(reply) is not Workflow or reply.reviewed is not True
                             or not self._authorized(control, self.session)):
@@ -717,7 +781,7 @@ def run(args, link=None):
         if (info["bridge_active"] and not args.hands_free) or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
         events, stop = Queue(maxsize=64), Event()
-        pool = ThreadPoolExecutor(max_workers=1)
+        pool = RequestPool(max_workers=2)
         stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         media = Media()
         stack.callback(media.close)
@@ -726,11 +790,18 @@ def run(args, link=None):
             stack.callback(args.speaker.close)
         runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
         stack.callback(runner.close)
+        runner.log = log
+        if runner.browser:
+            runner.browser.background = not getattr(args, "foreground_browser", False)
+            runner.browser.log = log
         if args.question:
             runner.start_discovery()
+        if args.hands_free and getattr(args, "watch_workspace", False):
+            runner.watch = WorkspaceWatch(log=log)
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
         dialogue.log = log
+        dialogue.barge_in = getattr(args, "barge_in", False)
         dialogue.review_questions = getattr(args, "review_questions", False)
         dialogue.hands_free = args.hands_free
         if args.hands_free:
@@ -776,6 +847,13 @@ def run(args, link=None):
                 dialogue.ambient_ready = bool(control.assistant_active and not (
                     dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
                     or dialogue.running or dialogue.future or offline))
+                if runner.watch:
+                    scope = dialogue._session(control) if ready and control.assistant_active and not offline else None
+                    if scope != runner.workspace_session:
+                        runner.workspace_session, runner.workspace = scope, None
+                    runner.watch.configure(scope, active=bool(dialogue.running or dialogue.future or
+                                                             args.follow_until > clock()))
+                args.interrupt_target = dialogue.interruption_target(control)
                 if dialogue.ambient_ready:
                     args.ambient_enabled.set()
                 else:
@@ -829,6 +907,10 @@ def run(args, link=None):
                 elif kind == "unclear" and dialogue.ambient_ready:
                     control.message = "Please repeat"
                     event += 1
+                elif kind == "interrupt":
+                    if key not in (88, 120) and dialogue.barge(data[0], control, clock()):
+                        key = -1
+                        event += 1
                 elif kind == "turn":
                     now = clock()
                     handled = dialogue.ambient(data[0], control, media, now)
@@ -917,7 +999,8 @@ def run(args, link=None):
                      "Ctrl+Shift+G  Arm / pause     Ctrl+Shift+Q  Emergency stop",
                      "C  Center    Q  Quit    Say head mode or hand mode"]
             if args.speaker and args.speaker.busy.is_set():
-                lines.append("Speaking - X stops speech. Voice commands muted.")
+                lines.append("Speaking - say Glide stop or press X." if dialogue.barge_in and args.hands_free
+                             else "Speaking - X stops speech. Voice commands muted.")
             lines += [line for para in dialogue.text.splitlines() for line in textwrap.wrap(para, 71)]
             panel = np.full((430, 820, 3), (32, 24, 18), np.uint8)
             if len(lines) > 14:
@@ -937,7 +1020,11 @@ if __name__ == "__main__":
                         help="Enable real movement, pinch buttons and local voice actions")
     parser.add_argument("--voice-only", action="store_true", help="Skip the camera and use voice without tracking")
     parser.add_argument("--no-conversation-log", action="store_true", help="Disable local assistant transcripts and diagnostics")
+    parser.add_argument("--avoid-cursor", action="store_true", help="Move the folded logo away from the pointer. Hold Ctrl to pin it.")
+    parser.add_argument("--watch-workspace", action="store_true", help="Track local window layout changes while hands-free is active")
+    parser.add_argument("--barge-in", action="store_true", help="Listen for stops and spoken clarifications while busy (headset recommended)")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
+    parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for YouTube playback with --browser")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when Groq is configured")
@@ -953,6 +1040,10 @@ if __name__ == "__main__":
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
         args = parser.parse_args()
+        if (args.barge_in or args.watch_workspace) and (not args.assistant or args.wake_word):
+            parser.error("--barge-in and --watch-workspace require hands-free --assistant")
+        if args.foreground_browser and not args.browser:
+            parser.error("--foreground-browser requires --browser")
         if args.browser and not args.assistant:
             parser.error("--browser requires --assistant")
         if not args.classic:
@@ -961,7 +1052,7 @@ if __name__ == "__main__":
             except ImportError as exc:
                 print("Island unavailable:", exc, "Install ai/requirements-island.txt. Using classic panel.")
             else:
-                sys.exit(launch(lambda link: run(args, link), liquid=args.liquid))
+                sys.exit(launch(lambda link: run(args, link), liquid=args.liquid, avoid_cursor=args.avoid_cursor))
         run(args)
     except (RuntimeError, ValueError, OSError, cv2.error, AssistantError) as exc:
         parser.error(str(exc))

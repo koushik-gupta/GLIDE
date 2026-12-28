@@ -12,6 +12,7 @@ import numpy as np
 from .audio.capture import AudioCapture, AudioCaptureConfig
 from .audio.utterance_manager import UtteranceConfig, UtteranceManager
 from .audio.vad import SileroVadDetector
+from .interruption import recognize
 from .handsfree import QuietGate, TurnFilter, retry_candidate
 from .commands import COMMANDS, CommandFilter, Decision
 from .recognition import FasterWhisperSttProvider, SttConfig
@@ -152,12 +153,24 @@ def _listen_once(args, stop, events, recovering=False):
                 model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True))
                 if ambient else None)
 
-            def transcribe_turn(clip, ticket):
+            def transcribe_turn(clip, ticket, interrupt=None, spoken=""):
                 start = clip.t_speech_start_monotonic_ms
                 end = clip.t_speech_end_monotonic_ms
                 if log:
                     log.emit("decode_start", duration_ms=int(clip.audio_duration_ms))
+                started = monotonic()
                 result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
+                if log:
+                    log.emit("speech_timing", observation_ms=int(end-start),
+                             inference_ms=round((monotonic()-started)*1000))
+                if interrupt is not None:
+                    action = recognize(result, start, end, interrupt, spoken)
+                    if action and ticket == generation and not stop.is_set():
+                        send("interrupt", action)
+                    if log:
+                        log.emit("decode_end", reason="interrupt" if action else "busy_ignored",
+                                 elapsed_ms=int(result.t_stt_complete_monotonic_ms-end))
+                    return
                 if ticket != generation or not args.ambient_enabled.is_set():
                     if log:
                         log.emit("decode_end", reason="superseded")
@@ -227,6 +240,8 @@ def _listen_once(args, stop, events, recovering=False):
         blocked = recovering or ambient
         sleeping = False
         playback = False
+        restricted = prior_target = None
+        spoken = ""
         audio_state, next_pulse = "", 0
         peak = 0.0
         quiet = 0
@@ -263,8 +278,9 @@ def _listen_once(args, stop, events, recovering=False):
                 question_until = 0
                 blocked, quiet = True, 0
             muted = speaker and speaker.muted(frame.captured_monotonic_ms)
+            target = getattr(args, "interrupt_target", None) if ambient and not recovering else None
             if ambient:
-                state = ("playback" if muted else "explicit" if question_until else
+                state = ("interrupt" if target else "playback" if muted else "explicit" if question_until else
                          "suspended" if not args.ambient_enabled.is_set() and not recovering else
                          "quiet_wait" if blocked and not playback else "decoding" if pending else
                          "speech" if segmenter.in_speech else "ready")
@@ -276,10 +292,10 @@ def _listen_once(args, stop, events, recovering=False):
                     if log:
                         log.emit("mic", state=state, frame=int(frame.frame_index), peak=round(peak, 5))
                         peak = 0.0
-            if muted:
+            if muted and not target:
                 playback = True
-            if muted or (ambient and not recovering and not args.ambient_enabled.is_set()
-                         and not question_until and not request.is_set()):
+            if not target and (muted or (ambient and not recovering and not args.ambient_enabled.is_set()
+                         and not question_until and not request.is_set())):
                 if not muted:
                     playback = False
                 if not sleeping:
@@ -333,11 +349,23 @@ def _listen_once(args, stop, events, recovering=False):
                 if ambient and assessment.is_speech_continuing:
                     blocked, quiet = True, 0
                 continue
+            # Keep the most restrictive route for the entire clip, including
+            # any utterance straddling the end of playback or a task.
+            if not segmenter.in_speech:
+                # Onset needs two consecutive frames. Include the first frame
+                # even if the busy state ended just before confirmation.
+                restricted = target or prior_target
+                spoken = speaker.spoken if restricted and speaker else ""
+            elif target and not restricted:
+                restricted = target
+                spoken = speaker.spoken if speaker else ""
+            prior_target = target if assessment.is_speech_onset_candidate else None
             if ambient and not segmenter.in_speech:
                 # A short reply window after a handled request allows quicker follow-ups.
-                config.min_silence_duration_ms = 352 if frame.captured_monotonic_ms < args.follow_until else 480
+                followup = frame.captured_monotonic_ms < args.follow_until
+                config.min_silence_duration_ms = 256 if target else (352 if followup else 480)
             onset, utterance = segmenter.process_frame(frame, assessment)
-            if onset and getattr(args, "desktop", False):
+            if onset and not restricted and getattr(args, "desktop", False):
                 send("onset", onset.t_speech_start_monotonic_ms)
             if utterance is None:
                 continue
@@ -349,7 +377,7 @@ def _listen_once(args, stop, events, recovering=False):
                         log.emit("decode_skipped", reason="too_long")
                     blocked, quiet = True, 0
                     continue
-                pending["ambient"] = pool.submit(transcribe_turn, utterance, generation)
+                pending["ambient"] = pool.submit(transcribe_turn, utterance, generation, restricted, spoken)
                 continue
             if end - start > 4000:
                 blocked, quiet = True, 0

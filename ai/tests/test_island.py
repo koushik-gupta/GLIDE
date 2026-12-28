@@ -649,3 +649,24 @@ def test_expanded_panel_after_voice_and_task(panel):
     panel.edit.setText("Next question")
     panel.submit()
     assert panel.link.read() == (0, "Next question")
+
+
+def test_cursor_avoidance_on_negative_display(panel, monkeypatch):
+    from PySide6.QtCore import QRect, QPoint
+    from island.window import clear_cursor, LOGO_W, LOGO_H
+    area = QRect(-1600, -100, 1600, 900)
+    for pos in (area.topLeft(), area.bottomRight()-QPoint(LOGO_W-1, LOGO_H-1)):
+        pointer = pos + QPoint(LOGO_W//2, LOGO_H//2)
+        moved = clear_cursor(pos, pointer, area)
+        box = QRect(moved.x(), moved.y(), LOGO_W, LOGO_H)
+        assert area.contains(box) and not box.contains(pointer)
+        assert clear_cursor(moved, pointer, area) == moved
+    panel.toggle()
+    settle(panel)
+    old = panel.pos()
+    monkeypatch.setattr("island.window.QCursor.pos", lambda: old + QPoint(45, 28))
+    panel.tick()
+    assert panel.pos() == old
+    panel.avoid_cursor = True
+    panel.tick()
+    assert panel.pos() != old

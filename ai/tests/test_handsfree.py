@@ -65,14 +65,14 @@ def test_silence_skips_inference_and_speech_reopens_gate():
     assert gate.evaluate(vad, frame, False).is_speech_onset_candidate
 
 
-@pytest.mark.parametrize("muted", [True, False, "two turns"])
+@pytest.mark.parametrize("muted", [True, False, "two turns", "interrupt", "crossing"])
 def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
     emitted = Event()
 
     class Events(Queue):
         def put(self, item, *args, **kwargs):
             super().put(item, *args, **kwargs)
-            if item[0] == "turn":
+            if item[0] in ("turn", "interrupt"):
                 emitted.set()
 
     stop, enabled, events = Event(), Event(), Events()
@@ -124,11 +124,21 @@ def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
     args = SimpleNamespace(desktop=True, hands_free=True, engines=["vosk"], device=None,
                            ambient_enabled=enabled, question=Event(), model="tiny.en",
                            speaker=speaker, follow_until=5000 if muted == "two turns" else 0)
+    if muted in ("interrupt", "crossing"):
+        speaker.spoken = "A programming language."
+        args.interrupt_target = ("speech", 1, (1, "head"))
+        provider.transcribe.return_value = result("Glide stop" if muted == "interrupt" else "Open Calculator")
+        def playback(stamp):
+            if muted == "crossing" and stamp >= 12*32:
+                args.interrupt_target = None
+                return False
+            return True
+        speaker.muted.side_effect = playback
     thread = Thread(target=preview._listen_once, args=(args,stop,events), daemon=True)
     thread.start()
     try:
         assert done.wait(2)
-        if muted is not True:
+        if muted is not True and muted != "crossing":
             assert emitted.wait(2)
     finally:
         stop.set()
@@ -138,6 +148,11 @@ def test_real_segmenter_one_model_no_wake(monkeypatch, muted):
     whisper.assert_called_once()
     provider.close.assert_called_once()
     turns = [e for e in events.queue if e[0] == "turn"]
+    if muted in ("interrupt", "crossing"):
+        assert not turns and not any(e[0] == "onset" for e in events.queue)
+        assert [e[1].question for e in events.queue if e[0] == "interrupt"] == ([""] if muted == "interrupt" else [])
+        provider.transcribe.assert_called_once()
+        return
     if muted == "two turns":
         assert [event[1].text for event in turns] == ["What is Python", "Why"]
         assert turns[1][1].start == 66 * 32

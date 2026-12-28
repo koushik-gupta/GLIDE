@@ -16,8 +16,12 @@ from glide_assistant import metric, routing
 class Runner:
     def __init__(self, folder=None, browser=False):
         self.folder = folder
+        self.log = None
+        self.finished = None
         self.browser = Browser(folder) if browser else None
         self.workspace = None
+        self.watch = None
+        self.progress = ""
         self.workspace_session = None
         self.target = None
         self.preview = None
@@ -51,7 +55,12 @@ class Runner:
             current = agent_screen.checked(self.mcp.call("workspace_map", {}, check))
             if not check() or self.workspace_session != session:
                 return Outcome("Screen check cancelled.")
-            answer = agent_screen.describe(current, step.target, self.workspace)
+            previous = self.workspace
+            if previous is None and self.watch:
+                previous = self.watch.baseline(session, current)
+            answer = agent_screen.describe(current, step.target, previous)
+            if not check() or self.workspace_session != session:
+                return Outcome("Screen check cancelled.")
             self.workspace = current
             return answer
         if step.tool == "apps":
@@ -100,11 +109,15 @@ class Runner:
         token = self.cancelled = Event()
         target, self.target = self.target, None
         self.preview = None
+        self.progress = ""
         self.deadline = deadline = monotonic() + {"refresh": 14, "web": 22, "observe": 14 if plan.target == "watch" else 8}.get(plan.tool, 4)
 
         def valid():
             return (not token.is_set() and monotonic() < deadline and authorized()
                     and not token.is_set() and not self.closed and monotonic() < deadline)
+
+        queued = perf_counter()
+        self.finished = None
 
         def run(step, check):
             started = perf_counter()
@@ -113,7 +126,15 @@ class Runner:
                 if step.tool == "web":
                     if not self.browser:
                         raise Refused(CONNECT)
-                    outcome = self.browser.run(step, check)
+                    def progress(label):
+                        if not token.is_set():
+                            self.progress = label
+                    self.browser.progress = progress
+                    try:
+                        outcome = self.browser.run(step, check)
+                    finally:
+                        self.browser.progress = None
+                        self.progress = ""
                 elif step.tool == "observe":
                     def publish(text):
                         if check():
@@ -136,6 +157,11 @@ class Runner:
                 return outcome
             finally:
                 self.preview = None
+                self.finished = perf_counter()
+                if self.log:
+                    self.log.emit("tool_timing", tool=step.tool, verified=verified,
+                                  dispatch_ms=round((started-queued)*1000),
+                                  application_ms=round((self.finished-started)*1000))
                 metric("tool", started, tool=step.tool, verified=verified)
 
         self.job = self.pool.submit(run, plan, valid)
@@ -146,6 +172,8 @@ class Runner:
             self.cancel()
             return "Timed out. A launch already requested may still finish."
         if self.job.done():
+            if self.log and self.finished is not None:
+                self.log.emit("tool_feedback", feedback_ms=round((perf_counter()-self.finished)*1000))
             try:
                 return self.job.result()
             except Refused as exc:
@@ -162,6 +190,8 @@ class Runner:
     def close(self):
         self.closed = True
         self.cancel()
+        if self.watch:
+            self.watch.close()
         self.mcp.close()
         if self.browser:
             self.pool.submit(self.browser.close)

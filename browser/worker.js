@@ -1,13 +1,25 @@
 importScripts("dom.js");
 let port, grant, task;
 function badge(text) { chrome.action.setBadgeText({text}); }
+
+// Never attach to an arbitrary inactive tab. Only use a tab created for this task.
+async function readTab(current, background) {
+  if (background) {
+    const tab = await chrome.tabs.get(current.tab);
+    if (tab.active !== false || tab.windowId !== current.windowId || tab.discarded) throw Error();
+    return tab;
+  }
+  const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
+  return tab;
+}
+
 chrome.action.onClicked.addListener(tab => {
   if (port) { port.disconnect(); port = grant = task = null; badge(""); return; }
-  grant = {id:tab.id, url:tab.url};
+  if (tab.incognito) return;
+  grant = {id:tab.id, url:tab.url, windowId:tab.windowId};
   const link = port = chrome.runtime.connectNative("org.glide.local");
   badge("ON");
-  // Bind the optional heading grant to the document active at the toolbar click.
-  if (tab.url?.startsWith("https://") && !tab.incognito) {
+  if (tab.url?.startsWith("https://")) {
     chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>true}).then(([snapshot])=>{
       if (port === link) grant.doc = snapshot.documentId;
     }).catch(()=>{});
@@ -17,55 +29,63 @@ chrome.action.onClicked.addListener(tab => {
   });
   link.onMessage.addListener(async m => {
     const reply = data => { if (link === port) link.postMessage({id:m.id, ...data}); };
+    const valid = current => link === port && current === task && Number.isFinite(m.until) && Date.now() <= m.until;
     try {
-      if (m.op === "cancel") { task = null; return; }
-      if (m.op === "search") {
-        if (typeof m.query !== "string" || !m.query || m.query.length > 150 || Date.now() > m.until) throw Error();
-        task = {id:m.id, query:m.query};
+      if (link !== port) return;
+      if (m.op === "cancel") { if (task?.id === m.id) task = null; return; }
+      if (!valid(task)) throw Error();
+      if (m.op === "search" || m.op === "background_search") {
+        if (typeof m.query !== "string" || !m.query || m.query.length > 150) throw Error();
+        const background = m.op === "background_search";
+        task = {id:m.id, query:m.query, background, windowId:grant.windowId};
         const current = task;
-        const tab = await chrome.tabs.create({url:"https://www.youtube.com/results?search_query="+encodeURIComponent(m.query)});
-        if (task !== current) return;
+        const tab = await chrome.tabs.create({windowId:current.windowId, active:!background,
+          url:"https://www.youtube.com/results?search_query="+encodeURIComponent(m.query)});
+        if (!valid(current) || tab.incognito || (background && tab.active !== false)) throw Error();
         current.tab = tab.id;
         reply({ok:true}); return;
       }
       const outline = m.op === "outline";
       const current = task;
-      const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
-      if (!tab || tab.incognito || link !== port || Date.now() > m.until) throw Error();
-      if (current && current.tab === tab.id && ["candidate","playing"].includes(m.op) &&
-          tab.status === "loading" && (!tab.url || tab.url === "about:blank")) {
+      const owned = ["candidate","commit","playing"].includes(m.op);
+      if (!owned && !outline && m.op !== "highlight") throw Error();
+      if (owned && (!current || current.id !== m.id || !Number.isInteger(current.tab))) throw Error();
+      const background = owned && current.background;
+      const tab = await readTab(current, background);
+      if (!tab || tab.incognito || !valid(current) || (owned && current.tab !== tab.id)) throw Error();
+      if (owned && m.op !== "commit" && tab.status === "loading" && (!tab.url || tab.url === "about:blank")) {
         reply({wait:true}); return;
       }
-      if (!tab.url) throw Error();
       const u = new URL(tab.url);
       if (outline) {
         if (grant.id !== tab.id || !grant.doc || grant.url !== tab.url || u.protocol !== "https:") throw Error();
-      } else {
-        if (u.origin !== "https://www.youtube.com") throw Error();
-        if (m.op !== "highlight" && (!current || current.id !== m.id || current.tab !== tab.id)) throw Error();
-      }
-      if (!["outline","highlight","candidate","commit","playing"].includes(m.op)) throw Error();
+      } else if (u.origin !== "https://www.youtube.com") throw Error();
       const expected = outline ? "" : m.op === "highlight" ? u.searchParams.get("search_query") :
         m.op === "playing" ? current.video : current.query;
-      const [snapshot] = await chrome.scripting.executeScript({target:{tabId:tab.id},func:observe,args:[m.op,expected]});
+      const [snapshot] = await chrome.scripting.executeScript({
+        target:{tabId:tab.id},func:observe,args:[m.op,expected,background]});
       if (outline && grant?.doc !== snapshot.documentId) throw Error();
       const result = snapshot.result;
-      if (link !== port || current !== task || Date.now() > m.until) throw Error();
+      if (!valid(current)) throw Error();
       if (!result) { reply({wait:true}); return; }
-      if (outline || m.op === "playing" || m.op === "highlight") {reply(result); return;}
+      if (!owned || m.op === "playing") {reply(result); return;}
+      if (!/^[\w-]{11}$/.test(result.video) || !result.title || current.video) throw Error();
       if (m.op === "candidate") {
         current.target = {...result, doc:snapshot.documentId};
         reply({ok:true}); return;
       }
       const t = current.target;
       if (!t || !t.doc || t.doc !== snapshot.documentId || t.video !== result.video || t.title !== result.title) throw Error();
-      const [active] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
-      if (link !== port || current !== task || !active || active.id !== tab.id ||
-          active.url !== tab.url || Date.now() > m.until) throw Error();
+      const checked = await readTab(current, background);
+      if (!valid(current) || current.target !== t || !checked || checked.incognito ||
+          checked.id !== tab.id || checked.url !== tab.url || checked.pendingUrl) throw Error();
       current.video = t.video;
       current.target = null;
-      // Navigate by the locked ID. Never click whatever occupies an old pixel.
-      await chrome.tabs.create({url:"https://www.youtube.com/watch?v="+current.video}).then(t => current.tab = t.id);
+      // Never replay the navigation, even if the acknowledgement is lost.
+      const watch = await chrome.tabs.create({windowId:current.windowId, active:!background,
+        url:"https://www.youtube.com/watch?v="+current.video});
+      if (!valid(current) || watch.incognito || (background && watch.active !== false)) throw Error();
+      current.tab = watch.id;
       reply({ok:true});
     } catch { reply({failed:true}); }
   });

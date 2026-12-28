@@ -8,6 +8,7 @@ from time import monotonic
 from threading import Thread
 import uuid
 
+from agent_privacy import excluded, filtered
 from agent_catalog import local
 from agent_policy import Refused
 from agent_windows import Outcome, executable, find_window, known
@@ -51,11 +52,16 @@ def syntax(code):
 def notepad():
     import win32gui
     import win32process
+    if excluded("notepad", "notepad.exe"):
+        raise Refused("Observation blocked by local privacy settings.")
     hwnd = find_window("notepad", executable("notepad"), unique=True)
     if not hwnd or win32gui.IsIconic(hwnd):
         raise Refused("Open a visible Notepad window first.")
+    title = win32gui.GetWindowText(hwnd).lstrip("*")
+    if not title or excluded(title):
+        raise Refused("Observation blocked by local privacy settings.")
     return (hwnd, win32process.GetWindowThreadProcessId(hwnd)[1],
-            win32gui.GetWindowRect(hwnd), win32gui.GetWindowText(hwnd).lstrip("*"))
+            win32gui.GetWindowRect(hwnd), title)
 
 
 def watch(proc, valid, target, update):
@@ -74,7 +80,8 @@ def watch(proc, valid, target, update):
         line = latest[0]
         if line is not None and line != previous:
             previous = line
-            update("".join(c if c.isprintable() else " " for c in line.decode("utf8")).strip())
+            plain = "".join(c if c.isprintable() else " " for c in line.decode("utf8")).strip()
+            update(filtered(plain))
         try:
             code = proc.wait(timeout=.15)
         except subprocess.TimeoutExpired:
@@ -130,6 +137,8 @@ def read_window(folder, mode, valid, target, update=None):
                 if proc.returncode or not output or not valid() or target != notepad():
                     break
                 plain = "".join(c if c.isprintable() else " " for c in output.decode("utf8")[:1000])
+                if excluded(plain):
+                    raise Refused("Protected content hidden.")
                 return Outcome(explain_errors(plain) if errors else "Notepad · " + plain, True)
         finally:
             if proc.poll() is None:
