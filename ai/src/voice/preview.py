@@ -161,7 +161,7 @@ def _listen_once(args, stop, events, recovering=False):
             # A single unrestricted recognizer avoids a second resident model and
             # prevents a small command grammar from forcing conversation into clicks.
             if native:
-                from .recognition.buadive_stt import RustSpeech
+                from .recognition.glide_native_stt import RustSpeech
                 whisper = RustSpeech(args.rust_model, args.rust_vulkan)
             else:
                 whisper = (FasterWhisperSttProvider(SttConfig(
@@ -194,7 +194,8 @@ def _listen_once(args, stop, events, recovering=False):
                     log.emit("speech_timing", observation_ms=int(end-start),
                              inference_ms=round((monotonic()-started)*1000))
                 if interrupt is not None:
-                    action = recognize(result, start, end, interrupt, spoken, live=live)
+                    action = recognize(result, start, end, interrupt, spoken, live=live,
+                                     head=getattr(args, "head_tracking", False))
                     if action and ticket == generation and not stop.is_set():
                         send("interrupt", action)
                     if log:
@@ -214,7 +215,8 @@ def _listen_once(args, stop, events, recovering=False):
                         if log:
                             log.emit("decode_end", reason="superseded")
                         return
-                turn = turn_filter.accept(result, start, end, followup, second=second)
+                turn = turn_filter.accept(result, start, end, followup, second=second,
+                                          head=getattr(args, "head_tracking", False))
                 if log:
                     log.emit("decode_end", reason=turn_filter.reason,
                              elapsed_ms=int((second or result).t_stt_complete_monotonic_ms-end),
@@ -266,7 +268,7 @@ def _listen_once(args, stop, events, recovering=False):
             delayed = None
         source = AudioCapture
         if native and args.device is None and not getattr(args, "portaudio", False):
-            from .audio.buadive_mic import RustCapture
+            from .audio.glide_native_mic import RustCapture
             source = RustCapture
         capture = source(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6, prefer_native=live,
                                             callback_stall_ms=1500 if desktop else 500), start_stream=False)
@@ -465,6 +467,8 @@ def _listen_once(args, stop, events, recovering=False):
                     config.min_silence_duration_ms = 288 if restricted else 416
                 if "ambient" not in pending:
                     preview.poll(segmenter, config, frame.captured_monotonic_ms, restricted, spoken)
+            if onset and restricted and live and getattr(args, "head_tracking", False) and restricted[0] != "tool":
+                send("head_onset", onset.t_speech_start_monotonic_ms)
             if onset and not restricted and getattr(args, "desktop", False):
                 send("onset", onset.t_speech_start_monotonic_ms)
             if utterance is None:

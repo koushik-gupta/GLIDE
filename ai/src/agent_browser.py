@@ -225,6 +225,16 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
             progress("Searching YouTube in background" if background else "Searching YouTube")
         op = "background_search" if background else "search"
         fields = {"query": step.query}
+        if step.new_tab:
+            fields["newTab"] = True
+        if step.tool == "search":
+            if step.target != "youtube":
+                raise Refused(STALE)
+            reply = ask(op, **fields)
+            if reply.get("ok") is not True:
+                raise Refused(STALE)
+            return Outcome("Searched in the existing YouTube tab." if reply.get("reused") else
+                           "Opened YouTube search in a new tab.", True)
         if step.target in ("youtube2", "youtube3"):
             fields["rank"] = int(step.target[-1])
         if step.target not in ("youtube", "youtube2", "youtube3") or ask(op, **fields).get("ok") is not True:

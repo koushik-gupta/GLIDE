@@ -420,3 +420,51 @@ def test_followup_payload_has_two_bounded_turns_and_no_tools(monkeypatch):
         {"role": "assistant", "content": "because"},
         {"role": "user", "content": "simplify that"},
     ]
+
+
+def test_native_head_commands_through_handsfree(controller):
+    from voice.handsfree import TurnFilter
+    from voice.recognition.glide_native_stt import NativeResult, NativeMetrics
+    c = controller
+    c.assistant_active = True
+    d = Dialogue(Event(), Mock())
+    d.hands_free = d.ambient_ready = d.live_voice = True
+    decoder = TurnFilter()
+
+    def say(text, start):
+        c.onset(start)
+        result = NativeResult(text, text, NativeMetrics(30), start+650)
+        turn = decoder.accept(result, start, start+400, head=True)
+        assert turn and d.ambient(turn, c, None, start+700)
+
+    say("Hold.", 100)
+    assert c.held_until and c.client.set_button.call_count == 1
+    say("Release!", 1100)
+    c.client.release_all.assert_called_once()
+    assert not c.held_until and c.head.epoch == 5
+    say("Scroll down.", 2100)
+    assert c.direction == -1 and c.scroll_until
+    say("Scroll up.", 3100)
+    assert c.direction == 1 and c.client.scroll.call_count == 2
+    say("Stop scrolling.", 4100)
+    assert not c.scroll_until
+
+
+@pytest.mark.parametrize("command", ["scroll down", "scroll up", "hold", "release"])
+def test_native_head_command_during_reply(controller, command):
+    from voice.interruption import recognize
+    from voice.recognition.glide_native_stt import NativeResult, NativeMetrics
+    c = controller
+    c.assistant_active = True
+    d = Dialogue(Event(), Mock(), Mock(sequence=1))
+    d.hands_free = d.live_voice = d.barge_in = True
+    target = d.interruption_target(c)
+    if command == "release":
+        c.held_until = 7000
+    result = NativeResult(command, command, NativeMetrics(30), 800)
+    args = (result, 100, 550, target)
+    assert not recognize(*args, command, live=True, head=True)
+    assert not recognize(*args, "", live=True)
+    action = recognize(*args, "Something else", live=True, head=True)
+    assert action.pointer == command and d.barge(action, c, 850)
+    assert not c.held_until if command == "release" else bool(c.held_until or c.scroll_until)

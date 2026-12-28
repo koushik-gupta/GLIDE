@@ -1,0 +1,521 @@
+use anyhow::{anyhow, Context, Result};
+use base64::Engine;
+use image::{ImageBuffer, Rgb, Rgba};
+use serde::{Deserialize, Serialize};
+use std::io::Cursor;
+use std::path::PathBuf;
+#[cfg(windows)]
+#[path = "screenshot/windows.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "screenshot/macos.rs"]
+mod platform;
+
+pub(crate) use platform::{capture_scaled_bgra, foreground_hwnd, primary_screen, window_rect};
+#[cfg(target_os = "macos")]
+pub use platform::{can_record_screen, request_screen_recording};
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{capture_without, display_at, display_with_id_at, usable_screen_at};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenResolution {
+    /// 170x96 max — ultra-tiny instant layout check (~2-4 KB JPEG)
+    P96,
+    /// 256x144 max — lightning-fast coarse scene & panel locator (~4-8 KB JPEG)
+    P144,
+    /// 426x240 max — fast default visual fallback (~10-18 KB JPEG)
+    P240,
+    /// 640x360 max — sharp buttons/menus/medium text (~18-32 KB JPEG)
+    P360,
+    /// 854x480 max — detailed inspection (~32-55 KB JPEG)
+    P480,
+    /// 1280x720 max — fine small text & dense icons (~65-110 KB JPEG)
+    P720,
+}
+
+impl ScreenResolution {
+    pub fn from_str_loose(s: &str) -> Self {
+        let low = s.trim().to_ascii_lowercase();
+        let digits: String = low.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let Ok(h) = digits.parse::<u32>() {
+            return match h {
+                0..=110 => ScreenResolution::P96,
+                111..=180 => ScreenResolution::P144,
+                181..=290 => ScreenResolution::P240,
+                291..=410 => ScreenResolution::P360,
+                411..=580 => ScreenResolution::P480,
+                _ => ScreenResolution::P720,
+            };
+        }
+        match low.as_str() {
+            "tiny" | "micro" | "lowest" => ScreenResolution::P96,
+            "low" | "fast" | "ultra_fast" => ScreenResolution::P144,
+            "small" => ScreenResolution::P240,
+            "medium" | "med" => ScreenResolution::P360,
+            "hd" | "high" => ScreenResolution::P720,
+            _ => ScreenResolution::P240,
+        }
+    }
+
+    pub fn max_dims(&self) -> (u32, u32) {
+        match self {
+            ScreenResolution::P96 => (170, 96),
+            ScreenResolution::P144 => (256, 144),
+            ScreenResolution::P240 => (426, 240),
+            ScreenResolution::P360 => (640, 360),
+            ScreenResolution::P480 => (854, 480),
+            ScreenResolution::P720 => (1280, 720),
+        }
+    }
+
+    pub fn jpeg_quality(&self) -> u8 {
+        match self {
+            ScreenResolution::P96 => 64,
+            ScreenResolution::P144 => 68,
+            ScreenResolution::P240 => 72,
+            ScreenResolution::P360 => 75,
+            ScreenResolution::P480 => 78,
+            ScreenResolution::P720 => 84,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ScreenResolution::P96 => "96p",
+            ScreenResolution::P144 => "144p",
+            ScreenResolution::P240 => "240p",
+            ScreenResolution::P360 => "360p",
+            ScreenResolution::P480 => "480p",
+            ScreenResolution::P720 => "720p",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotScope {
+    Screen,
+    Window,
+    Region {
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetResult {
+    pub screenshot: ScreenshotResult,
+    pub copied_to_clipboard: bool,
+    pub saved_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotResult {
+    pub mime_type: String,
+    pub base64_data: String,
+    pub resolution: String,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: i32,
+    pub orig_height: i32,
+    pub size_bytes: usize,
+}
+
+fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if orig_w == 0 || orig_h == 0 {
+        return (1, 1);
+    }
+    if orig_w <= max_w && orig_h <= max_h {
+        return (orig_w, orig_h);
+    }
+    let scale = (max_w as f64 / orig_w as f64).min(max_h as f64 / orig_h as f64);
+    let out_w = ((orig_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let out_h = ((orig_h as f64 * scale).round() as u32).clamp(1, max_h);
+    (out_w, out_h)
+}
+
+fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32, i32) {
+    let fg = foreground_hwnd();
+    let (target, (left, top, width, height)) = match scope {
+        ScreenshotScope::Window => match fg.and_then(|h| Some((h, window_rect(h)?))) {
+            Some((hwnd, rect)) => (Some(hwnd), rect),
+            None => (None, primary_screen()),
+        },
+        ScreenshotScope::Screen => (None, fg.and_then(platform::screen_of).unwrap_or_else(primary_screen)),
+        ScreenshotScope::Region { left, top, width, height } => {
+            (None, (left, top, width.max(1), height.max(1)))
+        }
+    };
+    (target, left, top, width, height)
+}
+
+#[derive(Debug, Clone)]
+pub struct RawBgraFrame {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: i32,
+    pub orig_height: i32,
+}
+
+/// Ultra-fast raw BGRA capture (zero JPEG/base64 encoding) for local vision engines
+/// (Tic-Tac-Toe, board/CV detectors) — typically ~10–25ms!
+pub fn capture_raw_bgra_frame(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+) -> Result<RawBgraFrame> {
+    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+    if width <= 0 || height <= 0 {
+        return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
+    }
+    let (max_w, max_h) = resolution.max_dims();
+    let (out_w, out_h) = fit_dimensions(width as u32, height as u32, max_w, max_h);
+    let bgra = capture_scaled_bgra(
+        target_hwnd,
+        left,
+        top,
+        width,
+        height,
+        out_w as i32,
+        out_h as i32,
+    )?;
+    Ok(RawBgraFrame {
+        bgra,
+        width: out_w,
+        height: out_h,
+        orig_left: left,
+        orig_top: top,
+        orig_width: width,
+        orig_height: height,
+    })
+}
+
+/// Ultra-fast pure-Rust screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
+pub fn capture_screenshot(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    annotate_rects: &[(i32, i32, i32, i32)],
+) -> Result<ScreenshotResult> {
+    let (shot, _) = capture_screenshot_with_som(resolution, scope, annotate_rects, &[])?;
+    Ok(shot)
+}
+
+/// Single-pass ultra-fast screenshot with optional in-memory Set-of-Mark `#1..#48` stamping.
+/// Stamps badges directly onto the raw frame BEFORE JPEG encoding ONCE (eliminating redundant
+/// JPEG encode -> base64 -> decode -> JPEG decode -> re-encode for a 4-6x speedup!).
+pub fn capture_screenshot_with_som(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    annotate_rects: &[(i32, i32, i32, i32)],
+    som_candidates: &[crate::som::SomCandidate],
+) -> Result<(ScreenshotResult, Vec<crate::som::SomCandidate>)> {
+    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+
+    if width <= 0 || height <= 0 {
+        return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
+    }
+
+    let (max_w, max_h) = resolution.max_dims();
+    let (out_w, out_h) = fit_dimensions(width as u32, height as u32, max_w, max_h);
+
+    let bgra = capture_scaled_bgra(
+        target_hwnd,
+        left,
+        top,
+        width,
+        height,
+        out_w as i32,
+        out_h as i32,
+    )?;
+
+    let (mut rgb, kept_som) = if !som_candidates.is_empty() {
+        let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)
+            .ok_or_else(|| anyhow!("failed to allocate Set-of-Mark pixmap"))?;
+        for (src, dst) in bgra.chunks_exact(4).zip(pixmap.data_mut().chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        let kept = crate::som::stamp_set_of_mark_on_pixmap(
+            &mut pixmap,
+            (left, top),
+            (width as u32, height as u32),
+            som_candidates,
+        );
+        let mut rgb_bytes = vec![0u8; (out_w * out_h * 3) as usize];
+        for (src, dst) in pixmap.data().chunks_exact(4).zip(rgb_bytes.chunks_exact_mut(3)) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(out_w, out_h, rgb_bytes)
+            .ok_or_else(|| anyhow!("failed to build RGB image buffer"))?;
+        (img, kept)
+    } else {
+        let mut rgb_bytes = vec![0u8; (out_w * out_h * 3) as usize];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgb_bytes.chunks_exact_mut(3)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(out_w, out_h, rgb_bytes)
+            .ok_or_else(|| anyhow!("failed to build RGB image buffer"))?;
+        (img, Vec::new())
+    };
+
+    // Optional lightweight cyan outlines directly in target coordinates (O(perimeter), ~0ms!)
+    if !annotate_rects.is_empty() {
+        let sx = out_w as f64 / width as f64;
+        let sy = out_h as f64 / height as f64;
+        let cyan = Rgb([0, 210, 255]);
+        for &(rl, rt, rr, rb) in annotate_rects.iter().take(40) {
+            let x0 = (((rl - left) as f64 * sx).round() as i32).clamp(0, out_w as i32 - 1) as u32;
+            let y0 = (((rt - top) as f64 * sy).round() as i32).clamp(0, out_h as i32 - 1) as u32;
+            let x1 = (((rr - left) as f64 * sx).round() as i32).clamp(0, out_w as i32 - 1) as u32;
+            let y1 = (((rb - top) as f64 * sy).round() as i32).clamp(0, out_h as i32 - 1) as u32;
+            if x1 > x0 + 1 && y1 > y0 + 1 {
+                for x in x0..=x1 {
+                    rgb.put_pixel(x, y0, cyan);
+                    rgb.put_pixel(x, y1, cyan);
+                }
+                for y in y0..=y1 {
+                    rgb.put_pixel(x0, y, cyan);
+                    rgb.put_pixel(x1, y, cyan);
+                }
+            }
+        }
+    }
+
+    let mut buf = Cursor::new(Vec::with_capacity((out_w * out_h / 4).max(4096) as usize));
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, resolution.jpeg_quality());
+    enc.encode_image(&rgb)?;
+
+    let bytes = buf.into_inner();
+    let size_bytes = bytes.len();
+    let base64_data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+
+    Ok((
+        ScreenshotResult {
+            mime_type: "image/jpeg".to_string(),
+            base64_data,
+            resolution: resolution.label().to_string(),
+            img_width: out_w,
+            img_height: out_h,
+            orig_left: left,
+            orig_top: top,
+            orig_width: width,
+            orig_height: height,
+            size_bytes,
+        },
+        kept_som,
+    ))
+}
+
+/// Captures a cropped region / window / screen snippet: returns a compact JPEG `ScreenshotResult`
+/// for the LLM AND optionally copies a crisp native-res (up to 1920x1080) RGBA image straight to
+/// the Windows clipboard and/or saves a PNG file to disk.
+pub fn capture_snippet(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    copy_to_clipboard: bool,
+    save_path: Option<&str>,
+) -> Result<SnippetResult> {
+    capture_snippet_sized(resolution, scope, copy_to_clipboard, save_path, 1920)
+}
+
+/// Captures a cropped region / window / screen snippet with a configurable clipboard/PNG max
+/// dimension (`max_dim`, e.g. 720–900 for clean side-by-side whiteboard pasting or 1920 for HD).
+pub fn capture_snippet_sized(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    copy_to_clipboard: bool,
+    save_path: Option<&str>,
+    max_dim: u32,
+) -> Result<SnippetResult> {
+    let screenshot = capture_screenshot(resolution, scope, &[])?;
+    let mut copied_to_clipboard = false;
+    let mut saved_path: Option<String> = None;
+
+    if copy_to_clipboard || save_path.is_some() {
+        let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+        let cap_w = max_dim.clamp(200, 1920);
+        let cap_h = ((cap_w as u64 * 9) / 16).max(cap_w as u64 * 3 / 4).min(1080) as u32;
+        let (hi_w, hi_h) = fit_dimensions(width as u32, height as u32, cap_w, cap_h.max(cap_w));
+        let bgra = capture_scaled_bgra(
+            target_hwnd,
+            left,
+            top,
+            width,
+            height,
+            hi_w as i32,
+            hi_h as i32,
+        )?;
+        let mut rgba = vec![0u8; (hi_w * hi_h * 4) as usize];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+
+        if let Some(raw_path) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let path: PathBuf = if raw_path.eq_ignore_ascii_case("auto") {
+                let dir = glide_core::paths::config_root().join("GLIDE").join("snippets");
+                let _ = std::fs::create_dir_all(&dir);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                dir.join(format!("snippet-{ts}.png"))
+            } else {
+                let p = PathBuf::from(raw_path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                p
+            };
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+                ImageBuffer::from_raw(hi_w, hi_h, rgba.clone())
+                    .ok_or_else(|| anyhow!("failed to build snippet PNG buffer"))?;
+            img.save(&path)
+                .with_context(|| format!("failed to save snippet PNG to {}", path.display()))?;
+            saved_path = Some(path.to_string_lossy().to_string());
+        }
+
+        if copy_to_clipboard {
+            crate::clipboard::clipboard_write_image_rgba(hi_w as usize, hi_h as usize, rgba)?;
+            copied_to_clipboard = true;
+        }
+    }
+
+    Ok(SnippetResult {
+        screenshot,
+        copied_to_clipboard,
+        saved_path,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sub_480p_resolutions_and_preserves_aspect_ratio() {
+        assert_eq!(ScreenResolution::from_str_loose("96p"), ScreenResolution::P96);
+        assert_eq!(ScreenResolution::from_str_loose("144p"), ScreenResolution::P144);
+        assert_eq!(ScreenResolution::from_str_loose("120"), ScreenResolution::P144);
+        assert_eq!(ScreenResolution::from_str_loose("240p"), ScreenResolution::P240);
+        assert_eq!(ScreenResolution::from_str_loose("360p"), ScreenResolution::P360);
+        assert_eq!(ScreenResolution::from_str_loose("480p"), ScreenResolution::P480);
+        assert_eq!(ScreenResolution::from_str_loose("720p"), ScreenResolution::P720);
+
+        let (w, h) = fit_dimensions(3862, 2110, 256, 144);
+        assert!(w <= 256 && h <= 144 && w >= 240);
+    }
+}
+
+/// Detect a blank Paint canvas in an already captured preview. Require near-solid
+/// white interior and nonwhite margins so we never recenter edits to an existing scene.
+impl ScreenshotResult {
+    pub fn blank_paper(&self) -> Option<[i32; 4]> {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&self.base64_data).ok()?;
+        let pixels = image::load_from_memory(&bytes).ok()?.to_rgb8();
+        let (w, h) = pixels.dimensions();
+        if w < 48 || h < 48 { return None; }
+        let white = |x,y| pixels.get_pixel(x,y).0.iter().all(|v| *v >= 243);
+        let (cx,cy) = (w/2, h*3/5);
+        let mut l = cx;
+        let mut r = cx;
+        let mut t = cy;
+        let mut b = cy;
+        while l > 0 && white(l-1,cy) { l -= 1; }
+        while r+1 < w && white(r+1,cy) { r += 1; }
+        while t > 0 && white(cx,t-1) { t -= 1; }
+        while b+1 < h && white(cx,b+1) { b += 1; }
+        if r-l < w/4 || b-t < h/4 || t < h/10 || l == 0 || r+1 == w || b+1 == h {
+            return None;
+        }
+        // Ignore JPEG ringing on the edges and a small pointer over the page.
+        let area = (b-t-6) * (r-l-6);
+        let ink: usize = (t+3..b-3).map(|y| (l+3..r-3).filter(|&x| !white(x,y)).count()).sum();
+        if ink > (area / 1000) as usize { return None; }
+        let x = |v:u32| self.orig_left + v as i32 * self.orig_width / w as i32;
+        let y = |v:u32| self.orig_top + v as i32 * self.orig_height / h as i32;
+        Some([x(l+3), y(t+3), x(r-3), y(b-3)])
+    }
+
+    /// Detects the exact painted canvas bounding box inside MS Paint (even when filled with
+    /// colored sky/grass/art!) by scanning the non-dark-backdrop interior in the canvas band.
+    pub fn painted_canvas(&self) -> Option<[i32; 4]> {
+        if let Some(blank) = self.blank_paper() {
+            return Some(blank);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&self.base64_data).ok()?;
+        let pixels = image::load_from_memory(&bytes).ok()?.to_rgb8();
+        let (w, h) = pixels.dimensions();
+        if w < 64 || h < 64 {
+            return None;
+        }
+        // MS Paint dark-mode workspace surround sits below the ribbon (~22%..93% height) and is
+        // uniform dark neutral gray (RGB <= 56, low chroma); light-mode surround is ~235..248 gray.
+        let sample_bg = pixels.get_pixel(w / 12, h * 3 / 5).0;
+        let is_bg = |x: u32, y: u32| -> bool {
+            let p = pixels.get_pixel(x, y).0;
+            let dr = (p[0] as i32 - sample_bg[0] as i32).abs();
+            let dg = (p[1] as i32 - sample_bg[1] as i32).abs();
+            let db = (p[2] as i32 - sample_bg[2] as i32).abs();
+            dr <= 18 && dg <= 18 && db <= 18
+        };
+        let y_start = (h * 22) / 100;
+        let y_end = (h * 94) / 100;
+        let x_start = (w * 6) / 100;
+        let x_end = (w * 95) / 100;
+
+        let mut min_x = x_end;
+        let mut max_x = x_start;
+        let mut min_y = y_end;
+        let mut max_y = y_start;
+        // Count non-bg pixels per column/row so thin resize handles or scrollbars are ignored
+        for y in y_start..y_end {
+            let mut row_non_bg = 0u32;
+            for x in x_start..x_end {
+                if !is_bg(x, y) {
+                    row_non_bg += 1;
+                }
+            }
+            if row_non_bg > (w / 5) {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if max_y <= min_y + h / 5 {
+            return None;
+        }
+        for x in x_start..x_end {
+            let mut col_non_bg = 0u32;
+            for y in min_y..=max_y {
+                if !is_bg(x, y) {
+                    col_non_bg += 1;
+                }
+            }
+            if col_non_bg > (max_y - min_y) / 2 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+        if max_x <= min_x + w / 5 {
+            return None;
+        }
+        let sx = |v: u32| self.orig_left + v as i32 * self.orig_width / w as i32;
+        let sy = |v: u32| self.orig_top + v as i32 * self.orig_height / h as i32;
+        Some([sx(min_x + 2), sy(min_y + 2), sx(max_x.saturating_sub(2)), sy(max_y.saturating_sub(2))])
+    }
+}

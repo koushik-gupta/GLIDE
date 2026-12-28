@@ -15,12 +15,12 @@ import agent_browser
 import agent_local
 import agent_mcp
 import agent_workflow
-import buadive
+import glide_native
 import glide_assistant as gateway
 from agent_policy import Plan, plan
 from agent_runner import Runner
 from agent_windows import Outcome
-from voice.audio import buadive_mic
+from voice.audio import glide_native_mic
 from voice.handsfree import addressed
 
 
@@ -30,8 +30,8 @@ def test_real_capture_path_mute_and_reopen(monkeypatch):
     def spawn(name):
         assert name == "microphone"
         return Mock(stdin=BytesIO(), stdout=BytesIO(samples.tobytes() + b"short"))
-    monkeypatch.setattr(buadive_mic, "spawn", spawn)
-    capture = buadive_mic.RustCapture(start_stream=False)
+    monkeypatch.setattr(glide_native_mic, "spawn", spawn)
+    capture = glide_native_mic.RustCapture(start_stream=False)
     try:
         assert capture.start()
         np.testing.assert_array_equal(capture.pop_frame(1).samples, samples)
@@ -71,11 +71,11 @@ def test_key_separation(monkeypatch, tmp_path, provider):
 
 
 def test_control_changes_require_current_window(monkeypatch):
-    reader = buadive.ControlWatch.__new__(buadive.ControlWatch)
+    reader = glide_native.ControlWatch.__new__(glide_native.ControlWatch)
     reader.watch = NS(session=1, condition=Condition(), previous=((1, 2), {"Search"}, hash("Home")), sampled_at=monotonic(),
                       latest=((1, 2), {"Help", "Password"}, hash("Home")))
     monkeypatch.setitem(sys.modules, "win32gui", NS(GetWindowText=lambda _: "Home"))
-    monkeypatch.setattr(buadive, "foreground", lambda: (1, 2))
+    monkeypatch.setattr(glide_native, "foreground", lambda: (1, 2))
     result = reader.compare(1, (1, 2), lambda: True)
     assert result.verified and "Help" in result.message and "Password" not in result.message
     assert not reader.compare(2, (1, 2), lambda: True).verified
@@ -142,9 +142,9 @@ def test_streamed_app_plan(monkeypatch, extra):
             publish(raw[:i])
         publish(raw)
         return raw
-    binary = Path(os.getenv("GLIDE_TEST_PLANNER", str(buadive.EXE)))
+    binary = Path(os.getenv("GLIDE_TEST_PLANNER", str(glide_native.EXE)))
     if binary.is_file():
-        monkeypatch.setattr(buadive, "EXE", binary)
+        monkeypatch.setattr(glide_native, "EXE", binary)
     else:
         worker = Mock()
         worker.call.return_value = {"rows": []}
@@ -154,7 +154,7 @@ def test_streamed_app_plan(monkeypatch, extra):
                                 for i, app in enumerate(("chrome", "notepad"), 1)]}
             return {"rows":[]}
         worker.call.side_effect = feed
-        monkeypatch.setattr(buadive, "Worker", lambda *a: worker)
+        monkeypatch.setattr(glide_native, "Worker", lambda *a: worker)
     monkeypatch.setattr(agent_workflow, "ask", ask)
     planner = agent_workflow.NativePlan()
     request = "Prepare Chrome and Notepad"
@@ -169,12 +169,12 @@ def test_streamed_app_plan(monkeypatch, extra):
 def test_tab_requires_confirmation_and_public_unique_title(monkeypatch):
     step = plan(addressed("Switch to the Gmail tab"))
     assert step.target == "switch" and not step.automatic
-    monkeypatch.setattr(buadive, "foreground", lambda: (7, 10))
-    d = buadive.Desktop()
+    monkeypatch.setattr(glide_native, "foreground", lambda: (7, 10))
+    d = glide_native.Desktop()
     worker = d.worker = Mock()
     worker.call.side_effect = [{"window": [7, "chrome.exe", "Home"]},
                                {"authorize": "run", "step": 0, "label": "Gmail - Private"}]
-    with pytest.raises(buadive.Refused):
+    with pytest.raises(glide_native.Refused):
         d.run(step, lambda: True, (7, 10), "run", 0, 3)
     assert worker.call.call_count == 2
 
@@ -194,12 +194,12 @@ def test_reviewed_provider_cannot_change_mid_session(monkeypatch, tmp_path):
 
 
 def test_muting_drops_native_partial(monkeypatch):
-    from voice.recognition import buadive_stt
+    from voice.recognition import glide_native_stt
     worker = Mock()
     worker.call.side_effect = [{"id":1, "final":False, "text":"old"},
                                {"cleared":True}, {"id":2, "final":True, "text":"new"}]
-    monkeypatch.setattr(buadive_stt, "Worker", lambda *args: worker)
-    speech = buadive_stt.RustSpeech("cohere")
+    monkeypatch.setattr(glide_native_stt, "Worker", lambda *args: worker)
+    speech = glide_native_stt.RustSpeech("cohere")
     speech.transcribe(np.zeros(1600), 100, turn="a", final=False)
     speech.reset()
     speech.transcribe(np.zeros(800), 50, turn="a")

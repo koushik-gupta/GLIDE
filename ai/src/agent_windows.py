@@ -90,6 +90,8 @@ def find_window(app, exe, *, unique=False):
     def visit(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd) or not win32gui.GetWindowTextLength(hwnd):
             return
+        if app == "explorer" and win32gui.GetClassName(hwnd) not in ("CabinetWClass", "ExploreWClass"):
+            return
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             path = Path(psutil.Process(pid).exe())
@@ -103,7 +105,7 @@ def find_window(app, exe, *, unique=False):
 
     win32gui.EnumWindows(visit, None)
     if unique and len(windows) > 1:
-        raise Refused("Multiple windows found. Leave one Notepad window open.")
+        raise Refused("Multiple windows found. Leave one matching window open.")
     return windows[0] if windows else None
 
 
@@ -139,6 +141,33 @@ def execute(plan, valid):
     return perform(plan, valid).message
 
 
+def close_window(app, exe, label, valid):
+    """Request a normal window close once. Leave every save prompt to the user."""
+    import win32gui
+    import win32process
+    from agent_privacy import excluded
+
+    hwnd = find_window(app, exe, unique=True)
+    if not hwnd:
+        return Outcome(f"No matching {label} window found.")
+    identity = win32process.GetWindowThreadProcessId(hwnd)
+    if (not win32gui.IsWindowEnabled(hwnd) or win32gui.GetWindow(hwnd, 4)  # GW_OWNER
+            or win32gui.GetClassName(hwnd) == "#32770"
+            or excluded(label, exe.name, win32gui.GetWindowText(hwnd))):
+        raise Refused("Protected window or open dialog. Close it manually.")
+    if (not valid() or find_window(app, exe, unique=True) != hwnd
+            or win32process.GetWindowThreadProcessId(hwnd) != identity or not valid()):
+        return Outcome("Window changed or request cancelled.")
+    win32gui.PostMessage(hwnd, 0x0010, 0, 0)  # WM_CLOSE, never force termination
+    for _ in range(20):
+        if not win32gui.IsWindow(hwnd):
+            return Outcome(f"Closed the {label} window.", True)
+        if not valid():
+            break
+        sleep(.08)
+    return Outcome("Close requested. Check for a save prompt or an app still running.")
+
+
 def perform(plan, valid, retries=2):
     if type(plan) is not Plan:
         raise Refused(BLOCKED)
@@ -168,12 +197,14 @@ def perform(plan, valid, retries=2):
             exe = executable(app)
     except Refused:
         # User installs may be focused but never started from a writable path.
-        if plan.tool != "focus" or app != "code":
+        if plan.tool not in ("focus", "close") or app != "code":
             raise
         launchable = False
         exe = known("local") / "Programs/Microsoft VS Code/Code.exe"
     if not exe.is_absolute() or not exe.is_file():
         return Outcome("Application unavailable.")
+    if plan.tool == "close":
+        return close_window(app, exe, label, valid)
     if plan.tool in ("focus", "ensure"):
         for attempt in range(1 + retries):
             if attempt:

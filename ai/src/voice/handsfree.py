@@ -49,7 +49,7 @@ class Turn:
 # An imperative must start the utterance. Never extract an action from narration.
 DIRECT = re.compile(
     r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|pull up|fire up|start up|go to|take me to|search|"
-    r"calculate|look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
+    r"close|calculate|look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
     r"check|uncheck box|append|undo last draft edit|restore previous draft|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
 NEGATIVE = re.compile(
     r"\b(?:never|not|don't|dont|do not|no|instead|avoid|unless|if|cancel|actually|"
@@ -58,7 +58,7 @@ NEGATIVE = re.compile(
 DANGEROUS = {"click", "double click", "right click", "hold"}
 
 
-def addressed(raw, followup=False):
+def addressed(raw, followup=False, *, head=False):
     text = " ".join(correct(canonical(raw)).replace("’", "'").split()).strip().rstrip("!.?")
     if not text or len(text) > 300 or re.search(r"[!?;]|\.\s|[“”\"]", text):
         return ""
@@ -103,7 +103,7 @@ def addressed(raw, followup=False):
     command = interpret(body)
     if command:
         # Require explicit pointing language or an address for potentially destructive input.
-        if command in DANGEROUS and not (named or polite or re.search(r"\b(?:here|there|this|that|mouse button)\b", body, re.I)):
+        if command in DANGEROUS and not ((head and command == "hold") or named or polite or re.search(r"\b(?:here|there|this|that|mouse button)\b", body, re.I)):
             return ""
         if body.lower() in {"play", "pause", "resume", "drop it", "let go"} and not (followup or named or polite):
             return ""
@@ -149,7 +149,7 @@ class TurnFilter:
         self.last_end = -1
         self.reason = ""
 
-    def accept(self, result, start, end, followup=False, *, second=None):
+    def accept(self, result, start, end, followup=False, *, second=None, head=False):
         self.reason = "duration_or_overlap"
         m = result.metrics
         # A short "hi" may span only three 32 ms blocks. Never lower the
@@ -161,7 +161,7 @@ class TurnFilter:
             if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
                 self.reason = "late"
                 return None
-            text = addressed(result.transcript_raw, followup)
+            text = addressed(result.transcript_raw, followup, head=head)
         elif second is not None:
             original = retry_candidate(result, start, end, followup)
             other = second.metrics
@@ -176,12 +176,16 @@ class TurnFilter:
             self.reason = "late" if result.t_stt_complete_monotonic_ms-end > 2200 else "confidence"
             return None
         else:
-            text = addressed(result.transcript_raw, followup)
+            text = addressed(result.transcript_raw, followup, head=head)
         if not text or (end-start < 128 and not small_talk(text)):
             self.reason = "not_addressed" if not text else "too_short"
             return None
         command = interpret(text)
-        if command in DANGEROUS and (getattr(result, "native", False) or m.avg_logprob < -.5 or m.no_speech_prob >= .2):
+        # Native finals lack probability scores. A hold additionally needs an
+        # armed head session and an unmoved onset anchor on the camera thread.
+        native = getattr(result, "native", False)
+        if command in DANGEROUS and ((native and not (head and command == "hold"))
+                                     or (not native and (m.avg_logprob < -.5 or m.no_speech_prob >= .2))):
             self.reason = "pointer_confidence"
             return None
         identity = command or text.casefold()

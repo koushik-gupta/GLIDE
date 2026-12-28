@@ -1,0 +1,19 @@
+[package]
+name = "glide-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+glide-cursor = { path = "vendor/crates/glide-cursor" }
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+glide-voice = { path = "vendor/crates/glide-voice" }
+glide-core = { path = "vendor/crates/glide-core" }
+glide-uia = { path = "vendor/crates/glide-uia" }
+glide-agent = { path = "vendor/crates/glide-agent" }
+glide-providers = { path = "vendor/crates/glide-providers" }
+sha2 = "0.10"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

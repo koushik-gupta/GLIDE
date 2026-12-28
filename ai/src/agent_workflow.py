@@ -37,6 +37,8 @@ class Workflow:
             if type(step) is not Plan:
                 raise Refused(BLOCKED)
             step.validate()
+            if step.tool == "close" and len(self.steps) != 1:
+                raise Refused("Ask to close one application separately.")
             if step in self.steps[:i]:
                 raise Refused("Repeated action blocked. Ask for each action once.")
             if i < len(self.steps)-1 and step.tool not in ("open", "focus", "ensure"):
@@ -167,7 +169,7 @@ class NativePlan:
         self.progress = "Planning applications"
 
     def propose(self, request, limit):
-        from buadive import Worker
+        from glide_native import Worker
         from agent_policy import APPS
         import agent_requests
         if classify(request, limit) != "planner":

@@ -136,6 +136,17 @@ class Dialogue:
             self.text = self.welcome
             self.displayed = None
 
+    def _pointer(self, control, command, start, now):
+        control.command(command, start, now)
+        if command in ("hold", "release", "scroll up", "scroll down", "stop scrolling"):
+            self.text = control.message
+            if self.log:
+                self.log.emit("pointer_result", command=command, mode=control.mode,
+                              tracking=control.pointer.status, holding=bool(control.held_until),
+                              scrolling=bool(control.scroll_until), result=control.message)
+            return control.message in ("Holding", "Released", "Scrolling up", "Scrolling down", "Scrolling stopped")
+        return True
+
     def ambient(self, turn, control, media, now):
         """Only finalized local requests may enter the existing session and approval flow."""
         session = self._session(control)
@@ -159,7 +170,7 @@ class Dialogue:
                     self.speaker.say(self.text)
                 return True
             elif control.armed:
-                control.command(turn.command, turn.start, now)
+                return self._pointer(control, turn.command, turn.start, now)
             else:
                 control.message = "Mouse override · Ctrl+Shift+G resumes cursor"
                 return False
@@ -288,6 +299,11 @@ class Dialogue:
             self.pause_after_step = True
             self.activity = "Pausing after verification"
             return True
+        if action.pointer:
+            if (not self.live_voice or kind not in ("speech", "stream", "request")
+                    or not control.armed or control.mode != "head" or self.planning
+                    or action.pointer not in ("hold", "release", "scroll up", "scroll down", "stop scrolling")):
+                return False
         if action.local:
             # Never reinterpret model output, free dictation or a partial as an action.
             if (not self.live_voice or not self.runner or action.question
@@ -362,6 +378,9 @@ class Dialogue:
                 self.history, self.last_answer = history, answer
             self.text = ("Stopped. An operation already sent may still finish."
                          if was_running else "Stopped.")
+        if action.pointer:
+            self.record_input(action.pointer, "interrupt")
+            return self._pointer(control, action.pointer, action.start, now)
         if self.log:
             self.log.emit("interruption", kind=action.target[0], followup=bool(action.question))
         return True
@@ -554,7 +573,7 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool in ("uia", "workspace", "ensure", "project", "revision", "product"):
+        if task.tool in ("close", "uia", "workspace", "ensure", "project", "revision", "product"):
             self.activity = task.label
         elif task.tool == "answer":
             self.activity = "Checking Python" if task.target == "check" else "Saving answer"
@@ -618,7 +637,7 @@ class Dialogue:
                 return
         command = interpret(text)
         local = command in {"center", "calibrate", "head mode", "hand mode",
-                            "scroll up", "scroll down", "stop scrolling"}
+                            "release", "scroll up", "scroll down", "stop scrolling"}
         if control is not None and (local or (media is not None and command in MEDIA)):
             if not self.session or self.session != self._session(control):
                 self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
@@ -1032,7 +1051,7 @@ def run(args, link=None):
         runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
         stack.callback(runner.close)
         if getattr(args, "rust_uia", False):
-            from buadive import Desktop
+            from glide_native import Desktop
             runner.desktop = Desktop()
         runner.log = log
         if runner.browser:
@@ -1043,7 +1062,7 @@ def run(args, link=None):
         if args.hands_free and getattr(args, "watch_workspace", False):
             runner.watch = WorkspaceWatch(log=log)
             if runner.desktop:
-                from buadive import ControlWatch
+                from glide_native import ControlWatch
                 runner.controls = ControlWatch()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
@@ -1116,6 +1135,7 @@ def run(args, link=None):
                 if clock() > dialogue.hint_until or not control.assistant_active:
                     dialogue.hint = None
             if args.hands_free:
+                args.head_tracking = control.armed and control.mode == "head" and not control.voice_only
                 dialogue.ambient_ready = bool(not dialogue.mic_paused and control.assistant_active and not (
                     dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
                     or dialogue.running or dialogue.future or offline))
@@ -1221,7 +1241,7 @@ def run(args, link=None):
                     dialogue.record_input(data[0], "explicit")
                     dialogue.review(data[0], control, media)
                     event += 1
-                elif kind == "onset" and not (dialogue.waiting or dialogue.draft):
+                elif kind in ("onset", "head_onset") and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
                 elif kind == "result" and not dialogue.waiting:
                     _, start, _, decision = data
@@ -1327,7 +1347,7 @@ if __name__ == "__main__":
     parser.add_argument("--classic", action="store_true", help="Use the original OpenCV status window")
     parser.add_argument("--native", action="store_true",
                         help="Use Rust voice, UIA and app planning with live captions and cursor avoidance")
-    parser.add_argument("--rust-uia", action="store_true", help="Enable local BUADive Windows UI Automation")
+    parser.add_argument("--rust-uia", action="store_true", help="Enable local Windows UI Automation")
     languages.options(parser)
     parser.add_argument("--model")
     parser.add_argument("--vosk-model", type=Path)
@@ -1340,9 +1360,9 @@ if __name__ == "__main__":
             args.assistant = args.rust_uia = args.live_captions = args.avoid_cursor = True
             args.voice_backend = "rust"
         if args.rust_uia:
-            from buadive import EXE
+            from glide_native import EXE
             if not args.assistant or not EXE.is_file():
-                parser.error("--rust-uia requires --assistant and python tools/build_buadive.py")
+                parser.error("--rust-uia requires --assistant and python tools/build_native.py")
         languages.configure(args, parser, args.assistant and not (args.classic_voice or args.wake_word))
         if (args.headset or args.live_captions) and (not args.assistant or args.classic_voice or args.wake_word):
             parser.error("--headset and --live-captions require live hands-free --assistant")

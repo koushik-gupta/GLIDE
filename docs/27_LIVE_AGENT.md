@@ -37,7 +37,7 @@ Omit --browser to disable the relay. Add --voice-only to skip the webcam. For br
 
 ## Try the new features on Windows
 
-Reload **GLIDE Local Browser 1.2.0** in the extension manager after pulling these changes. The browser protocol now distinguishes background from foreground searches. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
+Reload **GLIDE Local Browser 1.3.0** in the extension manager after pulling these changes. The extension now handles plain searches and explicit new-tab requests. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
 
 ~~~powershell
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --live-captions --watch-workspace --avoid-cursor --engine build-windows\bin\Release\gestureflow_core.exe
@@ -49,7 +49,7 @@ Each new switch is optional. For a first test use headphones and harmless docume
 | --- | --- | --- |
 | --live-captions | Say “What is recursion?” and watch the folded logo. Try “Wait, explain it with an example instead” during the reply. | Short, filtered previews of selected local commands and ordinary questions. Fast phrases can finish before a preview appears. Caption filtering is heuristic. |
 | --watch-workspace | Move VS Code between displays while hands-free is active. Ask “What changed on my extended monitor?” | Samples recognized app, display, zone and focus locally about every 2 seconds at idle or 650 ms during activity plus sampling time. Each question still requests a fresh map. No pixel stream, cloud vision or generic screen reading. |
-| --browser | Keep typing in another app. Say “Open YouTube, search for a Python tutorial and play the first result.” | The extension creates inactive tabs in its paired browser window. It validates the result twice and checks playback. Browser throttling, ads, consent or autoplay can prevent success. It never switches to foreground automatically. For visible playback restart with --foreground-browser as well. |
+| --browser | Say “Search YouTube for piano lessons” twice, then add “in a new tab”. | GLIDE reuses an existing regular YouTube tab, preferring the paired window. If none exists, GLIDE creates one. Reuse replaces the current page. |
 | --avoid-cursor | Move onto the folded logo. Hold Ctrl while approaching to keep the logo still for a click or drag. | Opt-in for the floating Qt interface only. Keeps the logo within its current display and waits 1.5 seconds between moves. |
 
 **Local privacy settings**
@@ -83,7 +83,7 @@ Design references include [Freefall](https://github.com/walidboulanouar/freefall
 
 ## Live voice on Windows
 
-For optional Rust speech recognition, control inspection and verified UI actions, see the [BUADive setup and acceptance checks](../native/buadive/README.md).
+For optional Rust speech recognition, control inspection and verified UI actions, see the [GLIDE setup and acceptance checks](../native/runtime/README.md).
 
 Live voice is the default for hands-free `--assistant`. This Python update uses the existing engine, Silero, one local Whisper model and Windows speech. An existing working installation needs no new key or C++ rebuild. The first run can download Whisper.
 
@@ -107,7 +107,7 @@ Live voice is the default for hands-free `--assistant`. This Python update uses 
 
 Use `--feedback brief` for a short spoken summary or `--feedback silent` for text replies. The default is `--feedback conversation`. Omit `--live-captions` to hide preliminary words. Only the final transcript can launch an app or go to Groq. Preliminary words stay local and out of session logs. They can still be visible to others on screen. Use `--classic-voice` for final-only recognition with playback listening disabled. Adding `--barge-in` to classic mode enables the earlier limited interruption grammar.
 
-The design follows [BUADive’s voice implementation](https://github.com/AliSharjeell/BUADive/tree/fca26c6c54c5edee82b6a425a6e28b1ae357288e/crates/buadive-voice/src). GLIDE converts supported 44.1 or 48 kHz microphone input locally, falls back to 16 kHz, and periodically re-decodes the current utterance. It backs off on slow decodes. Partial results can shorten or extend a pause, quiet a reply or request a stop.
+GLIDE converts supported 44.1 or 48 kHz microphone input locally, falls back to 16 kHz, and periodically re-decodes the current utterance. It backs off on slow decodes. Partial results can shorten or extend a pause, quiet a reply or request a stop.
 
 ## Phase 10 voice setup
 
@@ -167,7 +167,7 @@ For diagnostics, compare speech_timing, first_text, model_end and playback_end. 
 
 ## Hands-free listening
 
-Try “Open Notepad and Calculator”, “Could you check system status?”, “Scroll down” or “Pause the video”. For a pointer click, use “Click here” or “Please click”. A bare “click” or “hold” is ignored. For 12 seconds after a handled request, GLIDE accepts short media follow-ups such as “pause” and waits slightly less for the end of a sentence. After an answer the 12 seconds start again when playback and its short echo guard finish. This window does not grant extra permissions.
+Try “Open Notepad and Calculator”, “Could you check system status?”, “Scroll down” or “Pause the video”. With head tracking armed, keep the pointer steady and say “Hold”. Wait for “Holding”, move your head and say “Release”. A drag ends after eight seconds or on tracking loss. Use “Scroll up”, “Scroll down” or “Stop scrolling”. Scrolling runs for up to three seconds and requires the button to be released. These controls also work during spoken answers in live mode. Native speech still blocks direct pointer clicks. If the mouse took over, press Ctrl+Shift+G to resume tracking. For 12 seconds after a handled request, GLIDE accepts short media follow-ups such as “pause” and waits slightly less for the end of a sentence. After an answer the 12 seconds start again when playback and its short echo guard finish. This window does not grant extra permissions.
 
 Try “Hi”, “What is recursion?”, “Give me an example”, “Make it simpler”, then “Would you mind opening Calculator?” Wait for the mint listening dot between turns. Press X in the focused panel to stop a long reply. Live mode listens for interruptions during playback and uses transcript matching to reject likely echoes. Headphones reduce the chance of hearing GLIDE’s own reply.
 
@@ -193,8 +193,9 @@ To test, ask “What is Python?”, wait for listening, say “Okay, now open No
 
 | Request | Result or safety check |
 | --- | --- |
-| Search YouTube for Python tutorials and play the first video | Opens a new results tab. Checks the first standard video card and its identity twice, opens a separate watch tab, verifies playback independently. A consent screen, ads, autoplay restrictions or changed layout may stop verification. |
+| Search YouTube for Python tutorials and play the first video | Reuses a YouTube tab when possible, checks the first standard result twice, opens it in place and checks playback. Add “in a new tab” to preserve existing pages. A consent screen, ads, autoplay restrictions or changed layout may stop verification. |
 | Click the first video | With YouTube home or search results active in the paired window, opens a verified standard video in a new foreground tab. Also try “play the second video” and “open the third one”. For two minutes a follow-up from the opened watch tab can reuse the original results document if it remains open and unchanged. No pointer injection. |
+| Close Calculator | Requests a normal close of a single matching window for a known or discovered app. Multiple matches, protected windows and dialogs stop the action. GLIDE never dismisses a save prompt or force-quits the process. |
 | Highlight the first video | On an active YouTube results page, outlines the first visible standard video card for 1.8 seconds. |
 | Read page headings | After Y, shows visible heading text from the HTTPS document granted at connection. Reconnect the extension to change the grant. Password, payment, one-time-code and modal indicators can block this read. |
 | Inspect Notepad | After Y, Windows UI Automation lists visible menus, buttons and tabs. |

@@ -60,7 +60,7 @@ def options(parser):
     parser.add_argument("--voice-backend", choices=("python", "rust"), default="python")
     parser.add_argument("--portaudio", action="store_true", help="Use PortAudio instead of the Rust default mic")
     parser.add_argument("--rust-model", choices=("cohere", "moonshine"), default="cohere")
-    parser.add_argument("--rust-vulkan", action="store_true", help="Request Vulkan for BUADive recognition")
+    parser.add_argument("--rust-vulkan", action="store_true", help="Request Vulkan for native recognition")
     parser.add_argument("--language", choices=("auto", "en", "hi", "bn"), default="en",
                         help="Use auto for mixed speech. Selects multilingual base unless --model is given.")
     parser.add_argument("--owner-only", action="store_true", help="Require an enrolled local voice match")
@@ -70,11 +70,11 @@ def options(parser):
 
 def configure(args, parser, live):
     if args.voice_backend == "rust":
-        from buadive import EXE, voice_installed
+        from glide_native import EXE, voice_installed
         if not live or args.language in ("hi", "bn") or args.model is not None:
             parser.error("Rust requires live voice. Use --rust-model. For forced Hindi/Bengali use Python.")
         if not EXE.is_file() or not voice_installed(args.rust_model):
-            parser.error("Build with python tools/build_buadive.py --install-voice " + args.rust_model)
+            parser.error("Build with python tools/build_native.py --install-voice " + args.rust_model)
     elif args.rust_vulkan:
         parser.error("--rust-vulkan requires --voice-backend rust")
     if not live and (args.owner_only or args.echo_cancel or args.addressed_only or args.language != "en"):

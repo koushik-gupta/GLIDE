@@ -73,10 +73,17 @@ class Plan:
     target: str
     query: str = ""
     app: App | None = None
+    new_tab: bool = False
 
     def validate(self):
         if any(type(x) is not str for x in (self.tool, self.target, self.query)):
             raise Refused(BLOCKED)
+        if type(self.new_tab) is not bool or (self.new_tab and not (
+                self.tool == "search" and self.target == "youtube" or
+                self.tool == "web" and self.target in ("youtube", "youtube2", "youtube3"))):
+            raise Refused(BLOCKED)
+        if self.tool == "close" and self.app is None and not self.query and self.target in APPS:
+            return
         if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
                 and all(c.isprintable() or c in "\n\t" for c in self.query)):
             return
@@ -128,7 +135,7 @@ class Plan:
             return
         if self.app is not None:
             if (type(self.app) is App and self.app.safe() and self.app.name == self.target
-                    and self.target not in APPS and self.tool in ("open", "focus") and not self.query):
+                    and self.target not in APPS and self.tool in ("open", "focus", "close") and not self.query):
                 return
             raise Refused(BLOCKED)
         if (self.tool == "apps" and not self.target
@@ -157,7 +164,7 @@ class Plan:
         if self.tool == "web":
             return (self.target in ("highlight", "select") or self.target in ("youtube", "youtube2", "youtube3")
                     and Plan("search", "youtube", self.query).automatic)
-        if self.tool in ("workspace", "ensure"):
+        if self.tool in ("workspace", "ensure", "close"):
             return True
         if self.tool == "product":
             return True
@@ -195,6 +202,8 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "close":
+            return "Close " + APPS.get(self.target, self.target)
         if self.tool == "product":
             return "Calculate locally"
         if self.tool == "project":
@@ -219,7 +228,7 @@ class Plan:
                 return "Save this answer as a new .txt in %LOCALAPPDATA%\\GLIDE\\Drafts?\n" + self.query
             return "Check the Python example locally"
         if self.tool == "web":
-            return {"outline": "Read visible headings of the connected HTTPS tab locally",
+            return ("In a new tab · " if self.new_tab else "") + {"outline": "Read visible headings of the connected HTTPS tab locally",
                     "select": "Play YouTube result " + self.query,
                     "highlight": "Highlight first YouTube video",
                     "youtube2": "Play second YouTube result for " + self.query,
@@ -243,7 +252,7 @@ class Plan:
                     "files": "Find files in " + self.target}[self.tool]
         if self.tool == "search":
             provider = "YouTube" if self.target == "youtube" else "Google"
-            return f"Search {provider} for “{self.query}”"
+            return f"Search {provider} for “{self.query}”" + (" in a new tab" if self.new_tab else "")
         if self.tool == "visit":
             return "Open " + self.url
         if self.tool == "folder":
@@ -280,10 +289,19 @@ def plan(request, catalog=()):
         return None
     text = normalize_request(request)
     if SENSITIVE.search(text) or re.search(
-            r"\b(?:do not|don't|never|unless|not)\b.*\b(?:open|launch|search|visit|switch)\b", text, re.I):
+            r"\b(?:do not|don't|never|unless|not)\b.*\b(?:open|close|launch|search|visit|switch)\b", text, re.I):
         raise Refused(BLOCKED)
 
     phrase = text.lower()
+    if phrase.startswith("close "):
+        name = re.sub(r"^(?:the |my )", "", phrase[6:])
+        if name.endswith((" window", " app", " application")):
+            name = name.rsplit(" ", 1)[0]
+        name = ALIASES.get(name, name)
+        task = app_plan("close", name, catalog)
+        if not task:
+            raise Refused("Say close followed by an exact app name, such as Close Notepad.")
+        return task
     if product(phrase):
         return Plan("product", "", phrase)
     if phrase in ("read the readme", "read project readme", "read the project readme", "read readme"):
@@ -359,13 +377,25 @@ def plan(request, catalog=()):
     match = re.fullmatch(r"check python syntax (?:for )?(.+)", text, re.I)
     if match:
         return Plan("syntax", "", match[1])
+    # Remove the tab directive only at the provider boundary or end of a search.
+    new_tab = False
+    if re.match(r"(?:(?:open|launch|go to) (?:you ?tube|yt)\b|search |find |look up |show me )", text, re.I):
+        text = re.sub(r"(?i)^(search (?:on )?|(?:open|launch|go to) )yt\b", r"\1YouTube", text)
+        text = re.sub(r"(?i) on yt(?=$| in (?:a )?new tab|,? (?:and|then) )", " on YouTube", text)
+        if re.search(r"(?i)\byou ?tube\b", text):
+            text = re.sub(r"(?i)^(search (?:on )?you ?tube) in (?:a )?new tab (.+)$",
+                          r"\1 \2 in a new tab", text)
+            text, count = re.subn(r"(?i)(?<=youtube) in (?:a )?new tab(?= for |,? (?:and )?search )|"
+                                  r"(?<=you tube) in (?:a )?new tab(?= for |,? (?:and )?search )|"
+                                  r",? in (?:a )?new tab(?=$|,? (?:and|then) (?:play|open|click) )", "", text)
+            new_tab = bool(count)
     ranked = re.fullmatch(
         r"(?:(?:open you ?tube,? (?:and )?)?search (?:on )?you ?tube (?:for )?(.+?)|"
-        r"open you ?tube,? (?:and )?search for (.+?)|search for (.+?) on you ?tube),? "
+        r"open you ?tube,? (?:and )?search for (.+?)|search (?:for )?(.+?) on you ?tube),? "
         r"(?:and then|and|then) (?:play|open|click(?: on)?) (?:the )?(first|1st|second|2nd|third|3rd) (?:video|result|one)", text, re.I)
     if ranked:
         suffix = {"first":"", "1st":"", "second":"2", "2nd":"2", "third":"3", "3rd":"3"}[ranked[4].lower()]
-        return Plan("web", "youtube"+suffix, ranked[1] or ranked[2] or ranked[3])
+        return Plan("web", "youtube"+suffix, ranked[1] or ranked[2] or ranked[3], new_tab=new_tab)
     if re.fullmatch(r"search (?:on )?(?:google|you ?tube)(?: for)?", text, re.I):
         raise Refused(UNKNOWN)
     if text.lower() in ("list apps", "list installed apps", "show installed apps"):
@@ -391,10 +421,10 @@ def plan(request, catalog=()):
     if not match:
         match = re.fullmatch(r"search (?:on )?(google|you ?tube) (?:for )?(.+)", text, re.I)
     if match:
-        return Plan("search", match[1].lower().replace(" ", ""), match[2])
+        return Plan("search", match[1].lower().replace(" ", ""), match[2], new_tab=new_tab)
     match = re.fullmatch(r"(?:search(?: for)?|find|look up|show me) (.+) on (google|you ?tube)", text, re.I)
     if match:
-        return Plan("search", match[2].lower().replace(" ", ""), match[1])
+        return Plan("search", match[2].lower().replace(" ", ""), match[1], new_tab=new_tab)
     match = re.fullmatch(r"(?:google(?: search)?|search(?: the web)? for|look up) (.+)", text, re.I)
     if match:
         return Plan("search", "google", match[1])

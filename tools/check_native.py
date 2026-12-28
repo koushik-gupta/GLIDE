@@ -7,7 +7,7 @@ from time import monotonic
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ai" / "src"))
 
-from buadive import EXE, Worker, voice_installed
+from glide_native import EXE, Worker, voice_installed
 
 
 def check_planner():
@@ -24,7 +24,7 @@ def check_planner():
 
 
 def check_desktop():
-    from buadive import foreground
+    from glide_native import foreground
     worker = Worker("desktop")
     try:
         hwnd, _ = foreground()
@@ -37,9 +37,9 @@ def check_desktop():
 
 def check_voice(model, vulkan):
     import numpy as np
-    from voice.recognition.buadive_stt import RustSpeech
+    from voice.recognition.glide_native_stt import RustSpeech
     if not voice_installed(model):
-        raise RuntimeError("Install the voice pack with python tools/build_buadive.py --install-voice " + model)
+        raise RuntimeError("Install the voice pack with python tools/build_native.py --install-voice " + model)
     decoder = RustSpeech(model, vulkan)
     try:
         for turn in range(2):
@@ -51,7 +51,7 @@ def check_voice(model, vulkan):
 
 
 def check_mic():
-    from voice.audio.buadive_mic import RustCapture
+    from voice.audio.glide_native_mic import RustCapture
     mic = RustCapture(start_stream=False)
     try:
         for _ in range(2):

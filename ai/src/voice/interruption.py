@@ -21,6 +21,7 @@ class Interruption:
     question: str = ""
     local: str = ""
     pause: bool = False
+    pointer: str = ""
 
 
 def echo(heard, spoken):
@@ -31,7 +32,7 @@ def echo(heard, spoken):
     return words(heard) in words(spoken)
 
 
-def recognize(result, start, end, target, spoken, *, live=False):
+def recognize(result, start, end, target, spoken, *, live=False, head=False):
     """Allow only a narrow, explicitly addressed subset of requests while busy."""
     metrics = result.metrics
     if not (128 <= end-start <= 5500 and 0 <= result.t_stt_complete_monotonic_ms-end <= (3000 if live else 2000)
@@ -44,6 +45,11 @@ def recognize(result, start, end, target, spoken, *, live=False):
         return None
     if echo(text, spoken) or echo(result.transcript_raw, spoken):
         return None
+    if live and head and target[0] in ("speech", "request", "stream"):
+        from .commands import interpret
+        command = interpret(re.sub(r"^(?:hey )?glide ", "", text))
+        if command in ("hold", "release", "scroll up", "scroll down", "stop scrolling") and not echo(command, spoken):
+            return Interruption(target, start, end, pointer=command)
     if live and target[0] == "tool" and re.fullmatch(r"(?:glide )?pause (?:the )?task", text):
         return Interruption(target, start, end, pause=True)
     if STOP.fullmatch(text):

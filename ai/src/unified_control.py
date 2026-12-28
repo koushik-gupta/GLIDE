@@ -143,6 +143,7 @@ class UnifiedControl:
                 self._tick(now)
 
     def _tick(self, now):
+        self.message = "Scrolling up" if self.direction > 0 else "Scrolling down"
         if not self.client.scroll(vertical=self.direction, source=f"voice-{self.epoch}", timeout=.35):
             self.scroll_until = 0
             self.message = "Wheel rejected - check native session"
@@ -174,6 +175,8 @@ class UnifiedControl:
         # Only the native keyboard gate may change the session state.
         if command not in POINTER_COMMANDS:
             return
+        if command in ("hold", "release", "scroll up", "scroll down", "stop scrolling"):
+            self.message = "Tracking changed - please repeat"
         calibrating = command == "calibrate"
         if not self.armed:
             if calibrating:
@@ -182,10 +185,16 @@ class UnifiedControl:
         anchor, self.anchor = self.anchor, None
         stationary, self.stationary = self.stationary, None
         if command == "release":
-            if self.held_until or self.hand.down:
+            if self.hand.down or (self.mode == "hand" and self.held_until):
                 self.reset(now)
+            elif self.held_until:
+                # A voice drag does not change head calibration.
+                self.release()
+                self.voice_since = now
+            self.message = "Released"
             return
         if command == "stop scrolling":
+            self.message = "Scrolling stopped"
             self.hand.stop_scroll()
             self.scroll_until = 0
             return
@@ -265,7 +274,10 @@ class UnifiedControl:
         button = MouseButton.RIGHT if command == "right click" else MouseButton.LEFT
         for _ in range(2 if command == "double click" else 1):
             if not self.client.set_button(button, True, source=f"hand-{self.epoch}", timeout=.35):
+                self.message = "Button rejected - check native session"
                 return
             self.held_until = now + 8000
-            if command != "hold":
+            if command == "hold":
+                self.message = "Holding"
+            else:
                 self.release()

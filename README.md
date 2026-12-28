@@ -77,7 +77,7 @@ $engine = ".\build-windows\bin\Release\gestureflow_core.exe"
 **Native session** · Install stable x64 MSVC Rust with rustup. Close GLIDE, build the helper and install one voice pack. The optional microphone check opens the device twice and discards the samples.
 
 ~~~powershell
-& $py tools/build_buadive.py --install-voice cohere
+& $py tools/build_native.py --install-voice cohere
 & $py tools/check_native.py --mic
 & $py tools/glide.py --enable-cursor --native --liquid --watch-workspace --engine $engine
 ~~~
@@ -91,6 +91,10 @@ The `--native` preset enables Rust voice, Windows UI Automation, streamed app pl
 
 | Say | What to look for |
 | --- | --- |
+| “Hold” → move your head → “Release” | With head tracking armed, keep still until **Holding** appears. GLIDE releases after eight seconds or if tracking is lost. |
+| “Scroll down” → “Scroll up” → “Stop scrolling” | Point at the area to scroll. Each direction runs for up to three seconds. |
+| “Close Notepad” | GLIDE requests a normal close for one matching window. You handle any save prompt. |
+| “Search YouTube for jazz” | With the extension connected, GLIDE reuses a regular YouTube tab. Add “in a new tab” to keep the current page. |
 | “Center” or “Calibrate” | The pointer returns to the current monitor's center. Hold still during calibration. |
 | “Explain recursion” → “Glide stop” → “Continue explaining” | With a model configured, GLIDE can resume a recent answer or restart the interrupted question within the same session. The bookmark lasts up to two minutes. |
 | “Open Notepad then list controls” | The native worker checks the foreground application before reading its controls. |
@@ -190,6 +194,8 @@ sequenceDiagram
 & $py tools/glide.py --enable-cursor --native --liquid --browser --watch-workspace --engine $engine
 ~~~
 
+**Tab choice** · GLIDE prefers the selected YouTube tab in the paired window, then another matching tab in that window, then other normal windows in the same browser profile. Reusing a tab replaces the page, including a playing video. A combined search and play request stays in the search tab. Without the extension, the default browser handles plain searches and decides where to open them.
+
 **ON** means the native messaging port opened. Page permissions, consent dialogs, ads and autoplay restrictions can still affect results. Reload the extension after browser code updates. Register again if its ID or build location changes.
 
 </details>
@@ -230,16 +236,16 @@ To enable the bundled read-only MCP project tools, set `$env:GLIDE_PROJECT = (Ge
 | --- | --- |
 | Session orchestration | [Desktop launcher](tools/glide.py) · [Task policy](ai/src/agent_policy.py) · [Workflows](ai/src/agent_workflow.py) |
 | Speech and interface | [Voice pipeline](ai/src/voice/) · [Floating UI](ai/src/island/) · [Manta renderer](ai/src/island/art.py) |
-| Native components | [C++ engine](core/) · [Rust integration](native/buadive/) · [Build and acceptance checks](native/buadive/README.md) |
+| Native components | [C++ engine](core/) · [Rust integration](native/runtime/) · [Build and acceptance checks](native/runtime/README.md) |
 | Local tools | [MCP client](ai/src/agent_mcp.py) · [MCP server](ai/src/agent_server.py) · [Browser extension](browser/) |
 | Guides | [Documentation index](docs/00_INDEX.md) · [Live assistant guide](docs/27_LIVE_AGENT.md) · [UI guide](docs/25_GLIDE_ISLAND.md) |
 
 Run the focused Python tests from the repository root. The browser fixtures use Node.js.
 
 ~~~powershell
-& $py -m pytest -q ai/tests/test_buadive.py ai/tests/test_native_workflows.py ai/tests/test_phase10.py
+& $py -m pytest -q ai/tests/test_glide_native.py ai/tests/test_native_workflows.py ai/tests/test_phase10.py
 node browser/test_observe.js
 node browser/test_worker.js
 ~~~
 
-**Source credits** · GLIDE includes selected [BUADive](https://github.com/AliSharjeell/BUADive) Rust components and bundled Inter fonts. See the [third-party notices](native/buadive/vendor/NOTICE.md) for provenance and licensing details. The animated header uses GLIDE's own manta renderer.
+**Source credits** · GLIDE includes adapted Rust components by Ali Sharjeel and bundled Inter fonts. See the [third-party notices](native/runtime/vendor/NOTICE.md) for provenance and licensing details. The animated header uses GLIDE's own manta renderer.

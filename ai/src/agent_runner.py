@@ -134,10 +134,10 @@ class Runner:
                 raise Refused("Use --watch-workspace with --rust-uia and ask about the active window separately.")
             if not step.automatic and len(workflow.steps) != 1:
                 raise Refused("Request the control change separately in its foreground window.")
-            from buadive import foreground
+            from glide_native import foreground
             bound = None if index else foreground()
             if index:
-                from buadive import PROCESSES
+                from glide_native import PROCESSES
                 previous = workflow.steps[index-1]
                 if previous.app or previous.target not in PROCESSES:
                     raise Refused("Inspect this application separately once it is in front.")
@@ -190,7 +190,7 @@ class Runner:
                             outcome = self.desktop.run(step, active, bound, ident, index, session[0])
                     finally:
                         self.progress = ""
-                elif step.tool == "web":
+                elif step.tool == "web" or (self.browser and step.tool == "search" and step.target == "youtube"):
                     if not self.browser:
                         raise Refused(CONNECT)
                     def progress(label):
