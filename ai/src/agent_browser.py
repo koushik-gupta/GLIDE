@@ -16,6 +16,16 @@ CONNECT = "Start with --browser and click the GLIDE extension in Edge or Chrome.
 STALE = "Tab, document or target unavailable. Stopped without retrying the action."
 
 
+HINTS = {
+    "focus": "Bring the paired YouTube tab to the front and retry.",
+    "protected": "Check for a dialog or a protected field on the page.",
+    "missing": "No matching video yet. Check that YouTube has loaded enough regular videos.",
+    "covered": "Scroll the requested video into view and close any overlay.",
+    "page": "Open YouTube home or a search results page in the paired browser.",
+    "unstable": "The result moved. Wait for YouTube to finish loading.",
+}
+
+
 class Browser:
     def __init__(self, folder):
         import win32pipe
@@ -182,7 +192,10 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
                 log.emit("browser_failure", op=op, reason=type(exc).__name__)
             raise
         if log:
-            log.emit("browser_roundtrip", op=op, transport_ms=round((monotonic()-started)*1000))
+            reason = response.get("reason")
+            log.emit("browser_roundtrip", op=op, transport_ms=round((monotonic()-started)*1000),
+                     status=reason if isinstance(reason, str) and reason in HINTS else
+                     "waiting" if response.get("wait") else "reply")
         if not valid():
             raise Refused("Cancelled.")
         return response
@@ -199,8 +212,9 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
                            else "No match among the visible headings sampled.", True)
         return Outcome("Page headings · " + summary, True)
     if step.target == "highlight":
-        if not ask("highlight").get("video"):
-            raise Refused(STALE)
+        reply = ask("highlight")
+        if not reply.get("video"):
+            raise Refused(HINTS.get(reply.get("reason"), STALE))
         return Outcome("Highlighted the first visible YouTube result.", True)
     if step.target == "select":
         step.validate()
@@ -219,10 +233,11 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
         progress("Checking the selected video")
     for _ in range(24):
         sleep(.24)
-        if ask("candidate").get("ok") is True:
+        candidate = ask("candidate")
+        if candidate.get("ok") is True:
             break
     else:
-        return Outcome("No stable YouTube result. Check the tab for a consent prompt.")
+        return Outcome(HINTS.get(candidate.get("reason"), "No stable YouTube result. Check the tab for a consent prompt."))
     if progress:
         progress("Rechecking video and opening it")
     if ask("commit").get("ok") is not True:

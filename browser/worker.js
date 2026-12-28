@@ -83,11 +83,11 @@ chrome.action.onClicked.addListener(tab => {
       const expected = outline ? "" : m.op === "highlight" ? u.searchParams.get("search_query") :
         m.op === "playing" ? current.video : current.query;
       const [snapshot] = await chrome.scripting.executeScript({
-        target:{tabId:tab.id},func:observe,args:[m.op,expected,background,owned ? current.rank || 1 : 1]});
+        target:{tabId:tab.id},func:observe,args:[m.op,expected,background,owned ? current.rank || 1 : 1,true]});
       if (outline && grant?.doc !== snapshot.documentId) throw Error();
       const result = snapshot.result;
       if (!valid(current)) throw Error();
-      if (!result) { reply({wait:true}); return; }
+      if (!result || result.wait) { reply(result || {wait:true}); return; }
       if (!owned || m.op === "playing") {reply(result); return;}
       if (!/^[\w-]{11}$/.test(result.video) || !result.title || current.video) throw Error();
       if (m.op === "candidate") {

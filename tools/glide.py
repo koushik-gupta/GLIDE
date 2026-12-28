@@ -150,6 +150,14 @@ class Dialogue:
         if turn.command:
             if turn.command in MEDIA:
                 control.message = media.submit(turn.command, control, turn.start, now)
+            elif turn.command == "calibrate" and not control.armed:
+                self.text = ("Calibration needs a camera. Restart with a webcam and without --voice-only."
+                             if getattr(control, "voice_only", False) is True else
+                             "Tracking is paused. Press Ctrl+Shift+G to resume, then say calibrate.")
+                self.record_reply("local")
+                if self.speaker:
+                    self.speaker.say(self.text)
+                return True
             elif control.armed:
                 control.command(turn.command, turn.start, now)
             else:
@@ -160,13 +168,10 @@ class Dialogue:
         if not self._authorized(control, session):
             self.session = None
             return False
-        previous = self.text
         self.follow_session = None
         self.review(turn.text, control, media)
         if self.task or self.draft or self.future or self.follow_session:
             return True
-        if self.text.startswith(("No exact match", "I couldn't match", "Request blocked")):
-            self.text = previous
         return False
 
     def refresh_followup(self, args, control, now):
@@ -236,6 +241,10 @@ class Dialogue:
             self.stream.silenced = True
         if self.log:
             self.log.emit("speech_cut", kind=target[0])
+        if target[0] == "speech":
+            bookmark = self._bookmark(self._session(control), now)
+            if bookmark and bookmark[5]:
+                self.saved_answer = bookmark
         self.speaker.cancel.set()
         # The final transcript may arrive after SAPI has stopped. Bind this
         # exception to the precise utterance, reply generation and session.
@@ -545,7 +554,7 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool in ("uia", "workspace", "ensure", "project", "revision"):
+        if task.tool in ("uia", "workspace", "ensure", "project", "revision", "product"):
             self.activity = task.label
         elif task.tool == "answer":
             self.activity = "Checking Python" if task.target == "check" else "Saving answer"
@@ -664,8 +673,12 @@ class Dialogue:
                 catalog = self.runner.catalog if isinstance(self.runner, Runner) else ()
                 task = classify(text, self.limit, catalog)
             except Refused as exc:
+                self.follow_session = self.session
                 self.session = None
                 self.text = str(exc)
+                self.record_reply("local")
+                if self.speaker:
+                    self.speaker.say(self.text)
                 return
             if isinstance(task, Workflow):
                 self._stage(task, clock())

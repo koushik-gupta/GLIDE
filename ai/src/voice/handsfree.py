@@ -49,7 +49,7 @@ class Turn:
 # An imperative must start the utterance. Never extract an action from narration.
 DIRECT = re.compile(
     r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|pull up|fire up|start up|go to|take me to|search|"
-    r"look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
+    r"calculate|look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
     r"check|uncheck box|append|undo last draft edit|restore previous draft|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
 NEGATIVE = re.compile(
     r"\b(?:never|not|don't|dont|do not|no|instead|avoid|unless|if|cancel|actually|"
@@ -110,6 +110,9 @@ def addressed(raw, followup=False):
         return body
     if re.fullmatch(r"(?:open|start|show me|check|look up|read|watch|write|search|save|find)(?: it| that| this)?", body, re.I):
         return ""
+    from agent_policy import product
+    if product(body.lower()):
+        return body
     if DIRECT.match(body):
         return body
     # Delivery and sensitive-content checks are separate from addressee detection.

@@ -211,6 +211,9 @@ class Runner:
                     outcome = agent_local.check_answer(step.query)
                 elif step.tool in ("draft", "answer", "revision"):
                     outcome = self.save(step, draft_session, check)
+                elif step.tool == "product":
+                    from agent_policy import product
+                    outcome = Outcome(product(step.query), True)
                 elif step.tool == "syntax":
                     outcome = agent_local.syntax(step.query)
                 elif step.tool in ("refresh", "status", "files", "apps", "workspace", "project"):

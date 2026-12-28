@@ -72,6 +72,9 @@ def classify(request, limit, catalog=()):
     if not text.isprintable() or len(text) > 4000 or SENSITIVE.search(text):
         raise Refused(BLOCKED)
     text = " ".join(text.split())
+    calculation = re.fullmatch(r"(?:open|launch) (?:the )?calculator,? (?:and then|and|then) (calculate .+)", normalize_request(text), re.I)
+    if calculation:
+        return Workflow((Plan("open", "calculator"), Plan("product", "", calculation[1].lower()))).check(limit)
     # Whisper returns sentence punctuation, including commas before "and".
     # Match both names exactly before allowing either app to open.
     pair = re.fullmatch(

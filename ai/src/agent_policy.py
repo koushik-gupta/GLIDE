@@ -11,7 +11,7 @@ APPS = {"browser": "default browser", "edge": "Microsoft Edge", "chrome": "Chrom
         "explorer": "File Explorer", "code": "VS Code"}
 FOLDERS = {"downloads": "Downloads", "documents": "Documents", "pictures": "Pictures",
            "desktop": "Desktop", "music": "Music", "videos": "Videos"}
-SITES = {"linkedin": "https://www.linkedin.com/", "reddit": "https://www.reddit.com/",
+SITES = {"whatsapp web": "https://web.whatsapp.com/", "linkedin": "https://www.linkedin.com/", "reddit": "https://www.reddit.com/",
          "gmail": "https://mail.google.com/", "chatgpt": "https://chatgpt.com/",
          "google drive": "https://drive.google.com/", "google maps": "https://maps.google.com/",
          "leetcode": "https://leetcode.com/",
@@ -79,6 +79,8 @@ class Plan:
             raise Refused(BLOCKED)
         if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
                 and all(c.isprintable() or c in "\n\t" for c in self.query)):
+            return
+        if self.tool == "product" and self.app is None and not self.target and product(self.query):
             return
         if self.tool == "project" and self.app is None and not self.query and self.target in ("readme", "files"):
             return
@@ -157,6 +159,8 @@ class Plan:
                     and Plan("search", "youtube", self.query).automatic)
         if self.tool in ("workspace", "ensure"):
             return True
+        if self.tool == "product":
+            return True
         if self.tool == "syntax" or self.tool == "answer" and self.target == "check":
             return True
         if self.app:
@@ -191,6 +195,8 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "product":
+            return "Calculate locally"
         if self.tool == "project":
             return "Read local project README" if self.target == "readme" else "List project files"
         if self.tool == "revision":
@@ -245,6 +251,18 @@ class Plan:
         return ("Switch to " if self.tool == "focus" else "Open ") + APPS[self.target]
 
 
+NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+
+
+def product(text):
+    """Indian English uses 'into' for multiplication. Only parse a whole two-factor request."""
+    match = re.fullmatch(r"(?:(?:calculate|do|what is|what's) )?([a-z]+|[0-9]{1,6}) (?:into|times|multiplied by|x|×|\*) ([a-z]+|[0-9]{1,6})", text)
+    if not match or any(not n.isdigit() and n not in NUMBERS for n in match.groups()):
+        return None
+    a, b = (int(n) if n.isdigit() else NUMBERS.index(n) for n in match.groups())
+    return f"{a} times {b} is {a*b}."
+
+
 def normalize_request(request):
     """Strip speech punctuation and polite wrappers before matching tool syntax."""
     text = unicodedata.normalize("NFKC", request).replace("’", "'").strip()
@@ -266,6 +284,8 @@ def plan(request, catalog=()):
         raise Refused(BLOCKED)
 
     phrase = text.lower()
+    if product(phrase):
+        return Plan("product", "", phrase)
     if phrase in ("read the readme", "read project readme", "read the project readme", "read readme"):
         return Plan("project", "readme")
     if phrase in ("list project files", "show me the project files"):
@@ -300,7 +320,7 @@ def plan(request, catalog=()):
     result = re.fullmatch(r"(?:click(?: on)?|play|open) (?:the )?(first|second|third|1st|2nd|3rd) (?:youtube )?(?:video|result|one)(?: on youtube)?", phrase)
     if result:
         return Plan("web", "select", dict(first="1", second="2", third="3").get(result[1], result[1][0]))
-    if re.fullmatch(r"(?:(?:check|show me) )?(?:what(?: is|'s) on (?:my |the )?(?:screen|desktop)|what (?:apps|windows) are open|"
+    if re.fullmatch(r"(?:(?:check|show me|tell me) )?(?:what(?: is|'s) on (?:my |the )?(?:screen|desktop)|what (?:apps|windows) are open|"
                     r"(?:list|show|show me) (?:the |my )?(?:open|visible) (?:windows|apps)|inspect (?:my |the )?screen)", phrase):
         return Plan("workspace", "overview")
     display = re.fullmatch(r"what(?: is|'s) on (?:my |the )?(primary|main|second|secondary|external) (?:display|screen|monitor)", phrase)
@@ -406,6 +426,8 @@ def plan(request, catalog=()):
         if app:
             return app
     if verb in ("launch", "open", "start", "open up") and re.fullmatch(r"[a-z0-9 ]{1,48}", name):
+        if name in ("whatsapp", "whats app"):
+            raise Refused("WhatsApp isn’t in the app list. Say Refresh apps or Open WhatsApp Web.")
         raise Refused("No exact match. Try List apps or Refresh apps.")
     if verb == "show me" and not name.endswith(" folder"):
         return None

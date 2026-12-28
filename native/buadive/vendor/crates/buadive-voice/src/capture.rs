@@ -1150,6 +1150,8 @@ pub fn glide_microphone(mut emit: impl FnMut(&[f32]) -> Result<()>) -> Result<()
     let (tx, rx) = mpsc::sync_channel(4);
     let stream = build_resampled_input_stream(&device, &config, format, tx)?;
     stream.play()?;
+    // Windows can take longer to deliver the first packet after device startup.
+    emit(&rx.recv_timeout(Duration::from_secs(5))?)?;
     loop {
         let packet = rx.recv_timeout(Duration::from_millis(1500))?;
         emit(&packet)?;

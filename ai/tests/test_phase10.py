@@ -412,3 +412,41 @@ def test_stop_midstream_then_resume_explanation(monkeypatch):
     d.review(addressed("Now continue explaining"), c)
     assert d.pool.submit.call_args.args == (streaming.answer, "Explain recursion")
     assert d.pool.submit.call_count == 2
+
+
+def test_resume_after_speech_cut_and_missing_app(monkeypatch):
+    d, c = session(monkeypatch)
+    d.history = (("What is Python", "First. Second."),)
+    d.last_answer = (d.session, 9000, "First. Second.")
+    d.quiet_reply(d.interruption_target(c), 100, c, 1200)
+    d.review("Open WhatsApp", c)
+    assert "WhatsApp Web" in d.text
+    d.session = (1, "head")
+    d.review("continue explaining", c)
+    d.speaker.append_stream.assert_called_once_with("Second.")
+    d.pool.submit.assert_not_called()
+
+
+def test_session_local_routes():
+    from agent_policy import product, Refused
+    for phrase in ("Do two into four.", "Open Calculator and calculate 2 into 4."):
+        flow = classify(addressed(phrase), 5)
+        assert flow.steps[-1].tool == "product"
+        assert product(flow.steps[-1].query) == "2 times 4 is 8."
+    assert flow.steps[0].target == "calculator"
+    with pytest.raises(Refused):
+        classify("Open Calculator and calculate 2 into 4 and open Chrome", 5)
+    assert classify(addressed("Tell me what's on the screen."), 5).steps[0].tool == "workspace"
+    assert classify(addressed("Open WhatsApp Web."), 5).steps[0].target == "whatsapp web"
+
+
+@pytest.mark.parametrize("camera_off, hint", [(False, "Ctrl+Shift+G"), (True, "camera")])
+def test_paused_calibration_feedback(monkeypatch, camera_off, hint):
+    d, c = session(monkeypatch)
+    c.voice_only = camera_off
+    d.ambient_ready = True
+    d.speaker.muted.return_value = False
+    turn = NS(text="Calibrate", command="calibrate", start=100, end=1100)
+    assert d.ambient(turn, c, None, 1500)
+    assert hint in d.text
+    c.command.assert_not_called()
