@@ -35,7 +35,8 @@ def recognize(result, start, end, target, spoken, *, live=False):
     """Allow only a narrow, explicitly addressed subset of requests while busy."""
     metrics = result.metrics
     if not (128 <= end-start <= 5500 and 0 <= result.t_stt_complete_monotonic_ms-end <= (3000 if live else 2000)
-            and -.5 <= metrics.avg_logprob <= 0 and 0 <= metrics.no_speech_prob < .2):
+            and (getattr(result, "native", False) or
+                 (-.5 <= metrics.avg_logprob <= 0 and 0 <= metrics.no_speech_prob < .2))):
         return None
     raw = canonical(result.transcript_raw) if live else result.transcript_raw
     text = " ".join(raw.lower().replace(",", " ").split()).rstrip(".!?")

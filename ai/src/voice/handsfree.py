@@ -50,7 +50,7 @@ class Turn:
 DIRECT = re.compile(
     r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|pull up|fire up|start up|go to|take me to|search|"
     r"look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|"
-    r"check|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
+    r"check|uncheck box|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
 NEGATIVE = re.compile(
     r"\b(?:never|not|don't|dont|do not|no|instead|avoid|unless|if|cancel|actually|"
     r"said|saying that|told|asked|asking|he says|she says|you should|subscribe|"
@@ -122,6 +122,8 @@ def addressed(raw, followup=False):
 
 def retry_candidate(result, start, end, followup):
     """A second local pass is only for plausible addressed non-action turns."""
+    if getattr(result, "native", False):
+        return ""
     m = result.metrics
     if not (128 <= end-start <= 7600 and 0 <= result.t_stt_complete_monotonic_ms-end <= 1300
             and .4 <= m.no_speech_prob <= .65 and -.45 <= m.avg_logprob <= 0):
@@ -150,7 +152,12 @@ class TurnFilter:
         if start < self.last_end or not 96 <= end-start <= self.max_duration:
             return None
         self.last_end = end
-        if second is not None:
+        if getattr(result, "native", False):
+            if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
+                self.reason = "late"
+                return None
+            text = addressed(result.transcript_raw, followup)
+        elif second is not None:
             original = retry_candidate(result, start, end, followup)
             other = second.metrics
             if not (original and addressed(second.transcript_raw, followup).casefold() == original.casefold()
@@ -169,7 +176,7 @@ class TurnFilter:
             self.reason = "not_addressed" if not text else "too_short"
             return None
         command = interpret(text)
-        if command in DANGEROUS and (m.avg_logprob < -.5 or m.no_speech_prob >= .2):
+        if command in DANGEROUS and (getattr(result, "native", False) or m.avg_logprob < -.5 or m.no_speech_prob >= .2):
             self.reason = "pointer_confidence"
             return None
         identity = command or text.casefold()

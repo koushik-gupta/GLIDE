@@ -27,7 +27,8 @@ def live_test(args):
     args.ambient_enabled.set()
     stop, events = Event(), Queue(maxsize=64)
     thread = Thread(target=listen, args=(args, stop, events), daemon=True)
-    print("Live mic check · No actions or cloud requests. Ctrl+C to exit. First use may download Whisper.")
+    print("Recognition backend", getattr(args, "voice_backend", "python"))
+    print("Live mic check · No actions or cloud requests. Ctrl+C to exit.")
     thread.start()
     try:
         while thread.is_alive() or not events.empty():
@@ -87,7 +88,7 @@ def main():
         return
     if args.live:
         if args.engine != "whisper":
-            parser.error("--live uses the hands-free Whisper recognizer")
+            parser.error("Use --voice-backend with --live. The --engine comparison is a separate lab.")
         return live_test(args)
     args.engines = ("vosk", "whisper") if args.engine == "compare" else (args.engine,)
 

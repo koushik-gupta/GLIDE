@@ -10,7 +10,7 @@ from voice.intent import _unique
 
 SEPARATOR = re.compile(
     r"(?:,? (?:and then|then|and)|,) (?=(?:please )?(?:open|start|launch|focus|switch to|"
-    r"visit|go to|search|look up|find|bring up|show me|list open|check system|inspect screen|where is|get)\b)", re.I)
+    r"visit|go to|search|look up|find|bring up|show me|list (?:open|(?:visible )?controls|(?:browser )?tabs)|check system|inspect screen|where is|get)\b)", re.I)
 NEGATED = re.compile(r"\b(?:do not|don't|never|not|unless|except|if|instead|or|without|avoid)\b", re.I)
 PLANNER = re.compile(r"^(?:(?:hey glide|please|can you|could you),? )*(?:set up|prepare|"
                      r"organize|plan a workflow|arrange|i need|i want)\b", re.I)

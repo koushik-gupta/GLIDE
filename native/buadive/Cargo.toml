@@ -1,0 +1,18 @@
+[package]
+name = "glide-buadive"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+buadive-voice = { path = "upstream/crates/buadive-voice" }
+buadive-core = { path = "upstream/crates/buadive-core" }
+buadive-uia = { path = "upstream/crates/buadive-uia" }
+buadive-agent = { path = "upstream/crates/buadive-agent" }
+buadive-providers = { path = "upstream/crates/buadive-providers" }
+sha2 = "0.10"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

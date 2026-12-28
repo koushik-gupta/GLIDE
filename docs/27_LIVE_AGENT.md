@@ -83,6 +83,8 @@ Design references include [Freefall](https://github.com/walidboulanouar/freefall
 
 ## Live voice on Windows
 
+For optional Rust speech recognition, control inspection and verified UI actions, see the [BUADive setup and acceptance checks](../native/buadive/README.md).
+
 Live voice is the default for hands-free `--assistant`. This Python update uses the existing engine, Silero, one local Whisper model and Windows speech. An existing working installation needs no new key or C++ rebuild. The first run can download Whisper.
 
 **Check the microphone first** in PowerShell from the project root. Speak a few harmless phrases and watch for the final transcript and delay. This test shows selected previews and accepted turns in the terminal. It runs without desktop actions, session logging, spoken replies or cloud chat. Press Ctrl+C to exit. If needed, run with `--list-devices` and pass `--device N` with the input number.

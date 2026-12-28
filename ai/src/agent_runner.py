@@ -1,6 +1,7 @@
 """Single flight. No waiting backlog, automatic retries or shell fallback."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread
+from uuid import uuid4
 from time import monotonic, perf_counter
 
 from agent_policy import Refused
@@ -15,6 +16,8 @@ from glide_assistant import metric, routing
 
 class Runner:
     def __init__(self, folder=None, browser=False):
+        self.desktop = None
+        self.native_run = None
         self.folder = folder
         self.log = None
         self.finished = None
@@ -92,6 +95,23 @@ class Runner:
         return Outcome(message + (" (Partial scan)" if limited else ""), True)
 
     def prepare(self, workflow):
+        self.native_run = None
+        for index, step in enumerate(workflow.steps):
+            if step.tool != "uia":
+                continue
+            if not self.desktop:
+                raise Refused("Start GLIDE with --rust-uia for local control and tab inspection.")
+            if not step.automatic and len(workflow.steps) != 1:
+                raise Refused("Request the control change separately in its foreground window.")
+            from buadive import foreground
+            bound = None if index else foreground()
+            if index:
+                from buadive import PROCESSES
+                previous = workflow.steps[index-1]
+                if previous.app or previous.target not in PROCESSES:
+                    raise Refused("Inspect this application separately once it is in front.")
+                bound = PROCESSES[previous.target]
+            self.native_run = (bound, uuid4().hex, index, self.workspace_session)
         self.target = None
         if any(step.tool == "web" for step in workflow.steps) and not self.browser:
             raise Refused(CONNECT)
@@ -110,7 +130,8 @@ class Runner:
         target, self.target = self.target, None
         self.preview = None
         self.progress = ""
-        self.deadline = deadline = monotonic() + {"refresh": 14, "web": 22, "observe": 14 if plan.target == "watch" else 8}.get(plan.tool, 4)
+        native_run = self.native_run
+        self.deadline = deadline = monotonic() + {"uia": 14, "refresh": 14, "web": 22, "observe": 14 if plan.target == "watch" else 8}.get(plan.tool, 4)
 
         def valid():
             return (not token.is_set() and monotonic() < deadline and authorized()
@@ -123,7 +144,14 @@ class Runner:
             started = perf_counter()
             verified = False
             try:
-                if step.tool == "web":
+                if step.tool == "uia":
+                    if not self.desktop or not native_run or not native_run[3]:
+                        raise Refused("UI Automation was not prepared.")
+                    bound, ident, index, session = native_run
+                    def active():
+                        return self.workspace_session == session and check()
+                    outcome = self.desktop.run(step, active, bound, ident, index, session[0])
+                elif step.tool == "web":
                     if not self.browser:
                         raise Refused(CONNECT)
                     def progress(label):
@@ -193,6 +221,8 @@ class Runner:
         if self.watch:
             self.watch.close()
         self.mcp.close()
+        if self.desktop:
+            self.pool.submit(self.desktop.close)
         if self.browser:
             self.pool.submit(self.browser.close)
         self.pool.shutdown(wait=False)

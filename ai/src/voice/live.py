@@ -29,6 +29,7 @@ class LivePreview:
         self.pool, self.provider, self.send = pool, provider, send
         self.log, self.captions, self.headset = log, captions, headset
         self.decode = provider.transcribe if provider else None
+        self.incremental = False
         self.job = None
         self.cooldown = 0
         self.reset()
@@ -71,7 +72,7 @@ class LivePreview:
         wave = segment.partial_audio()
         self.key, self.target, self.sampled = segment.active_utterance_id, target, now
         self.submitted = monotonic()
-        self.job = self.pool.submit(self.decode, wave, round(wave.size/16))
+        self.job = self.pool.submit(self.decode, wave, round(wave.size/16), *((self.key,) if self.incremental else ()))
 
     def cut_speech(self, target):
         if not self.cut:
@@ -80,7 +81,7 @@ class LivePreview:
 
     def apply(self, result, cfg, end, target, spoken):
         m = result.metrics
-        if not (-.65 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .32):
+        if not getattr(result, "native", False) and not (-.65 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .32):
             return
         text = " ".join(correct(result.transcript_raw).split()).rstrip(" .!?,")
         if not text or text == self.last or len(text) > 300 or echo(text, spoken):

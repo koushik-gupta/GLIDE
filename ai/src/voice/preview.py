@@ -113,6 +113,7 @@ def _listen_once(args, stop, events, recovering=False):
     request = getattr(args, "question", None)
     ambient = desktop and request is not None and getattr(args, "hands_free", False)
     live = ambient and getattr(args, "live_voice", False)
+    native = live and getattr(args, "voice_backend", "python") == "rust"
     owner = getattr(args, "owner", None)
     if getattr(args, "owner_only", False) and not owner:
         raise RuntimeError("Voice profile unavailable")
@@ -159,15 +160,19 @@ def _listen_once(args, stop, events, recovering=False):
         if request is not None:
             # A single unrestricted recognizer avoids a second resident model and
             # prevents a small command grammar from forcing conversation into clicks.
-            whisper = (FasterWhisperSttProvider(SttConfig(
-                model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True,
-                language=None if language == "auto" else language))
-                if ambient else None)
+            if native:
+                from .recognition.buadive_stt import RustSpeech
+                whisper = RustSpeech(args.rust_model, args.rust_vulkan)
+            else:
+                whisper = (FasterWhisperSttProvider(SttConfig(
+                    model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True,
+                    language=None if language == "auto" else language)) if ambient else None)
 
-            def filtered(wave, duration):
+            def filtered(wave, duration, turn=None, final=False):
                 if owner and not owner.matches(wave):
                     return None
-                result = whisper.transcribe(wave, duration)
+                result = (whisper.transcribe(wave, duration, turn=turn, final=final)
+                          if native else whisper.transcribe(wave, duration))
                 if strict and not NAME.match(result.transcript_raw.strip()):
                     return None
                 return result
@@ -178,7 +183,7 @@ def _listen_once(args, stop, events, recovering=False):
                 if log:
                     log.emit("decode_start", duration_ms=int(clip.audio_duration_ms))
                 started = monotonic()
-                result = filtered(clip.audio_samples, clip.audio_duration_ms)
+                result = filtered(clip.audio_samples, clip.audio_duration_ms, clip.utterance_id, True)
                 if result is None:
                     if log:
                         log.emit("decode_end", reason="speaker_or_address")
@@ -214,8 +219,9 @@ def _listen_once(args, stop, events, recovering=False):
                     log.emit("decode_end", reason=turn_filter.reason,
                              elapsed_ms=int((second or result).t_stt_complete_monotonic_ms-end),
                              retry_silence=round(float(second.metrics.no_speech_prob), 3) if second else None,
-                             logprob=round(float(result.metrics.avg_logprob), 3),
-                             silence=round(float(result.metrics.no_speech_prob), 3))
+                             backend="rust" if native else "python",
+                             logprob=None if native else round(float(result.metrics.avg_logprob), 3),
+                             silence=None if native else round(float(result.metrics.no_speech_prob), 3))
                 if turn:
                     send("turn", turn)
                 elif turn_filter.reason in ("confidence", "late", "retry_unconfirmed") and (
@@ -248,6 +254,7 @@ def _listen_once(args, stop, events, recovering=False):
                               getattr(args, "headset", False) and not (owner or strict)) if live else None
         if preview:
             preview.decode = filtered
+            preview.incremental = native
         echo = None
         if live and getattr(args, "echo_cancel", False):
             from .audio.echo import Loopback

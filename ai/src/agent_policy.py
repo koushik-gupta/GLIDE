@@ -80,6 +80,16 @@ class Plan:
         if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
                 and all(c.isprintable() or c in "\n\t" for c in self.query)):
             return
+        if self.tool == "uia":
+            if self.app is not None:
+                raise Refused(BLOCKED)
+            if not self.query and self.target in ("controls", "tabs"):
+                return
+            if (self.target in ("find", "tabs", "focus", "check", "uncheck")
+                    and _safe_query(self.query) and len(self.query) <= 80
+                    and not re.search(r"\b(?:click|ignore|bypass|disable|allow|accept|confirm|approve|submit|purchase|buy|enable|then|and|or)\b", self.query, re.I)):
+                return
+            raise Refused(BLOCKED)
         if self.tool == "workspace":
             if self.app is None and not self.query and self.target in (set(APPS)-{"browser"} | {"overview", "active", "changes", "primary", "secondary", "secondary_changes"}):
                 return
@@ -132,6 +142,8 @@ class Plan:
     def automatic(self):
         """Only known low-impact operations may bypass the local prompt."""
         self.validate()
+        if self.tool == "uia":
+            return self.target in ("controls", "tabs", "find")
         if self.tool == "web":
             return (self.target in ("highlight", "select") or self.target == "youtube"
                     and Plan("search", "youtube", self.query).automatic)
@@ -171,6 +183,10 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "uia":
+            return {"controls": "List UI controls", "find": "Find control", "tabs": "Inspect browser tabs",
+                    "focus": "Focus control", "check": "Check box", "uncheck": "Uncheck box"}[self.target] + (
+                        " · " + self.query if self.query else "")
         if self.tool == "workspace":
             return "Check visible windows locally · " + APPS.get(self.target, self.target)
         if self.tool == "ensure":
@@ -235,6 +251,20 @@ def plan(request, catalog=()):
         raise Refused(BLOCKED)
 
     phrase = text.lower()
+    if phrase in ("list controls", "list visible controls", "show me the controls"):
+        return Plan("uia", "controls")
+    if phrase in ("list browser tabs", "list tabs", "show me my tabs"):
+        return Plan("uia", "tabs")
+    ui = re.fullmatch(r"(?:find|locate|show me) (?:the )?(.+?) (?:button|control)", phrase)
+    if ui:
+        return Plan("uia", "find", ui[1])
+    ui = re.fullmatch(r"(find control|focus control|focus field|check box|uncheck box|find tab) (.+)", phrase)
+    if ui:
+        action = {"find tab":"tabs", "find control":"find"}.get(ui[1], ui[1].split()[0])
+        return Plan("uia", action, ui[2])
+    ui = re.fullmatch(r"which tab has (.+?) open", phrase)
+    if ui:
+        return Plan("uia", "tabs", ui[1])
     result = re.fullmatch(r"(?:click(?: on)?|play|open) (?:the )?(first|second|third|1st|2nd|3rd) (?:youtube )?(?:video|result|one)(?: on youtube)?", phrase)
     if result:
         return Plan("web", "select", dict(first="1", second="2", third="3").get(result[1], result[1][0]))

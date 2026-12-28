@@ -452,7 +452,7 @@ class Dialogue:
 
     def _finish_tool(self, message):
         self.pause_after_step = False
-        private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "answer", "files", "workspace")
+        private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace")
         self.running = False
         self.follow_session = self.session
         self.session = self.workflow = self.task = None
@@ -535,7 +535,7 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool in ("workspace", "ensure"):
+        if task.tool in ("uia", "workspace", "ensure"):
             self.activity = task.label
         elif task.tool == "answer":
             self.activity = "Checking Python" if task.target == "check" else "Saving answer"
@@ -991,6 +991,9 @@ def run(args, link=None):
             stack.callback(args.speaker.close)
         runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
         stack.callback(runner.close)
+        if getattr(args, "rust_uia", False):
+            from buadive import Desktop
+            runner.desktop = Desktop()
         runner.log = log
         if runner.browser:
             runner.browser.background = not getattr(args, "foreground_browser", False)
@@ -1275,6 +1278,7 @@ if __name__ == "__main__":
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
     parser.add_argument("--classic", action="store_true", help="Use the original OpenCV status window")
+    parser.add_argument("--rust-uia", action="store_true", help="Enable local BUADive Windows UI Automation")
     languages.options(parser)
     parser.add_argument("--model")
     parser.add_argument("--vosk-model", type=Path)
@@ -1283,6 +1287,10 @@ if __name__ == "__main__":
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
         args = parser.parse_args()
+        if args.rust_uia:
+            from buadive import EXE
+            if not args.assistant or not EXE.is_file():
+                parser.error("--rust-uia requires --assistant and python tools/build_buadive.py")
         languages.configure(args, parser, args.assistant and not (args.classic_voice or args.wake_word))
         if (args.headset or args.live_captions) and (not args.assistant or args.classic_voice or args.wake_word):
             parser.error("--headset and --live-captions require live hands-free --assistant")
