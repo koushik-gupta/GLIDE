@@ -18,7 +18,7 @@ class SttConfig:
     compute_type:str="int8"
     cpu_threads:int=4
     beam_size:int=1
-    language:str="en"
+    language:Optional[str]="en"
     model_dir:Optional[str]=None
     short_commands:bool=False
     initial_prompt:str="GLIDE voice commands: click, pause, resume, scroll, stop, cancel"

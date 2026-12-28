@@ -44,6 +44,8 @@ def snapshot(dialogue, control, ready, level, event):
         detail = dialogue.text
     elif dialogue.running and dialogue.activity == "Reading Notepad":
         phase, detail = "observing", dialogue.runner.preview or "Reading locally…"
+    elif dialogue.future and getattr(dialogue, "stream", None) and dialogue.stream.shown:
+        phase, detail = "speaking", dialogue.stream.shown
     elif dialogue.future or dialogue.running or dialogue.task:
         phase = "thinking"
     elif dialogue.speaker and dialogue.speaker.busy.is_set():
@@ -73,8 +75,13 @@ class Link:
         self.actions = Queue(maxsize=4)
         self.error = ""
 
+    def _stopping(self, key, shown):
+        # The text evolves during a stream. Keep X valid for that same reply.
+        return (key == 88 and shown[0] == self.view.phase and
+                (shown[0] == "observing" or (shown[0] == "speaking" and shown[2] == self.view.expiry)))
+
     def post(self, key, text="", *, shown):
-        stopping_read = key == 88 and shown[0] == self.view.phase == "observing"
+        stopping_read = self._stopping(key, shown)
         if (not stopping_read and shown != self.view.identity) or self.stop.is_set():
             return False
         try:
@@ -88,7 +95,7 @@ class Link:
             sent, identity, key, text = self.actions.get_nowait()
         except Empty:
             return -1, ""
-        stopping_read = key == 88 and identity[0] == self.view.phase == "observing"
+        stopping_read = self._stopping(key, identity)
         if monotonic() - sent > .8 or (not stopping_read and self.view.identity != identity):
             return -1, ""
         return key, text

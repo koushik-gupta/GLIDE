@@ -12,6 +12,7 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ai/src"))
+from voice import languages
 from voice.commands import COMMANDS
 from voice.recognition.vosk_stt import DEFAULT_MODEL
 from voice.preview import GRACE, PROMPTS, SLOT, Trial, listen
@@ -56,12 +57,30 @@ def live_test(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("whisper", "vosk", "compare"), default="whisper")
-    parser.add_argument("--model", default="tiny.en", help="Whisper model name or local directory")
+    parser.add_argument("--model", help="Whisper model name or local directory")
     parser.add_argument("--vosk-model", type=Path, help="Local directory. Vosk downloads its small English model when omitted.")
     parser.add_argument("--device", type=int, help="PortAudio input index")
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--live", action="store_true", help="Test hands-free voice and previews without desktop control")
+    languages.options(parser)
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--enroll-voice", action="store_true", help="Record three samples for a local voice profile")
+    profile.add_argument("--forget-voice", action="store_true", help="Delete the current Windows voice profile")
     args = parser.parse_args()
+    if args.enroll_voice or args.forget_voice:
+        from voice.owner import Owner, PROFILE
+        if args.forget_voice:
+            PROFILE.unlink(missing_ok=True)
+            print("Local voice profile removed.")
+        else:
+            if sys.platform != "win32":
+                parser.error("Enrollment requires Windows.")
+            try:
+                Owner(enroll=True).enroll(args.device)
+            except Exception as exc:
+                parser.error(f"Enrollment failed ({type(exc).__name__}). Check the optional packages, network and microphone. Try again in a quiet room.")
+        return
+    languages.configure(args, parser, args.live)
     if args.list_devices:
         import sounddevice
         print(sounddevice.query_devices())

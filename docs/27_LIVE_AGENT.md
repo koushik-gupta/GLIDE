@@ -105,7 +105,63 @@ Live voice is the default for hands-free `--assistant`. This Python update uses 
 
 Use `--feedback brief` for a short spoken summary or `--feedback silent` for text replies. The default is `--feedback conversation`. Omit `--live-captions` to hide preliminary words. Only the final transcript can launch an app or go to Groq. Preliminary words stay local and out of session logs. They can still be visible to others on screen. Use `--classic-voice` for final-only recognition with playback listening disabled. Adding `--barge-in` to classic mode enables the earlier limited interruption grammar.
 
-The design follows [BUADive’s voice implementation](https://github.com/AliSharjeell/BUADive/tree/fca26c6c54c5edee82b6a425a6e28b1ae357288e/crates/buadive-voice/src). GLIDE converts supported 44.1 or 48 kHz microphone input locally, falls back to 16 kHz, and periodically re-decodes the current utterance. It backs off on slow decodes. Partial results can shorten or extend a pause, quiet a reply or request a stop. GLIDE keeps its existing recognizer and speech engine. It has no speaker enrollment, acoustic echo cancellation or automatic resumption of interrupted tasks.
+The design follows [BUADive’s voice implementation](https://github.com/AliSharjeell/BUADive/tree/fca26c6c54c5edee82b6a425a6e28b1ae357288e/crates/buadive-voice/src). GLIDE converts supported 44.1 or 48 kHz microphone input locally, falls back to 16 kHz, and periodically re-decodes the current utterance. It backs off on slow decodes. Partial results can shorten or extend a pause, quiet a reply or request a stop.
+
+## Phase 10 voice setup
+
+Start with the existing Windows installation. There is no C++ rebuild for this change. Live hands-free mode streams ordinary Groq answers into the panel and queues complete sentences for local playback. The answer path cannot dispatch tools. Planning and command proposals still require complete responses. An interrupted stream can have already spoken some words. Only a successful final answer enters history. Use `--classic-voice` to revert to final-only recognition and replies.
+
+### Languages and microphone check
+
+English defaults to tiny.en. Use `--language auto` for automatic language detection, or choose `hi` or `bn` for predominantly Hindi or Bengali conversation. These modes use one multilingual Whisper base model by default. First use downloads the model. Try `--model small` for an accuracy comparison if the laptop can decode fast enough. Very short phrases and Hinglish can be misidentified. No language setting guarantees a particular transcription.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/voice_preview.py --live --language auto
+~~~
+
+Try “Glide, calculator kholo”, “ग्लाइड कैलकुलेटर खोलो”, “গ্লাইড নোটপ্যাড খোলো” and “Recursion kya hai?” The lab prints accepted transcripts and delay without opening apps. In the live assistant use “বাংলায় বলো” or “हिंदी में बताओ” directly after an answer. Multilingual local control covers selected app launches, media and conversational shortcuts. Other supported questions use answer-only chat. Language and privacy detection are heuristic. Use `--review-questions` in shared spaces. Use `--no-conversation-log` to disable transcript and timing logs.
+
+### Optional speaker filtering and echo cancellation
+
+Install the optional components once in the existing Python environment. Enrollment downloads a checksum-checked [3D-Speaker CAMPPlus model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) of about 30 MB. It records three five-second samples in memory. Choose a quiet room and the same microphone you will use later. Re-enrollment replaces the current profile after all samples pass.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r ai/requirements-live-voice.txt
+.\.venv\Scripts\python.exe tools/voice_preview.py --enroll-voice
+.\.venv\Scripts\python.exe tools/voice_preview.py --live --language auto --owner-only --echo-cancel
+~~~
+
+- `--owner-only` checks preliminary, final and explicit microphone input locally before recognition. It requires the current Windows user's DPAPI-protected vector in `%LOCALAPPDATA%\GLIDE\Voice\owner.dpapi`. Raw recordings are never saved by enrollment. To remove the profile, close GLIDE and run `tools/voice_preview.py --forget-voice` with the same Python. The public model stays cached.
+- The starting cosine threshold is 0.45. This needs validation with your voice and microphone. Speaker matching can reject short commands and accept recordings or similar voices. It grants no permissions. Use X in the focused panel to stop a reply if a short voice interruption gets rejected.
+- `--addressed-only` requires “Glide” before every hands-free phrase, including follow-ups and interruptions. Pressing A explicitly requests a turn. With either filter above, headset interruption waits for recognition.
+- `--echo-cancel` opens the default Windows WASAPI output mix at 44.1 or 48 kHz. It uses about 450 ms of volatile playback as a reference, fits delayed echoes and subtracts them before voice detection. It adds one 32 ms microphone frame of buffering. The reference is never transcribed or uploaded. Muting clears the reference. If the output cannot open, the voice worker retries and goes offline. Restart after changing the default audio device. Remove this flag when using headphones or an unsupported device.
+- Voices in the room, loud or distorted playback, missed output packets and recordings can still trigger a request. Test ordinary speech and media with the microphone lab first. Compare several repetitions with each switch enabled separately.
+
+### Run with all three optional filters
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/glide.py --assistant --enable-cursor --liquid --language auto --live-captions --owner-only --echo-cancel --addressed-only --engine build-windows\bin\Release\gestureflow_core.exe
+~~~
+
+For less restrictive listening, remove `--addressed-only`. For camera-free testing add `--voice-only`. The same native engine is required for desktop control.
+
+1. Ask “Glide, explain binary search.” Interrupt with “Glide, open Calculator.” After the launch finishes, say “Glide, continue explaining.” A completed answer resumes from the last completed sentence when available. An unfinished automatic question may be sent again to Groq. A contextual follow-up may generate a new continuation.
+2. During a multi-step workflow, say “Glide, pause task.” The current step must finish and verify before a pause can take effect. Say “Glide, resume task” for the remaining steps. The usual permissions and confirmations apply again. Fast tasks can finish before recognition. A failed or uncertain step is never replayed.
+3. Resume points last at most two minutes in the same active session. GLIDE keeps one interrupted explanation and one remaining workflow in memory. “Glide stop” cancels work. It cannot undo an action already dispatched.
+
+### Optional local neural speech
+
+Windows speech remains the default. GLIDE looks for an installed Hindi or Bengali SAPI voice when the answer uses that script. A missing voice can produce poor pronunciation. For a local neural voice, install Piper separately and choose a licensed voice model with its adjacent .onnx.json file. For example, run the following in the same PowerShell window before launch.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install piper-tts==1.4.1
+.\.venv\Scripts\python.exe -m piper.download_voices en_US-lessac-medium --download-dir "$env:LOCALAPPDATA\GLIDE\Voice"
+$env:GLIDE_PIPER_EN = "$env:LOCALAPPDATA\GLIDE\Voice\en_US-lessac-medium.onnx"
+~~~
+
+Set `GLIDE_PIPER_HI` and `GLIDE_PIPER_BN` to compatible local voice paths if available. Selection uses script, so Latin-script Hinglish uses the English setting. GLIDE loads one configured voice at a time. Failed neural synthesis falls back to Windows speech. The neural package and voice files are optional and are not distributed with GLIDE.
+
+For diagnostics, compare speech_timing, first_text, model_end and playback_end. First text measures time to the panel, not audible output. Run `python -m pytest -q ai/tests/test_phase10.py ai/tests/test_live_voice.py` for offline tests. Real Windows audio, speaker thresholds and Groq latency require separate checks.
 
 ## Hands-free listening
 
@@ -116,7 +172,7 @@ Try “Hi”, “What is recursion?”, “Give me an example”, “Make it sim
 Greetings and common social replies work locally. For related ordinary questions GLIDE may resend up to two recent ordinary exchanges to Groq (300 characters per question, 800 per answer). This context is held in memory for up to two minutes after the most recent answer. A new unrelated question, staged workflow, manual cloud review or session change clears the conversation context. Tool output and manually reviewed answers are excluded. Follow-up detection uses wording and timing, so restate the topic if a reference is ambiguous. The separate Save last answer shortcut still uses its own local copy.
 
 - While active, the microphone runs locally. The mint dot reacts to voice activity. GLIDE skips quiet blocks before Silero VAD, uses one CPU INT8 Whisper model for previews and completed speech, and drops stale, overlapping and low-confidence turns. The first launch may download the model. Use --voice-only to save camera and tracking work. Keep the default tiny.en model for lower resource use.
-- Ordinary conversation, quoted commands and negations are filtered heuristically. This is not speaker identification. A person or a recording saying a clear request can trigger the assistant. Use headphones or append --wake-word for the previous manually armed workflow in shared spaces. That mode still recognizes short local commands while armed.
+- Ordinary conversation, quoted commands and negations are filtered heuristically. Use --owner-only to add a speaker similarity check. A person or a recording saying a clear request can trigger the assistant. Use headphones or append --wake-word for the previous manually armed workflow in shared spaces. That mode still recognizes short local commands while armed.
 - GLIDE ignores microphone input while a proposal or review is pending. During spoken replies a clarification can be sent to Groq in answer-only mode. With --review-questions, automatic cloud clarifications are disabled. Stops and eligible local launches remain available in live mode. With Groq configured, ordinary spoken and typed questions like “How does a compiler work?” send the question text automatically. No audio is uploaded. Nearby voices can be mistaken for questions and private details can escape detection. Add `--review-questions` to require Y before sharing any cloud request. Sensitive or ambiguous requests may require review or be blocked locally. X discards a draft but cannot recall text already sent. Ordinary questions use answer-only mode. Free-form action proposals need confirmation. Y is still required for sensitive proposals. Press A for an explicit question if your wording is being filtered.
 - Physical mouse activity stops cursor injection and invalidates pending work. New app and media requests remain available. Ctrl+Shift+G restores cursor control after mouse takeover. From active cursor control, Ctrl+Shift+G pauses both input and ambient recognition. The local microphone stream stays open during pause. Ctrl+Shift+Q exits and closes it. A reconnect or watchdog pause never automatically rearms.
 - Test on your own headset before relying on hands-free actions. With a harmless window focused, try “I told him to open Calculator”, “Do not click here”, “Open Calculator”, and “Check system status”. Only the final two should act. Verify a physical mouse movement cancels pending work and voice cannot approve a proposal.
@@ -127,7 +183,7 @@ During this debugging period, each launch with --assistant creates a local JSONL
 
 The log includes accepted assistant transcripts, typed requests, replies, tool outcomes and timing. Recognized sensitive fields and private tool results are redacted. Audio, camera frames, screen captures and words from rejected ambient speech are excluded. For a failing session check the last playback_start and playback_end, mic state and peak signal, decode_end reason, dispatch, and the state record with ui_delay_ms. The mic and panel report at least every five seconds while running. A zero peak over multiple ready intervals suggests a silent input device. A growing UI delay means the panel stopped polling the desktop worker.
 
-Windows speech runs in a separate process. Press X on the focused panel to stop playback. Replies longer than 540 characters get a shorter spoken preview. Playback failures or timeouts switch that session to on-screen replies while keeping microphone input available. An unanswered explicit microphone request times out after 25 seconds. Completed replies return to idle after a reading interval. Review and approval prompts keep their own timeouts.
+The default Windows speaker runs in a separate process. Press X on the focused panel to stop playback. Individual speech segments longer than 540 characters are shortened. Streaming playback also limits the total spoken preview. Playback failures or timeouts switch that session to on-screen replies while keeping microphone input available. An unanswered explicit microphone request times out after 25 seconds. Completed replies return to idle after a reading interval. Review and approval prompts keep their own timeouts.
 
 To test, ask “What is Python?”, wait for listening, say “Okay, now open Notepad”, then ask “What is the capital of India?” Keep the panel expanded for one run. If speech stops, wait five seconds before closing GLIDE so the log can capture the last state. Compare with --no-speech to isolate playback.
 

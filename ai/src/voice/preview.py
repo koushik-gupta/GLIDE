@@ -12,6 +12,7 @@ import numpy as np
 from .audio.capture import AudioCapture, AudioCaptureConfig
 from .audio.utterance_manager import UtteranceConfig, UtteranceManager
 from .audio.vad import SileroVadDetector
+from .languages import NAME
 from .interruption import recognize
 from .live import LivePreview
 from .handsfree import QuietGate, TurnFilter, retry_candidate
@@ -112,6 +113,11 @@ def _listen_once(args, stop, events, recovering=False):
     request = getattr(args, "question", None)
     ambient = desktop and request is not None and getattr(args, "hands_free", False)
     live = ambient and getattr(args, "live_voice", False)
+    owner = getattr(args, "owner", None)
+    if getattr(args, "owner_only", False) and not owner:
+        raise RuntimeError("Voice profile unavailable")
+    strict = getattr(args, "addressed_only", False)
+    language = getattr(args, "language", "en")
     mic_paused = getattr(args, "mic_paused", None) if live else None
     log = getattr(args, "session_log", None)
     limit_ms = 16000 if live else 8000
@@ -154,8 +160,17 @@ def _listen_once(args, stop, events, recovering=False):
             # A single unrestricted recognizer avoids a second resident model and
             # prevents a small command grammar from forcing conversation into clicks.
             whisper = (FasterWhisperSttProvider(SttConfig(
-                model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True))
+                model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True,
+                language=None if language == "auto" else language))
                 if ambient else None)
+
+            def filtered(wave, duration):
+                if owner and not owner.matches(wave):
+                    return None
+                result = whisper.transcribe(wave, duration)
+                if strict and not NAME.match(result.transcript_raw.strip()):
+                    return None
+                return result
 
             def transcribe_turn(clip, ticket, interrupt=None, spoken=""):
                 start = clip.t_speech_start_monotonic_ms
@@ -163,7 +178,13 @@ def _listen_once(args, stop, events, recovering=False):
                 if log:
                     log.emit("decode_start", duration_ms=int(clip.audio_duration_ms))
                 started = monotonic()
-                result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
+                result = filtered(clip.audio_samples, clip.audio_duration_ms)
+                if result is None:
+                    if log:
+                        log.emit("decode_end", reason="speaker_or_address")
+                    if getattr(args, "live", False):
+                        send("notice", "Skipped by voice or address filter.")
+                    return
                 if log:
                     log.emit("speech_timing", observation_ms=int(end-start),
                              inference_ms=round((monotonic()-started)*1000))
@@ -207,6 +228,9 @@ def _listen_once(args, stop, events, recovering=False):
                     if whisper is None:
                         whisper = FasterWhisperSttProvider(SttConfig(
                             model_name=args.model, cpu_threads=2, initial_prompt=""))
+                    if owner and not owner.matches(clip.audio_samples):
+                        send("draft", "", ticket)
+                        return
                     result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
                     send("draft", result.transcript_raw.strip(), ticket)
                 except Exception:
@@ -221,7 +245,18 @@ def _listen_once(args, stop, events, recovering=False):
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=max(1, len(providers))))
         pending = {}
         preview = LivePreview(pool, whisper, send, log, getattr(args, "live_captions", False),
-                              getattr(args, "headset", False)) if live else None
+                              getattr(args, "headset", False) and not (owner or strict)) if live else None
+        if preview:
+            preview.decode = filtered
+        echo = None
+        if live and getattr(args, "echo_cancel", False):
+            from .audio.echo import Loopback
+            try:
+                echo = stack.enter_context(Loopback())
+            except Exception:
+                send("notice", "Output reference unavailable. Check WASAPI at 44.1/48 kHz or remove --echo-cancel.")
+                raise
+            delayed = None
         capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6, prefer_native=live,
                                                    callback_stall_ms=1500 if desktop else 500),
                                start_stream=False)
@@ -268,6 +303,9 @@ def _listen_once(args, stop, events, recovering=False):
                 question_until = 0
                 prior_target = restricted = last = None
                 blocked, quiet = True, 0
+                if echo:
+                    delayed = None
+                    echo.enable(False)
                 capture.set_software_mute(True)
                 args.mic_state = audio_state = "muted"
                 while mic_paused.is_set():
@@ -287,6 +325,11 @@ def _listen_once(args, stop, events, recovering=False):
             frame = capture.pop_frame()
             if frame is None:
                 continue
+            if echo:
+                # Let the independent output clock deliver the matching packet.
+                delayed, frame = frame, delayed
+                if frame is None:
+                    continue
             if last and (frame.frame_index != last.frame_index + 1 or
                          frame.captured_monotonic_ms - last.captured_monotonic_ms > 200):
                 generation += 1
@@ -322,8 +365,11 @@ def _listen_once(args, stop, events, recovering=False):
             # Buffered frames can still be inside the playback tail after
             # the UI has cleared the target. Finish the restricted clip.
             if (live and muted and not target and segmenter.in_speech and restricted
-                    and restricted[0] == "speech" and args.ambient_enabled.is_set()):
+                    and restricted[0] in ("speech", "stream") and args.ambient_enabled.is_set()):
                 target = restricted
+            if echo:
+                echo.enable(bool(target or args.ambient_enabled.is_set() or question_until or request.is_set()))
+                frame = echo.clean(frame)
             if muted and not target:
                 playback = True
             if not target and (muted or (ambient and not recovering and not args.ambient_enabled.is_set()
@@ -391,6 +437,9 @@ def _listen_once(args, stop, events, recovering=False):
             elif target and not restricted:
                 restricted = target
                 spoken = speaker.spoken if speaker and (muted or target[0] == "speech") else ""
+            if restricted and restricted[0] in ("request", "stream") and speaker and muted:
+                # More sentences may have entered playback since speech onset.
+                spoken = speaker.spoken
             prior_target = target if assessment.is_speech_onset_candidate else None
             if ambient and not segmenter.in_speech:
                 # A short reply window after a handled request allows quicker follow-ups.

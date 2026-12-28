@@ -2,6 +2,7 @@
 import re
 import unicodedata
 
+from .languages import GREET, PRIVATE as LOCAL_PRIVATE, conversational
 from agent_privacy import excluded
 from agent_policy import SENSITIVE
 
@@ -33,7 +34,7 @@ AMBIGUOUS = re.compile(
 
 def ordinary_question(raw):
     text = unicodedata.normalize("NFKC", raw).replace("’", "'").strip()
-    return bool(0 < len(text) <= 300 and text.isprintable() and (QUESTION.match(text) or FOLLOW.fullmatch(text))
+    return bool(0 < len(text) <= 300 and text.isprintable() and (QUESTION.match(text) or FOLLOW.fullmatch(text) or conversational(text))
                 and not SENSITIVE.search(text) and not PRIVATE.search(text) and not AMBIGUOUS.search(text))
 
 
@@ -59,6 +60,8 @@ def small_talk(raw):
     text = " ".join(raw.lower().replace("’", "'").replace(",", " ").split()).rstrip(".!?")
     text = re.sub(r"^(?:(?:hi|hey|hello) )?glide | glide$", "", text)
     text = re.sub(r"^(?:hi|hey|hello) (?:glide )?(?=how |how's |are you |can you )", "", text)
+    if text in GREET:
+        return GREET[text]
     for pattern, reply in SOCIAL:
         if pattern.fullmatch(text):
             return reply
@@ -66,7 +69,7 @@ def small_talk(raw):
 
 
 FOLLOW = re.compile(
-    r"^(?:why|how so|go on|continue|elaborate|say that again|tell me more|what else|"
+    r"^(?:why|how so|go on|continue|continue explaining|explain (?:that|it) in (?:Hindi|Bengali|English|Hinglish)|elaborate|say that again|tell me more|what else|"
     r"explain further|another example|what do you mean|give me more details|"
     r"(?:give|show) me (?:another|an) example|(?:make|keep) (?:it|that) (?:shorter|simpler|brief)|"
     r"(?:explain|simplify|repeat|summarize) (?:that|it)(?: again| in simple terms)?|"
@@ -84,6 +87,6 @@ def refers_back(text):
 # the wording is outside QUESTION. Local tools have already handled their input.
 def requires_disclosure_review(raw):
     text = unicodedata.normalize("NFKC", raw).replace("’", "'").strip()
-    return bool(excluded(text) or len(text) > 300 or not text.isprintable() or SENSITIVE.search(text)
+    return bool(LOCAL_PRIVATE.search(text) or excluded(text) or len(text) > 300 or not text.isprintable() or SENSITIVE.search(text)
                 or PRIVATE.search(text)
                 or re.search(r"\b(?:gsk_|sk-|ghp_|github_pat_|bearer\b)|\b[\w-]{28,}\b", text, re.I))

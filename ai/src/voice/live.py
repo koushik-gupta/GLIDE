@@ -28,6 +28,7 @@ class LivePreview:
     def __init__(self, pool, provider, send, log=None, captions=False, headset=False):
         self.pool, self.provider, self.send = pool, provider, send
         self.log, self.captions, self.headset = log, captions, headset
+        self.decode = provider.transcribe if provider else None
         self.job = None
         self.cooldown = 0
         self.reset()
@@ -54,11 +55,11 @@ class LivePreview:
                 if cost > 450:
                     self.cooldown = monotonic() + 5
                 if (self.key == segment.active_utterance_id and segment.in_speech
-                        and self.target == target and now-self.sampled <= 800):
+                        and result is not None and self.target == target and now-self.sampled <= 800):
                     self.apply(result, cfg, self.sampled, target, spoken)
         if not segment.in_speech or self.start is None or self.stopped:
             return
-        if self.headset and target and target[0] == "speech" and segment.speech_ms >= 160:
+        if self.headset and target and target[0] in ("speech", "stream") and segment.speech_ms >= 160:
             self.cut_speech(target)
         if (self.job or monotonic() < self.cooldown or segment.silence_ms > 64
                 or segment.speech_ms < 320 or now-self.start < self.next_ms):
@@ -70,7 +71,7 @@ class LivePreview:
         wave = segment.partial_audio()
         self.key, self.target, self.sampled = segment.active_utterance_id, target, now
         self.submitted = monotonic()
-        self.job = self.pool.submit(self.provider.transcribe, wave, round(wave.size/16))
+        self.job = self.pool.submit(self.decode, wave, round(wave.size/16))
 
     def cut_speech(self, target):
         if not self.cut:
@@ -86,11 +87,11 @@ class LivePreview:
             return
         if target:
             action = recognize(result, self.start, end, target, spoken, live=True)
-            if action and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
+            if action and not action.pause and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
                 self.send("interrupt", action)
                 self.stopped = True
                 return
-            if target[0] == "speech" and (action or re.match(r"^(?:hey )?glide\b|^wait\b", text, re.I)):
+            if target[0] in ("speech", "stream") and (action or re.match(r"^(?:hey )?glide\b|^wait\b", text, re.I)):
                 self.cut_speech(target)
         count = len(text.split())
         revised = bool(self.last and not text.casefold().startswith(self.last.casefold()+" "))

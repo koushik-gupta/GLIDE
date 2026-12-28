@@ -1,0 +1,3 @@
+# Optional local speaker matching and Windows system audio reference
+sherpa-onnx==1.12.40
+PyAudioWPatch>=0.2.12.7; sys_platform == "win32"

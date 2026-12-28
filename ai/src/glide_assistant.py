@@ -92,7 +92,7 @@ def metric(kind, started, **fields):
         pass  # Losing a console must not turn a completed action into a failure.
 
 
-def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=()):
+def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=(), publish=None):
     question = question.strip()
     if not 1 <= len(question) <= 4000:
         raise AssistantError("Use 1 to 4000 characters.")
@@ -108,6 +108,10 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=())
                          {"role": "assistant", "content": answer[:800]}))
     messages.append({"role": "user", "content": question})
     request = {"model": model, "max_completion_tokens": 1600, "messages": messages}
+    if publish is not None:
+        if response_format is not None:
+            raise AssistantError("Structured requests cannot stream.")
+        request["stream"] = True
     if response_format is not None:
         request["response_format"] = response_format
     conn = http.client.HTTPSConnection("api.groq.com", timeout=18)
@@ -124,6 +128,11 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=())
             message = {401: "Check GROQ_API_KEY.", 403: "Groq access denied.",
                        429: "Groq rate limit reached. Try again later."}
             raise AssistantError(message.get(response.status, f"Groq returned HTTP {response.status}."))
+        if publish is not None:
+            from voice.streaming import read_answer
+            value = read_answer(response, publish)
+            success = True
+            return value
         data = json.loads(response.read(131072))
         choice = data["choices"][0]
         if choice.get("finish_reason", "stop") != "stop":

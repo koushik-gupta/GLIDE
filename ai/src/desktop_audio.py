@@ -1,4 +1,5 @@
 """Windows media sessions and local SAPI speech. Neither uses keyboard input."""
+from queue import Queue, Empty
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import re
@@ -87,6 +88,12 @@ def _sapi():
     pythoncom.CoInitialize()
     try:
         voice = Dispatch("SAPI.SpVoice")
+        language = "445" if re.search("[ঀ-৿]", text) else "439" if re.search("[ऀ-ॿ]", text) else ""
+        if language:
+            for token in voice.GetVoices():
+                if language in [code.lower().lstrip("0") for code in token.GetAttribute("Language").split(";")]:
+                    voice.Voice = token
+                    break
         voice.Speak(text, 16)  # synchronous, plain text only
     finally:
         pythoncom.CoUninitialize()
@@ -135,6 +142,90 @@ class Speaker:
         self.quiet_until = 0
         self.sequence = 0
         self.spoken = ""
+        self.parts = None
+        self.completed = 0
+        self.neural = self.neural_path = None
+        self.failed_voices = set()
+
+    def _synthesize(self, text):
+        # Load only the selected local voice, on the speech worker. No TTS network service.
+        lang = "BN" if re.search("[ঀ-৿]", text) else "HI" if re.search("[ऀ-ॿ]", text) else "EN"
+        path = os.environ.get("GLIDE_PIPER_" + lang)
+        if not path or path in self.failed_voices:
+            return speak(text, self.cancel)
+        started = False
+        try:
+            import sounddevice as sd
+            from piper import PiperVoice
+            if self.neural_path != path:
+                self.neural = None
+                self.neural_path = None
+                self.neural = PiperVoice.load(path)
+                self.neural_path = path
+            plain = re.sub(r"```.*?```", " Code shown on screen. ", text, flags=re.S)
+            for chunk in self.neural.synthesize(plain[:540].replace("**", "").replace("`", "")):
+                if self.cancel.is_set():
+                    return "cancelled"
+                with sd.OutputStream(samplerate=chunk.sample_rate, channels=1, dtype="float32") as output:
+                    block = chunk.sample_rate // 50
+                    for index in range(0, len(chunk.audio_float_array), block):
+                        if self.cancel.is_set():
+                            output.abort()
+                            return "cancelled"
+                        output.write(chunk.audio_float_array[index:index+block])
+                        started = True
+            return "done" if started else speak(text, self.cancel)
+        except Exception:
+            self.failed_voices.add(path)
+            print("GLIDE: Local neural voice unavailable. Using Windows speech.")
+            return "done" if started else speak(text, self.cancel)
+
+    def start_stream(self):
+        if self.disabled or self.feedback == "silent" or self.busy.is_set():
+            return False
+        self.sequence += 1
+        self.spoken = ""
+        self.completed = 0
+        self.cancel.clear()
+        self.busy.set()
+        self.parts = Queue()
+        if self.log:
+            self.log.emit("playback_start", streaming=True)
+        self.pool.submit(self._read, None)
+        return True
+
+    def append_stream(self, text):
+        if self.cancel.is_set() or not self.busy.is_set() or self.parts is None:
+            return
+        if self.feedback == "brief" and self.spoken:
+            return
+        for sentence in re.split(r"(?<=[.!?।])\s+|\n", text):
+            if not sentence.strip() or len(self.spoken) >= 1600:
+                continue
+            if self.feedback == "brief":
+                sentence = sentence[:110]
+            self.spoken = (self.spoken + " " + sentence).strip()
+            self.parts.put((sentence, len(self.spoken)))
+            if self.feedback == "brief":
+                return
+
+    def end_stream(self):
+        if self.parts is not None:
+            self.parts.put(None)
+
+    def _play_parts(self):
+        while not self.cancel.is_set():
+            try:
+                part = self.parts.get(timeout=.1)
+            except Empty:
+                continue
+            if part is None:
+                return "done"
+            result = self._synthesize(part[0])
+            if result != "done":
+                return result
+            self.completed = part[1]
+        return "cancelled"
 
     def say(self, text):
         if self.feedback == "silent":
@@ -146,6 +237,8 @@ class Speaker:
                 text = text[:107].rsplit(" ", 1)[0] + "…"
         if not self.disabled and not self.busy.is_set():
             self.sequence += 1
+            self.completed = 0
+            self.parts = None
             self.spoken = text
             self.cancel.clear()
             self.busy.set()
@@ -156,7 +249,7 @@ class Speaker:
     def _read(self, text):
         started = monotonic()
         try:
-            result = speak(text, self.cancel) or "done"
+            result = self._play_parts() if text is None else self._synthesize(text) or "done"
             if result in ("failed", "timeout"):
                 self.disabled = True
                 print("GLIDE: Speech unavailable. Continuing with text replies and voice input.")

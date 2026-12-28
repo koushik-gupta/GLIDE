@@ -6,6 +6,7 @@ import numpy as np
 
 from .audio.vad import VadFrameAssessment
 from .commands import interpret
+from .languages import canonical, conversational
 from .vocabulary import correct
 from .questions import FOLLOW, QUESTION, ordinary_question, small_talk
 
@@ -58,8 +59,12 @@ DANGEROUS = {"click", "double click", "right click", "hold"}
 
 
 def addressed(raw, followup=False):
-    text = " ".join(correct(raw).replace("’", "'").split()).strip().rstrip("!.?")
+    text = " ".join(correct(canonical(raw)).replace("’", "'").split()).strip().rstrip("!.?")
     if not text or len(text) > 300 or re.search(r"[!?;]|\.\s|[“”\"]", text):
+        return ""
+    if re.search(r"(?:\b(?:he|she|they|i|we) (?:was|were|am|are) (?:talking|telling|discussing)|"
+                 r"\b(?:you guys|everybody|hey guys|in this video|like and subscribe)\b|"
+                 r"उसने कहा|मैंने कहा|उसने पूछा|সে বলল|আমি বললাম|उसने बताया|\b(?:usne kaha|maine kaha)\b)", text, re.I):
         return ""
     if NEGATIVE.search(text):
         return ""
@@ -83,6 +88,10 @@ def addressed(raw, followup=False):
         text = verb[gerund[1].lower()] + " " + gerund[2]
     polite = re.match(r"^(?:(?:please|could you|can you|would you|will you|i need you to|i want you to|i'd like you to|i would like you to)[, ]+){1,3}", text, re.I)
     body = text[polite.end():] if polite else text
+    if body.casefold() in {"continue explaining", "resume explanation", "resume task", "continue task"}:
+        return body
+    if conversational(body):
+        return body
     if small_talk(body) or (followup and FOLLOW.fullmatch(body)):
         return body
     if not body or body.casefold() in {"yes", "confirm", "approve", "okay", "ok", "thank you"}:

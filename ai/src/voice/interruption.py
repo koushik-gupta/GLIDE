@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import re
 
+from .languages import canonical
 from .vocabulary import correct
 from .questions import FOLLOW, ordinary_question
 
@@ -19,6 +20,7 @@ class Interruption:
     end: int
     question: str = ""
     local: str = ""
+    pause: bool = False
 
 
 def echo(heard, spoken):
@@ -35,19 +37,23 @@ def recognize(result, start, end, target, spoken, *, live=False):
     if not (128 <= end-start <= 5500 and 0 <= result.t_stt_complete_monotonic_ms-end <= 2000
             and -.5 <= metrics.avg_logprob <= 0 and 0 <= metrics.no_speech_prob < .2):
         return None
-    text = " ".join(result.transcript_raw.lower().replace(",", " ").split()).rstrip(".!?")
+    raw = canonical(result.transcript_raw) if live else result.transcript_raw
+    text = " ".join(raw.lower().replace(",", " ").split()).rstrip(".!?")
     if not text or len(text) > 180 or re.search(r'[.!?;"“”]', text):
         return None
-    if echo(text, spoken):
+    if echo(text, spoken) or echo(result.transcript_raw, spoken):
         return None
+    if live and target[0] == "tool" and re.fullmatch(r"(?:glide )?pause (?:the )?task", text):
+        return Interruption(target, start, end, pause=True)
     if STOP.fullmatch(text):
         return Interruption(target, start, end)
-    if live and target[0] in ("speech", "request"):
-        match = REDIRECT.fullmatch(correct(text).casefold())
+    if live and target[0] in ("speech", "request", "stream"):
+        redirect = re.sub(r"^(?:glide )?wait (?:first )?(?=open |launch )", "glide ", text)
+        match = REDIRECT.fullmatch(correct(redirect).casefold())
         if (match and not echo("open " + match[1], spoken)
-                and (target[0] == "request" or re.match(r"^(?:hey )?glide ", text))):
+                and ((target[0] == "request" and not spoken) or re.match(r"^(?:hey )?glide ", redirect))):
             return Interruption(target, start, end, local=match[1])
-    if target[0] != "speech" and not (live and target[0] == "request" and PREFIX.match(text)):
+    if target[0] not in ("speech", "stream") and not (live and target[0] == "request" and PREFIX.match(text)):
         return None
     if not PREFIX.match(text) and not (live and FOLLOW.fullmatch(text)):
         return None

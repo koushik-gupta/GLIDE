@@ -26,6 +26,7 @@ from agent_runner import Runner
 from agent_screen import WorkspaceWatch
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
+from voice import languages, streaming
 from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
 from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA, interpret
@@ -45,6 +46,8 @@ class Dialogue:
         self.log = None
         self.barge_in = False
         self.live_voice = self.mic_paused = False
+        self.stream = self.completed_stream = self.saved_answer = self.saved_steps = None
+        self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
         self.hint_until = 0
         self.tool_started = 0
@@ -217,14 +220,18 @@ class Dialogue:
         if self.running and session == self.session:
             return ("tool", self.runner.cancelled, session)
         if self.future and session == self.session:
+            if self.stream and self.stream.playing and self.speaker and self.speaker.muted():
+                return ("stream", self.future, session)
             return ("request", self.future, session)
         if self.speaker and self.speaker.muted():
             return ("speech", self.speaker.sequence, session)
 
     def quiet_reply(self, target, start, control, now):
-        if (not self.live_voice or target[0] != "speech" or target != self.interruption_target(control)
+        if (not self.live_voice or target[0] not in ("speech", "stream") or target != self.interruption_target(control)
                 or not max(control.armed_since, control.voice_since) <= start <= now):
             return
+        if self.stream:
+            self.stream.silenced = True
         self.speaker.cancel.set()
         # The final transcript may arrive after SAPI has stopped. Bind this
         # exception to the precise utterance, reply generation and session.
@@ -239,21 +246,40 @@ class Dialogue:
             self.hint, self.hint_until = hint, now + 1600
 
     def barge(self, action, control, now):
+        if not action.target:
+            return False
+        kind = action.target[0]
+        request = kind in ("request", "stream")
+        current = self.interruption_target(control)
+        same_request = (request and current and current[0] in ("request", "stream")
+                        and action.target[1:] == current[1:])
+        # Generation may finish between the first sound and the final transcript.
+        finished = (request and self.completed_stream and self.completed_stream[0] == action.target[1:]
+                    and self.speaker and self.speaker.sequence == self.completed_stream[1]
+                    and action.start <= self.completed_stream[2] and self._session(control) == action.target[2]
+                    and control.assistant_active and not self.voice_offline and not self.stopping.is_set()
+                    and not (self.running or self.task or self.future or self.draft or self.proposal or self.waiting))
         resumed = (self.live_voice and self.cut_reply == (action.target, action.start)
                    and self.speaker and self.speaker.sequence == action.target[1]
                    and self._session(control) == action.target[2] and control.assistant_active
                    and not (self.task or self.running or self.future or self.draft or self.proposal
                             or self.waiting or self.stopping.is_set() or self.voice_offline))
-        if (self.mic_paused or not action.target or (not resumed and action.target != self.interruption_target(control))
+        if (self.mic_paused or not action.target or (not (resumed or same_request or finished) and action.target != current)
                 or action.start < max(control.armed_since, control.voice_since)
                 or not 0 <= now-action.end <= 2200):
             return False
         self.cut_reply = None
+        if action.pause:
+            if not self.live_voice or kind != "tool" or not self.running:
+                return False
+            self.pause_after_step = True
+            self.activity = "Pausing after verification"
+            return True
         if action.local:
             # Never reinterpret model output, free dictation or a partial as an action.
             if (not self.live_voice or not self.runner or action.question
-                    or action.target[0] not in ("speech", "request")
-                    or (action.target[0] == "request" and (not self.answer_only or self.planning))
+                    or kind not in ("speech", "request", "stream")
+                    or (request and not finished and (not self.answer_only or self.planning))
                     or action.local not in ("calculator", "notepad", "chrome", "edge", "firefox",
                                             "file explorer", "vs code")):
                 return False
@@ -266,15 +292,28 @@ class Dialogue:
             if not self._authorized(control, session):
                 self.session = previous
                 return False
+            checkpoint = None
+            if request and not finished and self.current_question:
+                checkpoint = (session, now+120000, self.history, self.current_question, "")
+            elif self.history and self.last_answer and self.last_answer[0] == session and now < self.last_answer[1]:
+                # Replay from the last completed sentence, never from a partial token.
+                spoken = getattr(self.speaker, "spoken", "")
+                offset = getattr(self.speaker, "completed", 0)
+                rest = ""
+                if (isinstance(spoken, str) and type(offset) is int
+                        and " ".join(self.last_answer[2].split()).startswith(" ".join(spoken.split()))):
+                    rest = spoken[offset:].strip()
+                checkpoint = (session, self.last_answer[1], self.history, "", self.last_answer[2], rest)
             self.interrupt()
+            self.saved_answer = checkpoint
             self.session = session
             self.record_input(phrase, "interrupt")
             self._stage(flow, now)
         elif action.question:
             # Bypass all action routing. Only ordinary chat can supply context.
-            replacing = (action.target[0] == "request" and self.live_voice and self.future
+            replacing = (request and self.live_voice and self.future
                          and self.current_question and self.answer_only and not self.planning)
-            if (not (action.target[0] == "speech" or replacing) or not ordinary_question(action.question)
+            if (not (kind == "speech" or finished or replacing) or not ordinary_question(action.question)
                     or requires_disclosure_review(action.question) or self.review_questions
                     or not self.cloud or self.running or (self.future and not replacing)):
                 return False
@@ -291,6 +330,7 @@ class Dialogue:
                 return False
             if replacing:
                 self.cancel_request()
+            self.completed_stream = None
             if self.speaker:
                 self.speaker.cancel.set()
             if not (self.last_answer and self.last_answer[0] == session and now < self.last_answer[1]
@@ -313,6 +353,10 @@ class Dialogue:
         return True
 
     def cancel_request(self):
+        if self.stream:
+            if self.speaker and self.stream.playing:
+                self.speaker.cancel.set()
+            self.stream = None
         if self.future:
             abort = getattr(self.future, "abort_request", None)
             if abort:
@@ -320,6 +364,8 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
+        self.saved_answer = self.saved_steps = self.completed_stream = None
+        self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
         if self.speaker:
             self.speaker.cancel.set()
@@ -393,6 +439,7 @@ class Dialogue:
         return True
 
     def _finish_tool(self, message):
+        self.pause_after_step = False
         private = self.workflow and self.workflow.steps[-1].tool in ("web", "observe", "draft", "answer", "files", "workspace")
         self.running = False
         self.follow_session = self.session
@@ -429,6 +476,12 @@ class Dialogue:
             message = result.message if type(result) is Outcome else str(result)
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
+                return
+            if self.pause_after_step and verified and self.index + 1 < total:
+                # Only a verified prefix may be skipped. Never replay an uncertain step.
+                remaining = self.workflow.steps[self.index+1:]
+                self.saved_steps = (session, now+120000, Workflow(remaining, reviewed=self.workflow.reviewed))
+                self._finish_tool("Paused. Say resume task to continue.")
                 return
             if total == 1:
                 self._finish_tool(message)
@@ -496,6 +549,38 @@ class Dialogue:
         # Wake-word dictation uses the same whole-phrase local commands.
         # Never turn a transcription into an unreviewed click or drag.
         self.planning = False
+        self.chat_only = False
+        intent = text.strip().casefold().rstrip(".!?")
+        now = clock()
+        if self.live_voice and intent in ("resume task", "continue task", "continue explaining", "resume explanation", "continue"):
+            tool = intent.endswith("task")
+            saved = self.saved_steps if tool else self.saved_answer
+            if saved and self._authorized(control, self.session) and saved[0] == self.session and now < saved[1]:
+                if tool:
+                    self.saved_steps = None
+                    self._stage(saved[2], now)
+                    return
+                else:
+                    self.saved_answer = None
+                    self.history = saved[2]
+                    if saved[3]:
+                        # Restart only the original answer request. Never re-route through tools.
+                        if self.cloud and not self.review_questions and not requires_disclosure_review(saved[3]):
+                            self._ask(saved[3], now, automatic=True)
+                        return
+                    else:
+                        self.last_answer = (self.session, saved[1], saved[4])
+                        if saved[5] and self.speaker:
+                            self.text = saved[4]
+                            self.follow_session = self.session
+                            if self.speaker.start_stream():
+                                self.speaker.append_stream(saved[5])
+                                self.speaker.end_stream()
+                            return
+                        text = "continue explaining"
+            elif tool:
+                self.text = "No paused task in this session."
+                return
         command = interpret(text)
         local = command in {"center", "calibrate", "head mode", "hand mode",
                             "scroll up", "scroll down", "stop scrolling"}
@@ -526,7 +611,8 @@ class Dialogue:
             if self.speaker:
                 self.speaker.say(social)
             return
-        if self.runner and text.strip():
+        self.chat_only = self.live_voice and languages.multilingual(text)
+        if self.runner and text.strip() and not self.chat_only:
             # A near match to a private screen read must never fall through to cloud chat.
             inspection = re.fullmatch(
                 r"(?:check|find|explain) (?:the )?(?:errors?|alerts?) (?:in|on) (?:the )?(.+)",
@@ -575,7 +661,8 @@ class Dialogue:
                                      and not self._authorized(control, self.session)):
             self.text = "Session changed. No request sent."
             return
-        if self.review_questions or requires_disclosure_review(text):
+        if (self.review_questions or requires_disclosure_review(text)
+                or (self.chat_only and not ordinary_question(text))):
             self.history = ()
             if self.log:
                 self.log.emit("review_required", reason="manual_mode" if self.review_questions else "sensitive")
@@ -618,7 +705,13 @@ class Dialogue:
         fast = route(question) == "fast"
         self.activity = "Thinking" if fast else "Reasoning"
         self.fast_request = question if fast else ""
-        self.future = self.pool.submit(resolve, question, **self._context())
+        self.completed_stream = None
+        if self.live_voice and (automatic or self.chat_only or ordinary_question(question)):
+            self.stream = streaming.AnswerStream()
+            self.future = self.pool.submit(streaming.answer, question, publish=self.stream.publish, **self._context())
+        else:
+            self.stream = None
+            self.future = self.pool.submit(resolve, question, **self._context())
         self.expiry = now + 20000
         self.text = "Asking Groq..."
 
@@ -627,6 +720,10 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
+        for field in ("saved_answer", "saved_steps"):
+            saved = getattr(self, field)
+            if saved and (saved[0] != self._session(control) or now >= saved[1]):
+                setattr(self, field, None)
         if self.last_answer and (self.last_answer[0] != self._session(control) or now >= self.last_answer[1]):
             self.last_answer = None
             self.history = ()
@@ -689,10 +786,18 @@ class Dialogue:
                 else:
                     self._ask(self.draft, now)
                 self.draft = ""
-        if self.future and self.answer_only and not self._authorized(control, self.session):
+        if self.future and (self.answer_only or self.stream) and not self._authorized(control, self.session):
             self.interrupt()
             self.text = "Session changed. Answer discarded."
             return
+        if self.future and self.stream and not self.future.done():
+            first = not self.stream.shown
+            partial = self.stream.drain(self.speaker)
+            if first and partial and self.log:
+                self.log.emit("first_text", elapsed_ms=now-self.sent_at)
+            if partial:
+                self.text = partial
+                self.activity = "Answering"
         if self.future and self.future.done():
             self.activity = ""
             planning, self.planning = self.planning, False
@@ -714,7 +819,7 @@ class Dialogue:
                     self.activity = "Reasoning"
                     self.future = self.pool.submit(resolve, original, deep=True, **self._context())
                     return
-                elif reply.action and self.answer_only:
+                elif reply.action and (self.answer_only or self.stream):
                     raise AssistantError("Expected an answer. No action taken.")
                 elif reply.action:
                     self.proposal = reply.action
@@ -735,15 +840,27 @@ class Dialogue:
                         if self.answer_only and self.current_question:
                             self.history = (*self.history[-1:], (self.current_question, reply.text[:800]))
                     # Keep spoken release and stop available during an active drag or scroll.
-                    if self.speaker and not (control and (control.held_until or control.scroll_until)):
+                    if self.stream:
+                        if not self.stream.shown and self.log:
+                            self.log.emit("first_text", elapsed_ms=now-self.sent_at)
+                        self.stream.drain(self.speaker, final=self.text)
+                        if self.speaker and self.stream.playing:
+                            self.completed_stream = ((self.future, self.session), self.speaker.sequence, now)
+                    elif self.speaker and not (control and (control.held_until or control.scroll_until)):
                         self.speaker.say(self.text)
             except (AssistantError, Refused) as error:
+                if self.stream and self.stream.playing and self.speaker:
+                    self.speaker.cancel.set()
                 self.text = str(error)
                 if self.log:
                     self.log.emit("request_failed", error=type(error).__name__)
+            self.stream = None
             self.current_question = ""
             if not planning:
-                print("GLIDE:", self.text)
+                try:
+                    print("GLIDE:", self.text)
+                except UnicodeEncodeError:
+                    pass  # Legacy Windows console code pages may not support the response script.
             self.future = None
 
 
@@ -1145,13 +1262,15 @@ if __name__ == "__main__":
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
     parser.add_argument("--classic", action="store_true", help="Use the original OpenCV status window")
-    parser.add_argument("--model", default="tiny.en")
+    languages.options(parser)
+    parser.add_argument("--model")
     parser.add_argument("--vosk-model", type=Path)
     parser.add_argument("--device", type=int)
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
         args = parser.parse_args()
+        languages.configure(args, parser, args.assistant and not (args.classic_voice or args.wake_word))
         if (args.headset or args.live_captions) and (not args.assistant or args.classic_voice or args.wake_word):
             parser.error("--headset and --live-captions require live hands-free --assistant")
         if (args.barge_in or args.watch_workspace) and (not args.assistant or args.wake_word):
