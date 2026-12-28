@@ -82,6 +82,17 @@ class Plan:
                 self.tool == "search" and self.target == "youtube" or
                 self.tool == "web" and self.target in ("youtube", "youtube2", "youtube3"))):
             raise Refused(BLOCKED)
+        if self.tool == "site" and self.app is None and self.target in ("browser", "chrome", "edge", "firefox"):
+            if re.fullmatch(r"https://[a-z0-9.-]+(?:/[a-zA-Z0-9._/?=&+-]*)?", self.query) and len(self.query) <= 180:
+                return
+            raise Refused(BLOCKED)
+        if self.tool == "store":
+            from agent_catalog import DENY
+            if (self.app is None and re.fullmatch(r"[a-z0-9][a-z0-9 -]{0,47}", self.target)
+                    and re.fullmatch(r"[A-Za-z0-9.-]+_[A-Za-z0-9]{13}![A-Za-z0-9.-]+", self.query)
+                    and not DENY.search(self.target) and not DENY.search(self.query)):
+                return
+            raise Refused(BLOCKED)
         if self.tool == "close" and self.app is None and not self.query and self.target in APPS:
             return
         if (self.tool == "answer" and self.target in ("save", "check") and 0 < len(self.query) <= 6000
@@ -191,6 +202,8 @@ class Plan:
     @property
     def url(self):
         self.validate()
+        if self.tool == "site":
+            return self.query
         if self.tool == "domain":
             return "https://" + self.target + "/"
         if self.tool == "visit":
@@ -202,6 +215,10 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "site":
+            return "Open " + self.query + " in " + APPS[self.target]
+        if self.tool == "store":
+            return "Launch " + self.target + " · " + self.query
         if self.tool == "close":
             return "Close " + APPS.get(self.target, self.target)
         if self.tool == "product":
@@ -391,9 +408,11 @@ def plan(request, catalog=()):
             new_tab = bool(count)
     ranked = re.fullmatch(
         r"(?:(?:open you ?tube,? (?:and )?)?search (?:on )?you ?tube (?:for )?(.+?)|"
-        r"open you ?tube,? (?:and )?search for (.+?)|search (?:for )?(.+?) on you ?tube),? "
+        r"open you ?tube,? (?:and )?search for (.+?)|search (?:for )?(.+?)(?: on you ?tube)?),? "
         r"(?:and then|and|then) (?:play|open|click(?: on)?) (?:the )?(first|1st|second|2nd|third|3rd) (?:video|result|one)", text, re.I)
     if ranked:
+        if ranked[3] and re.search(r"\b(?:google|bing|on|using|via)\b", ranked[3], re.I):
+            raise Refused(UNKNOWN)
         suffix = {"first":"", "1st":"", "second":"2", "2nd":"2", "third":"3", "3rd":"3"}[ranked[4].lower()]
         return Plan("web", "youtube"+suffix, ranked[1] or ranked[2] or ranked[3], new_tab=new_tab)
     if re.fullmatch(r"search (?:on )?(?:google|you ?tube)(?: for)?", text, re.I):
@@ -403,7 +422,7 @@ def plan(request, catalog=()):
     match = re.fullmatch(r"find (?:installed )?apps? (?:named |called )?(.+)", text.lower())
     if match:
         return Plan("apps", "", match[1])
-    if text.lower() in ("refresh apps", "refresh installed apps", "rescan apps"):
+    if text.lower() in ("refresh app", "refresh apps", "refresh installed apps", "rescan apps"):
         return Plan("refresh", "")
     if text.lower() in ("system status", "check system status", "check cpu and memory", "show system usage"):
         return Plan("status", "")

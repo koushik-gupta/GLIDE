@@ -50,8 +50,9 @@ pub(super) fn index_store_apps(catalog: &AppCatalog) {
         .ok();
 }
 
-fn index_start_apps_uwp(catalog: &AppCatalog) {
-    let output = Command::new("powershell")
+pub(super) fn index_start_apps_uwp(catalog: &AppCatalog) {
+    let Some(root) = std::env::var_os("SystemRoot") else { return };
+    let output = Command::new(PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .args([
             "-NoProfile",
             "-NonInteractive",

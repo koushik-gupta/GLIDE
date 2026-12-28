@@ -95,7 +95,15 @@ fn voice(model: SpeechModel, vulkan: bool) -> Result<()> {
                 .trim()
                 .to_string()
         };
-        send(json!({"id":id,"text":text,"final":done}))?;
+        // Only a completed utterance can request status. The controller has
+        // no desktop executor here. GLIDE owns authorization and dispatch.
+        let status = done && matches!(
+            glide_agent::controller::decide(
+                &glide_core::SteerEvent::voice_final(text.clone(), text.split_whitespace().count()),
+                None, None),
+            glide_agent::controller::ControllerDecision::AnswerStatus
+        );
+        send(json!({"id":id,"text":text,"final":done,"status":status}))?;
     }
     Ok(())
 }
@@ -113,6 +121,31 @@ fn pack(model: SpeechModel) -> Result<PathBuf> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|x| x == "resolve") {
+        send(json!({"ready":1}))?;
+        let mut input = io::stdin().lock();
+        if let Some(q) = receive(&mut input)? {
+            let name = q["name"].as_str().context("name")?;
+            ensure!(name.len() <= 64, "name too long");
+            let site = glide_agent::known_site_url(name);
+            let mut ids = Vec::new();
+            if q["store"] == true {
+                let apps = glide_cursor::AppCatalog::store_index();
+                for app in apps.search(Some(name), 10) {
+                    if app.name.eq_ignore_ascii_case(name) {
+                        if let Some(id) = app.launch_target.strip_prefix(r"shell:appsFolder\") {
+                            if id.contains('!') && id.len() <= 180 {
+                                ids.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            send(json!({"ids":ids,"site":site}))?;
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|x| x == "planner") {
         return planner::run();
     }

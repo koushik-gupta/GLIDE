@@ -49,7 +49,7 @@ class Turn:
 # An imperative must start the utterance. Never extract an action from narration.
 DIRECT = re.compile(
     r"^(?:open|get (?:notepad|note pad|calculator|file explorer|explorer) ready|launch|start|focus|switch to|visit|bring up|pull up|fire up|start up|go to|take me to|search|"
-    r"close|calculate|look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
+    r"help me get|bring|pull|organize|arrange|close|calculate|look up|find|locate|list|show me|refresh|rescan|inspect|read|watch|highlight|point to|"
     r"check|uncheck box|append|undo last draft edit|restore previous draft|create|save|write|set up|system status|prepare|arrange|organize)\b", re.I)
 NEGATIVE = re.compile(
     r"\b(?:never|not|don't|dont|do not|no|instead|avoid|unless|if|cancel|actually|"
@@ -103,7 +103,7 @@ def addressed(raw, followup=False, *, head=False):
     command = interpret(body)
     if command:
         # Require explicit pointing language or an address for potentially destructive input.
-        if command in DANGEROUS and not ((head and command == "hold") or named or polite or re.search(r"\b(?:here|there|this|that|mouse button)\b", body, re.I)):
+        if command in DANGEROUS and not (head or named or polite or re.search(r"\b(?:here|there|this|that|mouse button)\b", body, re.I)):
             return ""
         if body.lower() in {"play", "pause", "resume", "drop it", "let go"} and not (followup or named or polite):
             return ""
@@ -161,7 +161,8 @@ class TurnFilter:
             if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
                 self.reason = "late"
                 return None
-            text = addressed(result.transcript_raw, followup, head=head)
+            text = ("task status" if getattr(result, "task_status", False) else
+                    addressed(result.transcript_raw, followup, head=head))
         elif second is not None:
             original = retry_candidate(result, start, end, followup)
             other = second.metrics
@@ -181,10 +182,10 @@ class TurnFilter:
             self.reason = "not_addressed" if not text else "too_short"
             return None
         command = interpret(text)
-        # Native finals lack probability scores. A hold additionally needs an
+        # Native finals lack probability scores. Pointer input additionally needs an
         # armed head session and an unmoved onset anchor on the camera thread.
         native = getattr(result, "native", False)
-        if command in DANGEROUS and ((native and not (head and command == "hold"))
+        if command in DANGEROUS and ((native and not head)
                                      or (not native and (m.avg_logprob < -.5 or m.no_speech_prob >= .2))):
             self.reason = "pointer_confidence"
             return None

@@ -468,3 +468,20 @@ def test_native_head_command_during_reply(controller, command):
     action = recognize(*args, "Something else", live=True, head=True)
     assert action.pointer == command and d.barge(action, c, 850)
     assert not c.held_until if command == "release" else bool(c.held_until or c.scroll_until)
+
+
+@pytest.mark.parametrize("phrase,count", [("Click.", 1), ("Double click", 2), ("Right click", 1)])
+def test_armed_native_click(controller, phrase, count):
+    from voice.handsfree import TurnFilter
+    from voice.recognition.glide_native_stt import NativeResult, NativeMetrics
+    result = NativeResult(phrase, phrase, NativeMetrics(40), 700)
+    assert not TurnFilter().accept(result, 100, 500)
+    turn = TurnFilter().accept(result, 100, 500, head=True)
+    d = Dialogue(Event(), Mock())
+    d.hands_free = d.live_voice = d.ambient_ready = True
+    controller.assistant_active = True
+    assert d.ambient(turn, controller, None, 750)
+    assert controller.client.set_button.call_count == count
+    assert controller.client.release_all.call_count == count
+    assert not d.ambient(turn, controller, None, 760)
+    assert controller.client.set_button.call_count == count

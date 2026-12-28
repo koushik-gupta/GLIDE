@@ -24,6 +24,7 @@ class NativeResult:
     metrics: NativeMetrics
     t_stt_complete_monotonic_ms: int
     native: bool = True
+    task_status: bool = False
 
 
 class RustSpeech:
@@ -53,7 +54,8 @@ class RustSpeech:
         if not isinstance(text, str) or len(text) > 1024:
             raise ValueError("Invalid transcript")
         return NativeResult(text, normalize_transcript(text),
-                            NativeMetrics((perf_counter()-started)*1000), now_monotonic_ms())
+                            NativeMetrics((perf_counter()-started)*1000), now_monotonic_ms(),
+                            task_status=final and data.get("status") is True)
 
     def reset(self):
         # Serialized behind any outstanding decode when the microphone is muted.

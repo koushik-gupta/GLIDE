@@ -58,7 +58,7 @@ External provider keys are omitted from local HTTP requests. The user controls w
 
 ## Windows acceptance checks
 
-1. Ask for an explanation, interrupt with “Glide stop”, then say “continue explaining”. Verify that a new question works after interruption. Use headphones. Add `--addressed-only` in noisy rooms and prefix every request with “Glide”. Native speech lacks Whisper confidence values, so high-risk direct pointer commands such as bare clicks are withheld.
+1. Ask for an explanation, interrupt with “Glide stop”, then say “continue explaining”. Verify that a new question works after interruption. Use headphones. Add `--addressed-only` in noisy rooms and prefix every request with “Glide”. Test “click” with head tracking armed and the pointer steady over a harmless target. Say “what’s left?” during a running task to hear progress.
 2. With an ordinary window in front, try “list visible controls”, “find the Settings button” and “open Notepad then list controls”. Try “which tab has Gmail open” in a supported browser. Only available UIA labels can be found. Set `GLIDE_PRIVATE` to semicolon-separated app or title fragments before launch to exclude additional windows. Verify that protected windows return no labels.
 3. In a disposable test window, ask “focus field Search” or “check box Word wrap” using the exact accessible name. Confirm with Y or cancel with X. Switch windows before confirming and verify rejection. Duplicate names, unavailable targets and uncertain states must stop the action. Check the window before retrying after any timeout. A dispatched action can finish after cancellation.
 

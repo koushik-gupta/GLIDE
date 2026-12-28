@@ -96,7 +96,7 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
     launch_with_catalog_state(goal, true, apps)
 }
 
-fn known_site_url(name: &str) -> Option<&'static str> {
+pub fn known_site_url(name: &str) -> Option<&'static str> {
     match name {
         "youtube" | "you tube" | "yt" => Some("https://www.youtube.com/"),
         "google docs" | "docs" | "google doc" => Some("https://docs.google.com/"),

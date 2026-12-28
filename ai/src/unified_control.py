@@ -175,7 +175,7 @@ class UnifiedControl:
         # Only the native keyboard gate may change the session state.
         if command not in POINTER_COMMANDS:
             return
-        if command in ("hold", "release", "scroll up", "scroll down", "stop scrolling"):
+        if command in ("click", "double click", "right click", "hold", "release", "scroll up", "scroll down", "stop scrolling"):
             self.message = "Tracking changed - please repeat"
         calibrating = command == "calibrate"
         if not self.armed:
@@ -281,3 +281,4 @@ class UnifiedControl:
                 self.message = "Holding"
             else:
                 self.release()
+                self.message = "Clicked"

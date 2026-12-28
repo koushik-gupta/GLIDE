@@ -91,6 +91,8 @@ The `--native` preset enables Rust voice, Windows UI Automation, streamed app pl
 
 | Say | What to look for |
 | --- | --- |
+| “Click”, “Double click” or “Right click” | In armed head mode, keep the target still until the click is acknowledged. |
+| “What’s left?” | During a running native task, GLIDE reports the step number. Recent verification counts stay available in the same session for two minutes. |
 | “Hold” → move your head → “Release” | With head tracking armed, keep still until **Holding** appears. GLIDE releases after eight seconds or if tracking is lost. |
 | “Scroll down” → “Scroll up” → “Stop scrolling” | Point at the area to scroll. Each direction runs for up to three seconds. |
 | “Close Notepad” | GLIDE requests a normal close for one matching window. You handle any save prompt. |

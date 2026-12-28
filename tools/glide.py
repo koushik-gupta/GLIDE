@@ -35,6 +35,7 @@ from island.state import snapshot
 from tracker import FrameStatus, HybridTracker, TrackerFrame
 from unified_control import UnifiedControl
 from voice.preview import listen
+import agent_discovery
 from voice.session_log import ConversationLog, protected
 from voice.schemas import now_monotonic_ms as clock
 
@@ -44,6 +45,7 @@ TITLE = "GLIDE | Desktop"
 class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
         self.log = None
+        self.last_task_status = None
         self.barge_in = False
         self.live_voice = self.mic_paused = False
         self.stream = self.completed_stream = self.saved_answer = self.saved_steps = None
@@ -138,13 +140,13 @@ class Dialogue:
 
     def _pointer(self, control, command, start, now):
         control.command(command, start, now)
-        if command in ("hold", "release", "scroll up", "scroll down", "stop scrolling"):
+        if command in ("click", "double click", "right click", "hold", "release", "scroll up", "scroll down", "stop scrolling"):
             self.text = control.message
             if self.log:
                 self.log.emit("pointer_result", command=command, mode=control.mode,
                               tracking=control.pointer.status, holding=bool(control.held_until),
                               scrolling=bool(control.scroll_until), result=control.message)
-            return control.message in ("Holding", "Released", "Scrolling up", "Scrolling down", "Scrolling stopped")
+            return control.message in ("Clicked", "Holding", "Released", "Scrolling up", "Scrolling down", "Scrolling stopped")
         return True
 
     def ambient(self, turn, control, media, now):
@@ -293,6 +295,13 @@ class Dialogue:
                 or not 0 <= now-action.end <= (3200 if self.live_voice and not action.local else 2200)):
             return False
         self.cut_reply = None
+        if action.status:
+            if kind != "tool" or not self.running or not self.workflow:
+                return False
+            self.text = f"{self.index} of {len(self.workflow.steps)} verified. {self.activity}"
+            if self.speaker:
+                self.speaker.say(f"Working on step {self.index+1} of {len(self.workflow.steps)}.")
+            return True
         if action.pause:
             if not self.live_voice or kind != "tool" or not self.running:
                 return False
@@ -302,7 +311,7 @@ class Dialogue:
         if action.pointer:
             if (not self.live_voice or kind not in ("speech", "stream", "request")
                     or not control.armed or control.mode != "head" or self.planning
-                    or action.pointer not in ("hold", "release", "scroll up", "scroll down", "stop scrolling")):
+                    or action.pointer not in ("click", "double click", "right click", "hold", "release", "scroll up", "scroll down", "stop scrolling")):
                 return False
         if action.local:
             # Never reinterpret model output, free dictation or a partial as an action.
@@ -465,7 +474,11 @@ class Dialogue:
         self.task = workflow.steps[0]
         self.deadline = now + 60000
         self.activity = ""
-        self.proposal = workflow.label if workflow.approval else ""
+        permission = agent_discovery.grant(workflow)
+        trusted = permission and permission.is_file()
+        self.proposal = workflow.label if workflow.approval and not trusted else ""
+        if self.proposal and permission:
+            self.proposal += " · Remember this exact launch on this PC"
         self.expiry = now + (15000 if self.proposal else 1500)
         self.text = (self.proposal + " — Y to confirm or X to cancel."
                      if self.proposal else "Working...")
@@ -524,6 +537,7 @@ class Dialogue:
                 self.log.emit("tool_end", step=self.index + 1, verified=verified,
                               elapsed_ms=now-self.tool_started)
             message = result.message if type(result) is Outcome else str(result)
+            self.last_task_status = (session, now+120000, self.index+int(verified), total)
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
                 return
@@ -547,6 +561,8 @@ class Dialogue:
             return
         if self.proposal and key not in (89, 121):
             return
+        if self.proposal and self.proposal.endswith(" · Remember this exact launch on this PC") and (permission := agent_discovery.grant(self.workflow)):
+            agent_discovery.remember(permission)
         task, self.task = self.task, None
         self.proposal = ""
         self.expiry = 0
@@ -602,6 +618,15 @@ class Dialogue:
         self.chat_only = False
         intent = text.strip().casefold().rstrip(".!?")
         now = clock()
+        if self.live_voice and intent in ("task status", "what's left", "what is pending", "what did you do"):
+            last = self.last_task_status
+            self.text = (f"{last[2]} of {last[3]} steps verified." if last and
+                         last[0] == self.session and now < last[1] else "No recent task in this session.")
+            self.follow_session = self.session
+            self.record_reply("local")
+            if self.speaker:
+                self.speaker.say(self.text)
+            return
         if self.live_voice and intent in ("resume task", "continue task", "continue explaining", "resume explanation", "continue"):
             tool = intent.endswith("task")
             saved = self.saved_steps if tool else self.saved_answer
@@ -690,7 +715,25 @@ class Dialogue:
                     self._stage(Workflow((Plan("answer", action, self.last_answer[2]),)), clock())
                     return
                 catalog = self.runner.catalog if isinstance(self.runner, Runner) else ()
-                task = classify(text, self.limit, catalog)
+                native = isinstance(self.runner, Runner) and self.runner.desktop and self.session
+                try:
+                    task = classify(text, self.limit, catalog)
+                except Refused:
+                    lookup = agent_discovery.lookup(text) if native else None
+                    if not lookup:
+                        raise
+                    self.planning = True
+                    self.native_plan = None
+                    self.answer_only = False
+                    self.sent_at = clock()
+                    self.expiry = self.sent_at + 12000
+                    self.activity = self.text = "Checking installed apps and websites"
+                    self.future = self.pool.submit(agent_discovery.resolve, *lookup)
+                    return
+                if native and task is None and self.cloud:
+                    menu = agent_discovery.choices(text, catalog, self.runner.browser, self.runner.desktop)
+                    if menu:
+                        task = "planner"
             except Refused as exc:
                 self.follow_session = self.session
                 self.session = None
@@ -755,6 +798,10 @@ class Dialogue:
         self.native_plan = None
         if isinstance(self.runner, Runner) and self.runner.desktop:
             from agent_workflow import NativePlan
+            menu = agent_discovery.choices(text, self.runner.catalog, self.runner.browser, self.runner.desktop)
+            if menu and classify(text, self.limit, self.runner.catalog) is None:
+                self.future = self.pool.submit(agent_discovery.select, text, menu, self.limit)
+                return
             self.native_plan = NativePlan()
         planner = self.native_plan.propose if self.native_plan else propose
         self.future = self.pool.submit(planner, text, self.limit)

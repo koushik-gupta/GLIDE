@@ -98,6 +98,18 @@ def find_window(app, exe, *, unique=False):
             packaged = (package_root and path.is_relative_to(package_root)
                         and path.relative_to(package_root).parts[0].startswith(packages[app][0])
                         and path.name.lower() == packages[app][1])
+            if app == "calculator" and path.name.lower() == "applicationframehost.exe":
+                # Some packaged apps put the visible window in a shared host.
+                children = []
+                win32gui.EnumChildWindows(hwnd, lambda child, _: children.append(child) or True, None)
+                for child in children:
+                    child_pid = win32process.GetWindowThreadProcessId(child)[1]
+                    candidate = Path(psutil.Process(child_pid).exe())
+                    if (candidate.is_relative_to(package_root)
+                            and candidate.relative_to(package_root).parts[0].startswith(packages[app][0])
+                            and candidate.name.lower() in ("calculatorapp.exe", "calculator.exe")):
+                        packaged = True
+                        break
             if path == exe or packaged:
                 windows.append(hwnd)
         except (psutil.Error, OSError):
@@ -151,10 +163,12 @@ def close_window(app, exe, label, valid):
     if not hwnd:
         return Outcome(f"No matching {label} window found.")
     identity = win32process.GetWindowThreadProcessId(hwnd)
-    if (not win32gui.IsWindowEnabled(hwnd) or win32gui.GetWindow(hwnd, 4)  # GW_OWNER
-            or win32gui.GetClassName(hwnd) == "#32770"
-            or excluded(label, exe.name, win32gui.GetWindowText(hwnd))):
-        raise Refused("Protected window or open dialog. Close it manually.")
+    if excluded(label, exe.name, win32gui.GetWindowText(hwnd)):
+        raise Refused("Window excluded by privacy settings.")
+    owner = win32gui.GetWindow(hwnd, 4)
+    if (not win32gui.IsWindowEnabled(hwnd) or (owner and win32gui.IsWindowVisible(owner))
+            or win32gui.GetClassName(hwnd) == "#32770"):
+        raise Refused("Close the active dialog first.")
     if (not valid() or find_window(app, exe, unique=True) != hwnd
             or win32process.GetWindowThreadProcessId(hwnd) != identity or not valid()):
         return Outcome("Window changed or request cancelled.")
@@ -174,9 +188,15 @@ def perform(plan, valid, retries=2):
     plan.validate()
     if not valid():
         return Outcome("Cancelled before launch.")
-    web = plan.tool in ("visit", "search", "domain")
+    if plan.tool == "store":
+        exe = executable("explorer")
+        if not valid():
+            return Outcome("Cancelled before launch.")
+        spawn(exe, ["shell:AppsFolder\\" + plan.query])
+        return Outcome("Sent launch request for " + plan.target + ". Window not yet verified.")
+    web = plan.tool in ("visit", "search", "domain", "site")
     folder = plan.tool == "folder"
-    app = "explorer" if folder else browser() if web or plan.target == "browser" else plan.target
+    app = "explorer" if folder else browser() if (web and plan.tool != "site") or plan.target == "browser" else plan.target
     label = plan.target if plan.app else APPS[app]
     args = []
     if web:

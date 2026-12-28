@@ -38,6 +38,13 @@ pub struct AppCatalog {
 }
 
 impl AppCatalog {
+    #[cfg(windows)]
+    pub fn store_index() -> Self {
+        let catalog = Self::default();
+        platform::index_start_apps_uwp(&catalog);
+        catalog
+    }
+
     pub fn new_indexed() -> Self {
         let catalog = Self::default();
         catalog.refresh_fast();

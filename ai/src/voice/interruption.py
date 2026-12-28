@@ -22,6 +22,7 @@ class Interruption:
     local: str = ""
     pause: bool = False
     pointer: str = ""
+    status: bool = False
 
 
 def echo(heard, spoken):
@@ -45,10 +46,12 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         return None
     if echo(text, spoken) or echo(result.transcript_raw, spoken):
         return None
+    if live and target[0] == "tool" and getattr(result, "task_status", False):
+        return Interruption(target, start, end, status=True)
     if live and head and target[0] in ("speech", "request", "stream"):
         from .commands import interpret
         command = interpret(re.sub(r"^(?:hey )?glide ", "", text))
-        if command in ("hold", "release", "scroll up", "scroll down", "stop scrolling") and not echo(command, spoken):
+        if command in ("click", "double click", "right click", "hold", "release", "scroll up", "scroll down", "stop scrolling") and not echo(command, spoken):
             return Interruption(target, start, end, pointer=command)
     if live and target[0] == "tool" and re.fullmatch(r"(?:glide )?pause (?:the )?task", text):
         return Interruption(target, start, end, pause=True)

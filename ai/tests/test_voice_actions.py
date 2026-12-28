@@ -79,3 +79,53 @@ def test_plain_search_routes_to_extension_without_playing(phrase,new):
 def test_rank_and_new_tab_are_separate_from_query():
     step, = classify("Search YouTube for jazz and play the second video in a new tab", 3).steps
     assert step == Plan("web", "youtube2", "jazz", new_tab=True)
+
+
+def test_recent_session_commands():
+    assert classify(addressed("Refresh app"), 4).steps == (Plan("refresh", ""),)
+    assert classify(addressed("search for Java course and play the first video"), 4).steps == (
+        Plan("web", "youtube", "Java course"),)
+    with pytest.raises(Refused):
+        classify("search for jazz on Google and play the first video", 4)
+
+
+def test_native_resolution_and_local_grant(tmp_path, monkeypatch):
+    import agent_discovery as discovery
+    import glide_native
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    worker = Mock()
+    monkeypatch.setattr(glide_native, "Worker", lambda _: worker)
+    worker.call.return_value = dict(ids=["Example.App_abcdefghijklm!App"], site=None)
+    flow = discovery.resolve(*discovery.lookup("Open WhatsApp"))
+    assert flow.steps[0].tool == "store"
+    grant = discovery.grant(flow)
+    assert not grant.exists()
+    discovery.remember(grant)
+    assert grant.exists()
+    worker.call.return_value = dict(ids=[], site="https://excalidraw.com/")
+    for phrase, browser in [("Open Excel Draw on Chrome", "chrome"),
+                            ("Open eggs, jelly, draw on edge", "edge")]:
+        assert discovery.lookup(phrase) == ("excalidraw", browser)
+        flow = discovery.resolve("excalidraw", browser)
+        assert not discovery.grant(flow).exists()
+        assert flow.steps[0].url == "https://excalidraw.com/"
+    worker.call.return_value = dict(ids=["cmd.exe /c anything"])
+    with pytest.raises(Refused):
+        discovery.resolve("unknown", "browser")
+    assert not discovery.lookup("Open Notepad and close Calculator")
+
+
+def test_dynamic_menu_review(monkeypatch):
+    import agent_discovery as discovery
+    import glide_assistant
+    text = addressed("Help me get Notepad and Calculator ready")
+    assert text
+    menu = discovery.choices(text, (), False, False)
+    assert [s.target for s in menu] == ["calculator", "calculator", "notepad", "notepad"]
+    monkeypatch.setattr(glide_assistant, "ask", lambda *a, **k: '{"steps":[2,0]}')
+    result = discovery.select(text, menu, 4)
+    assert result.approval and result.steps == (Plan("open","notepad"), Plan("open","calculator"))
+    for invalid in ('{"steps":[0,0]}','{"steps":[-1]}','{"steps":[true]}','{"steps":[]}', '{"steps":[5]}'):
+        monkeypatch.setattr(glide_assistant, "ask", lambda *a, **k: invalid)
+        with pytest.raises(glide_assistant.AssistantError):
+            discovery.select(text, menu, 4)

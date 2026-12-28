@@ -3,6 +3,7 @@ mod bot;
 mod search;
 mod agenda;
 mod local;
+pub use local::known_site_url;
 #[cfg(test)]
 mod dive4_tests;
 pub mod arena;
