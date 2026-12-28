@@ -1,346 +1,245 @@
-<!-- GLIDE project README: local SMIL animation + readme-typing-svg + Shields.io. -->
-
 <p align="center">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=34&duration=2600&pause=900&color=7CFFB2&center=true&vCenter=true&repeat=true&width=760&height=66&lines=GLIDE;Move+naturally.+Control+directly.;A+more+natural+desktop+experience." alt="GLIDE — move naturally, control directly" />
+  <img src="docs/assets/glide-manta.gif" width="100%" alt="GLIDE — animated manta glider beside a pulsing voice waveform. Head, hand and voice control." />
 </p>
 
 <p align="center">
-  <strong>A hand-first, cross-platform desktop interaction system.</strong><br/>
-  One shared interaction core, with native input backends for Windows, macOS and Linux as implementation progresses.
+  <strong>Move the pointer with your head or hand. Use your voice for the next step.</strong><br/>
+  A Windows desktop accessibility prototype with a floating assistant and optional browser automation.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/CURRENT%20PROTOTYPE-WINDOWS-17231D?style=flat-square&logo=windows&logoColor=91F5B4" alt="Current prototype baseline: Windows" />
-  <img src="https://img.shields.io/badge/PYTHON-3.11-17231D?style=flat-square&logo=python&logoColor=91F5B4" alt="Python 3.11" />
-  <img src="https://img.shields.io/badge/C%2B%2B-20-17231D?style=flat-square&logo=cplusplus&logoColor=91F5B4" alt="C++20" />
-  <img src="https://img.shields.io/badge/INTERFACE-REACT%20%2B%20VITE-17231D?style=flat-square&logo=react&logoColor=91F5B4" alt="React and Vite" />
-  <a href="https://github.com/koushik-gupta/GLIDE/actions/workflows/cpp-engine-windows.yml">
-    <img src="https://img.shields.io/badge/CI-WINDOWS%20BACKEND%20BUILD%20%26%20TESTS-17231D?style=flat-square&logo=githubactions&logoColor=91F5B4" alt="Windows native backend build and test workflow" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="#the-idea">The idea</a> ·
-  <a href="#interaction-in-motion">Interaction</a> ·
-  <a href="#capabilities">Capabilities</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#under-the-hood">Architecture</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#browser-extension">Browser extension</a> ·
+  <a href="#privacy-and-control">Privacy</a> ·
   <a href="#development">Development</a>
 </p>
 
 ---
 
-## The idea
+## Meet GLIDE
 
-**GLIDE turns natural movement into desktop control.**
+Imagine you're writing code and want to look up a tutorial. Say **“Search YouTube for dynamic programming and play the second video.”** With the browser extension connected, GLIDE can search in a background tab, check the result twice and report whether playback started. Your pointer stays where you left it.
 
-The goal is simple: make interacting with a computer feel less tied to a physical mouse. A webcam reads hand and face landmarks; the shared interaction core interprets movement and gestures; the selected native backend delivers pointer input to the operating system. The current prototype is Windows-specific; the approved target architecture adds macOS and Linux backends.
+You can also use GLIDE without a camera, browser extension or cloud account. Start with the microphone preview, then enable the parts you need.
 
-The product is being built around three complementary modalities:
-
-| Modality | Role |
-|---|---|
-| **Hand** | Primary control for pointer movement, pinch interactions and scrolling |
-| **Gaze** | Pointer positioning, with calibration and smoothing |
-| **Voice** | A future explicit, allow-listed action layer — never arbitrary command execution |
-
-Voice interaction is a roadmap item, not an implemented feature. The current Python prototype also retains some legacy gaze behaviour: fixation-based cursor jumps are implemented, while wink clicking is disabled by default.
-
-## Interaction in motion
+| Interaction | How it works | What you need |
+| --- | --- | --- |
+| **Head tracking** | Move from a calibrated neutral pose to steer across extended displays. | Webcam and C++ input engine |
+| **Hand tracking** | Steer with your hand and use pinch gestures for pointer actions. | Webcam and hand mode |
+| **Voice** | Give local commands, interrupt replies and pick up a recent explanation. | Microphone, local recognizer and a model for general questions |
+| **Guidance** | Find named controls and draw a temporary, click-through highlight. | Rust helper and an app with accessible controls |
+| **Browser** | Inspect granted page headings or select a YouTube result by position. | Chrome or Edge and the paired extension |
+| **Productivity** | Save draft revisions, inspect a project README and check Python syntax locally. | Bundled tools and an explicitly configured folder for project reads |
 
 <p align="center">
-  <img src="docs/assets/glide-interaction-loop.gif" alt="Animated interaction flow for the current Windows prototype: webcam capture moves through the Python controller to Windows pointer input. C++ and the desktop interface are shown separately." width="100%" />
+  <img src="docs/images/glide-assistant.png" width="65%" alt="The floating GLIDE assistant panel"/>
+  <br/><sub>The floating assistant shows listening state, progress and requests for confirmation.</sub>
 </p>
 
-<p align="center">
-  <sub>The animated pulse illustrates the current Windows-specific Python prototype path; it is not a live telemetry feed. <a href="docs/assets/glide-interaction-loop.svg">View the static SVG version</a>.</sub>
-</p>
+## Quick start
 
-## Capabilities
+**Target platform** · Windows 11 x64 · Python 3.11 · CMake · Visual Studio C++ Build Tools with a recent Windows SDK and C++/WinRT headers. The integrated assistant on this branch targets Windows. Other platform backends have different levels of support.
 
-<p align="center">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=500&size=15&duration=1900&pause=650&color=91F5B4&center=true&vCenter=true&repeat=true&width=700&height=32&lines=HAND+TRACKING;PINCH+TO+CLICK+%2F+DRAG;TWO-FINGER+SCROLLING;GAZE-BASED+POINTER+POSITIONING" alt="Hand tracking, pinch interactions, scrolling, and gaze-based pointer positioning" />
-</p>
+### 1. Check your microphone
 
-| Available in the Python prototype | What it does |
-|---|---|
-| **Hand tracking** | Detects hand landmarks through MediaPipe |
-| **Pointer movement** | Uses filtered relative hand movement and pointer acceleration |
-| **Pinch interaction** | Handles click and held-button drag states |
-| **Two-finger scrolling** | Scrolls vertically with adjustable speed and direction |
-| **Gaze positioning** | Uses fixation/dwell logic to reposition the pointer |
-| **Physical mouse override** | Gives control back to the physical mouse when it is moved in the current Windows prototype |
-| **Debug HUD** | Shows the camera feed and controller state |
-| **CSV telemetry** | Can record per-frame controller data for debugging |
-
-These are prototype capabilities. Accuracy and responsiveness depend on camera quality, lighting, hand visibility, distance, and display setup.
-
-<details>
-<summary><strong>Controls and optional modes</strong></summary>
-
-| Input | Behaviour |
-|---|---|
-| Move your hand | Move the pointer while hand control is active |
-| Pinch | Click or hold for a drag |
-| Two-finger gesture | Scroll vertically |
-| Press <kbd>R</kbd> in the preview | Run five-point gaze calibration |
-| Press <kbd>Q</kbd> or <kbd>Esc</kbd> in the preview | Exit |
-| Press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the terminal | Stop the Python process |
-
-Optional command-line modes:
-
-- <code>--calibrate</code> runs gaze calibration at startup.
-- <code>--swipe</code> enables horizontal swipe navigation.
-- <code>--winks</code> enables the legacy wink-click path; it is off by default.
-- <code>--no-scroll</code> disables two-finger scrolling.
-- <code>--trace path/to/file.csv</code> records controller telemetry.
-
-Calibration is currently held in memory and is not persisted after the process exits. Keep the physical mouse accessible as an override while testing.
-
-</details>
-
-## Project status
-
-GLIDE is a work in progress. The repository contains multiple components, but they are not yet one fully integrated runtime.
-
-| Component | Current state |
-|---|---|
-| Python vision and control | <img src="https://img.shields.io/badge/ACTIVE%20PROTOTYPE-91F5B4?style=flat-square&labelColor=17231D" alt="Active prototype" /> |
-| C++ native input engine | <img src="https://img.shields.io/badge/BUILDS%20%26%20TESTS-91F5B4?style=flat-square&labelColor=17231D" alt="Builds and tests" /> Separate from the active Python path |
-| React + Vite interface | <img src="https://img.shields.io/badge/IN%20DEVELOPMENT-D7B56D?style=flat-square&labelColor=17231D" alt="In development" /> |
-| Rust desktop service | <img src="https://img.shields.io/badge/INTEGRATION%20WORK-D7B56D?style=flat-square&labelColor=17231D" alt="Integration work" /> |
-| Voice commands | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
-| Persistent gaze calibration | <img src="https://img.shields.io/badge/PLANNED-88958E?style=flat-square&labelColor=17231D" alt="Planned" /> |
-
-**Important:** the currently runnable controller is <code>ai/src/main_hybrid.py</code>. It sends input directly through Python's Windows input layer; this is a prototype implementation detail, not the target architecture. The C++ engine has its own IPC server and input routing, but the active Python controller does not yet send events through it. The approved migration is to make the shared Python worker send versioned intents through user-scoped local IPC to the C++ native input engine, with Win32, Quartz/CoreGraphics, XTest and Portal + EIS/libei backends. Launching both processes does not connect them.
-
-## Quick start — current Windows prototype
-
-This quick start runs the existing Windows-specific prototype. It does not imply that macOS or Linux runtime backends are implemented yet.
-
-### Requirements
-
-- Windows 10 or Windows 11 (64-bit)
-- Python 3.11 recommended
-- A working webcam
-- Git
-
-### 1 · Get the source
+Run these commands in PowerShell. The preview prints recognized speech and timing without controlling the desktop or sending a chat request. The first run may download model files.
 
 ~~~powershell
-git clone https://github.com/koushik-gupta/GLIDE.git
+git clone --branch architecture/agentic-multimodal-upgrade --single-branch https://github.com/koushik-gupta/GLIDE.git
 cd GLIDE
-~~~
-
-The repository is private, so your GitHub account must have access.
-
-### 2 · Prepare Python
-
-~~~powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r ai\requirements.txt
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install --upgrade pip
+& $py -m pip install -r ai/requirements.txt -r ai/requirements-voice-preview.txt
+& $py tools/voice_preview.py --live
 ~~~
 
-### 3 · Launch GLIDE
+Say **“Open Calculator”** and look for the final transcript. Press **Ctrl+C** to exit the preview. Keep the same PowerShell session for the following commands.
+
+### 2. Build the Windows components
 
 ~~~powershell
-.\.venv\Scripts\python.exe ai\src\main_hybrid.py --show
+cmake -S . -B build-windows -A x64
+cmake --build build-windows --config Release --target gestureflow_core glide_perception glide_browser --parallel
+$engine = ".\build-windows\bin\Release\gestureflow_core.exe"
 ~~~
 
-A camera preview/HUD should appear after the webcam opens successfully.
+### 3. Choose a launch mode
 
-To start with the five-point gaze calibration:
+**First session** · Try voice alone with the Python recognizer. Remove `--voice-only` to use the webcam. Add `--mode hand` to start in hand mode.
 
 ~~~powershell
-.\.venv\Scripts\python.exe ai\src\main_hybrid.py --show --calibrate
+& $py tools/glide.py --enable-cursor --assistant --voice-only --liquid --engine $engine
 ~~~
 
-> **First test:** use a clear desktop and a harmless window such as Notepad. Keep your physical mouse close so you can immediately take back control.
+**Native session** · Install stable x64 MSVC Rust with rustup. Close GLIDE, build the helper and install one voice pack. The optional microphone check opens the device twice and discards the samples.
 
-## Under the hood
-
-The main path below is the part that currently runs on Windows only. The supporting components are shown separately so the diagram does not imply integrations that are not active yet.
-
-~~~mermaid
-flowchart LR
-    CAM[Webcam] --> MP[MediaPipe]
-    MP --> PY[Python controller]
-    PY --> WIN[Windows pointer]
-
-    subgraph SUPPORT[Supporting components]
-      CPP[C++ input engine]
-      RS[Rust service]
-      UI[React + Vite interface]
-      RS <--> UI
-    end
-
-    PY -. integration work .-> CPP
-    RS -. lifecycle integration .-> PY
-    RS -. lifecycle integration .-> CPP
+~~~powershell
+& $py tools/build_buadive.py --install-voice cohere
+& $py tools/check_native.py --mic
+& $py tools/glide.py --enable-cursor --native --liquid --watch-workspace --engine $engine
 ~~~
 
-### Target cross-platform architecture
+The `--native` preset enables Rust voice, Windows UI Automation, streamed app planning, live captions and cursor avoidance. Add `--browser` after [pairing the extension](#browser-extension). For Python speech with native desktop tools, use `--assistant --rust-uia` instead of `--native`.
 
-The diagram below is the **approved GLIDE architecture and implementation target**. It expands the current prototype into one shared vision and interaction pipeline, one native input router, and OS-specific adapters. It is a design target, not a claim that all backends are already implemented or connected.
+> [!IMPORTANT]
+> The desktop launcher can move the real pointer and perform actions. Start with a harmless window and keep a physical mouse available. **Ctrl+Shift+Q** is the emergency stop.
+
+## Try it
+
+| Say | What to look for |
+| --- | --- |
+| “Center” or “Calibrate” | The pointer returns to the current monitor's center. Hold still during calibration. |
+| “Explain recursion” → “Glide stop” → “Continue explaining” | With a model configured, GLIDE can resume a recent answer or restart the interrupted question within the same session. The bookmark lasts up to two minutes. |
+| “Open Notepad then list controls” | The native worker checks the foreground application before reading its controls. |
+| “Show me where the Settings button is” | A mint outline appears around a unique accessible match. Try “List controls” to check the exact name. |
+| “What changed in this window?” | Native workspace watching compares recent filtered control names within the same window. |
+| “Which tab has Gmail open?” | Windows UI Automation checks accessible tab titles in the foreground browser. |
+| “Click the first video” | The extension checks a supported YouTube home or results page and opens the selected video. |
+| “Create a draft saying First paragraph” → “Append more details to my draft” | Each confirmed edit saves a separate copy. “Undo last draft edit” saves the preceding version again. |
+
+## Architecture
+
+### Desktop control
+
+Python coordinates tracking, speech and the interface. The C++ engine owns pointer input. Native accessibility operations and browser requests use separate channels so supported tasks can leave the pointer alone.
 
 ~~~mermaid
 flowchart TB
-  subgraph APP["GLIDE desktop application"]
-    direction TB
-
-    subgraph RUST["Rust desktop shell and service"]
-      direction LR
-      HOST["Native window, tray and WebView host"]
-      API["Loopback settings API"]
-      UI["React + Vite settings UI"]
-      SUP["Process supervisor"]
-      CONFIG["Versioned configuration"]
-      PERM["Permission and capability service"]
-      HOST --> UI
-      UI <--> API
-      SUP --> CONFIG
-      SUP --> PERM
-    end
-
-    subgraph PY["Shared Python vision and interaction worker"]
-      direction LR
-      CAM["Camera provider"]
-      MP["MediaPipe vision"]
-      LAND["Landmark and feature pipeline"]
-      GEST["Gesture and gaze estimators"]
-      POLICY["Interaction policy and pointer arbitration"]
-      CAM --> MP --> LAND --> GEST --> POLICY
-    end
-
-    subgraph CPP["C++ native input engine"]
-      direction LR
-      IPC["Local IPC transport"]
-      VALID["Protocol validation"]
-      ROUTER["Input router and safety gate"]
-      BACKEND["Platform-independent input interface"]
-      IPC --> VALID --> ROUTER --> BACKEND
-    end
-
-    subgraph OS["Native operating-system backends — select one"]
-      direction LR
-      WIN["Windows · Win32"]
-      MAC["macOS · Quartz"]
-      X11["Linux X11 · XTest"]
-      WAY["Linux Wayland · Portal + EIS/libei"]
-    end
-
-    POLICY -- "Versioned input intents" --> IPC
-    BACKEND --> WIN
-    BACKEND --> MAC
-    BACKEND --> X11
-    BACKEND --> WAY
-
-    SUP -. "Starts and monitors" .-> PY
-    SUP -. "Starts and monitors" .-> CPP
-    PERM -. "Capabilities and permissions" .-> BACKEND
-  end
+    Cam["Webcam"] --> Track["Head or hand tracking"]
+    Mic["Microphone"] --> Speech["Local speech recognition"]
+    Track --> Control["Python session controller"]
+    Speech --> Control
+    Control --> UI["PySide6 floating assistant"]
+    Control -->|Windows named pipe| Core["C++ input router"]
+    Core --> Pointer["Windows pointer and buttons"]
+    Control --> Policy["Task policy and approval"]
+    Policy --> Rust["Rust UI Automation"]
+    Policy --> Web["Browser relay"]
+    Policy --> MCP["Local MCP tools"]
+    Rust --> Result["Observe and report outcome"]
+    Web --> Result
+    MCP --> Result
+    Result --> UI
+    classDef accent fill:#103932,stroke:#6ddbb1,color:#e1fff3
+    class Control,Policy,Result accent
 ~~~
 
-<p align="center">
-  <sub><strong>One shared product, one input contract, platform-specific native adapters.</strong></sub>
-</p>
+### Voice and task routing
 
-The operating-system backend arrows are alternatives selected for the active platform/session, not simultaneous input paths. The current prototype is Windows-only; the other backends are target work and must not be represented as implemented until tested. Linux Wayland support depends on the compositor's consent-backed portal and EIS/libei support.
+The microphone feeds one selected recognizer. Partial transcripts support captions and interruption. A completed request goes through local routing before any model-assisted planning.
 
-For the complete design—including IPC contracts, permission handling, coordinate mapping, safety/watchdogs, packaging, CI and the migration plan—see the [Cross-platform architecture specification](docs/12_CROSS_PLATFORM_ARCHITECTURE.md).
+~~~mermaid
+flowchart TD
+    Audio["Speech activity"] --> Decode["Whisper or native recognition"]
+    Decode --> Filter{"Addressed to GLIDE?"}
+    Filter -->|No| Ignore["Discard"]
+    Filter -->|Yes| Intent{"Request type"}
+    Intent -->|Stop| Cancel["Cancel active work"]
+    Intent -->|Known task| Check["Validate supported steps"]
+    Intent -->|Question| Chat["Selected chat model"]
+    Intent -->|Complex task| Plan["Stream or generate plan"]
+    Plan --> Check
+    Check --> Review{"Review required?"}
+    Review -->|Yes| Confirm{"Approved with Y?"}
+    Confirm -->|No| Cancel
+    Confirm -->|Yes| Run["Run and verify each step"]
+    Review -->|No| Run
+    Run --> Feedback["Display result"]
+    Chat --> Feedback
+    Chat --> Voice["Stream spoken sentences"]
+~~~
+
+The Rust planner parses supported app steps as they arrive. GLIDE waits for the complete validated plan and approval before dispatching model-generated actions. A failed verification stops the workflow. Cancellation cannot undo an action already sent.
+
+## Browser extension
+
+The [GLIDE Local Browser extension](browser/) connects a Chrome or Edge tab to the local relay. It can read webpage structure that desktop accessibility APIs may omit. GLIDE's tracking, chat and native tab inspection can run without it.
+
+~~~mermaid
+sequenceDiagram
+    participant G as GLIDE
+    participant R as Native relay
+    participant E as Extension
+    participant Y as YouTube tab
+    G->>R: Select the second video
+    R->>E: Request with expiry
+    E->>Y: Read eligible results
+    Y-->>E: Video ID, title and document
+    E->>Y: Recheck target before opening
+    alt Same target and valid request
+        E->>Y: Open video and check playback
+        E-->>R: Verified or unverified
+    else Tab or result changed
+        E-->>R: Stop without replaying
+    end
+    R-->>G: Report outcome
+~~~
 
 <details>
-<summary><strong>Technology and responsibilities</strong></summary>
+<summary><strong>Pair Chrome or Edge</strong></summary>
 
-| Layer | Stack | Responsibility |
-|---|---|---|
-| Vision and control | Python, MediaPipe, OpenCV, NumPy | Capture, landmark tracking and hand/gaze interpretation |
-| Native input engine | C++20, CMake | Shared routing and safety; Win32 is the current implementation baseline, with Quartz/CoreGraphics, XTest and Portal + EIS/libei as target backends |
-| Desktop service | Rust, TAO/WRY, Tokio, Axum | Shared desktop shell/service foundation; WRY uses the platform webview provided by each OS |
-| Interface | React 19, Vite, Tailwind CSS | Settings interface |
-| Tests and automation | pytest, CTest, GitHub Actions | Regression checks and Windows C++ build/test workflow |
+1. Visit `edge://extensions` or `chrome://extensions`. Enable Developer mode, choose **Load unpacked** and select the repository's `browser` folder.
+2. Pin the extension and copy its ID. Replace `YOUR_EXTENSION_ID` below. Use `chrome` in place of `edge` for Chrome.
+3. Launch GLIDE with browser support, then click the extension once on a regular HTTPS page.
+
+~~~powershell
+& $py tools/register_browser.py edge YOUR_EXTENSION_ID
+& $py tools/glide.py --enable-cursor --native --liquid --browser --watch-workspace --engine $engine
+~~~
+
+**ON** means the native messaging port opened. Page permissions, consent dialogs, ads and autoplay restrictions can still affect results. Reload the extension after browser code updates. Register again if its ID or build location changes.
 
 </details>
+
+## Models and local tools
+
+Local commands work without an API key. For conversation and planning, select one provider in the root `.env` file and restart GLIDE. Keep keys out of commits, logs and screenshots.
+
+| GLIDE_PROVIDER | Configuration |
+| --- | --- |
+| `groq` (default) | Set `GROQ_API_KEY`. |
+| `openai` or `gemini` | Set the matching `OPENAI_API_KEY` or `GEMINI_API_KEY` and `GLIDE_LLM_MODEL`. |
+| `ollama` or `lmstudio` | Start the local server on port 11434 or 1234 respectively. Set `GLIDE_LLM_MODEL` to an installed model. |
+
+Use `GLIDE_FAST_MODEL` and `GLIDE_REASONING_MODEL` for separate routing. Streaming and structured responses depend on the selected model.
+
+To enable the bundled read-only MCP project tools, set `$env:GLIDE_PROJECT = (Get-Location).Path` in a trusted project folder before launching GLIDE. Try **“Read the README”** or **“List project files.”** Remove the variable to disable these reads.
+
+## Privacy and control
+
+| Shortcut | Effect |
+| --- | --- |
+| **Ctrl+Shift+G** | Arm or pause pointer control |
+| **Ctrl+Shift+Q** | Emergency stop |
+| **Alt+Shift+Space** | Toggle the live microphone |
+| **Ctrl+Alt+Home** | Center the pointer on the current display |
+| **Y** / **X** | Confirm a pending proposal or cancel |
+| **Hold Ctrl** | Keep the folded logo still while approaching it |
+
+- **Audio** · Recognition runs locally. Accepted chat and planning requests can reach your chosen provider. Use `--review-questions` to review requests first.
+- **Screen** · Workspace watching uses window and accessibility metadata. It cannot interpret every pixel, diagram or PDF. Use `GLIDE_PRIVATE` for additional semicolon-separated app or title exclusions. Filtering is heuristic.
+- **History** · Local conversation logs are enabled by default. Use `--no-conversation-log` to disable them. Drafts are saved under `%LOCALAPPDATA%\GLIDE\Drafts`.
+- **Reliability** · Recognition, display scaling, accessibility support and playback behavior vary by device and application. Test on your target Windows machine before relying on hands-free operation.
 
 ## Development
 
-<details>
-<summary><strong>Python · run the test suite</strong></summary>
+| Area | Start here |
+| --- | --- |
+| Session orchestration | [Desktop launcher](tools/glide.py) · [Task policy](ai/src/agent_policy.py) · [Workflows](ai/src/agent_workflow.py) |
+| Speech and interface | [Voice pipeline](ai/src/voice/) · [Floating UI](ai/src/island/) · [Manta renderer](ai/src/island/art.py) |
+| Native components | [C++ engine](core/) · [Rust integration](native/buadive/) · [Build and acceptance checks](native/buadive/README.md) |
+| Local tools | [MCP client](ai/src/agent_mcp.py) · [MCP server](ai/src/agent_server.py) · [Browser extension](browser/) |
+| Guides | [Documentation index](docs/00_INDEX.md) · [Live assistant guide](docs/27_LIVE_AGENT.md) · [UI guide](docs/25_GLIDE_ISLAND.md) |
 
-From the repository root:
-
-~~~powershell
-.\.venv\Scripts\python.exe -m pytest ai\tests -q
-~~~
-
-The last recorded full Python audit had one failing test. Run the suite locally and inspect the result; do not assume it is green.
-
-</details>
-
-<details>
-<summary><strong>C++ · build and run regression tests</strong></summary>
-
-Requires CMake and Visual Studio C++ build tools on Windows.
+Run the focused Python tests from the repository root. The browser fixtures use Node.js.
 
 ~~~powershell
-cmake -S . -B build -A x64 -DBUILD_TESTING=ON
-cmake --build build --config Debug --parallel
-ctest --test-dir build -C Debug --output-on-failure
+& $py -m pytest -q ai/tests/test_buadive.py ai/tests/test_native_workflows.py ai/tests/test_phase10.py
+node browser/test_observe.js
+node browser/test_worker.js
 ~~~
 
-The executable is produced under <code>build/bin/Debug/</code>. The C++ engine is a separately testable component and is not currently the input backend used by the Python prototype.
-
-The same Windows build and CTest steps are defined in [the GitHub Actions workflow](.github/workflows/cpp-engine-windows.yml).
-
-</details>
-
-<details>
-<summary><strong>Interface · run the Vite development server</strong></summary>
-
-~~~powershell
-cd ui
-npm ci
-npm run dev
-~~~
-
-For a production build:
-
-~~~powershell
-npm run build
-~~~
-
-This starts/builds the interface only. It does not automatically start the Rust service or connect the Python controller.
-
-</details>
-
-## Safety first
-
-The current Windows prototype can move the real Windows pointer and send mouse-button events. The target architecture routes such actions through the platform backend selected for the user's OS/session.
-
-- Test with a harmless window and avoid destructive controls.
-- Keep the physical mouse accessible to override vision control.
-- Do not test while unsaved work or sensitive forms are open.
-- Exit with <kbd>Q</kbd>, <kbd>Esc</kbd>, or <kbd>Ctrl</kbd> + <kbd>C</kbd>.
-
-The Python runtime attempts to release held mouse buttons during shutdown. The standalone C++ prototype has its own pause/emergency controls; their global-shortcut integration is platform-dependent and they do not currently protect the active Python controller.
-
-## Explore the project
-
-- [Documentation index](docs/00_INDEX.md) — start here
-- [Project overview](docs/01_PROJECT_OVERVIEW.md)
-- [System architecture](docs/02_SYSTEM_ARCHITECTURE.md)
-- [Gesture engine](docs/03_GESTURE_ENGINE.md)
-- [Multimodal interaction plan](docs/11_MULTIMODAL_INTERACTION_PLAN.md)
-- [Cross-platform architecture](docs/12_CROSS_PLATFORM_ARCHITECTURE.md) — Windows, macOS and Linux target
-
----
-
-<p align="center">
-  <strong>GLIDE</strong><br/>
-  <sub>Natural interaction, built one reliable gesture at a time.</sub>
-</p>
-
-<p align="center">
-  <sub>Animated interaction map: local GIF · Static fallback: SVG · Animated text: <a href="https://github.com/DenverCoder1/readme-typing-svg">readme-typing-svg</a> · Badges: <a href="https://shields.io/">Shields.io</a></sub>
-</p>
+**Source credits** · GLIDE includes selected [BUADive](https://github.com/AliSharjeell/BUADive) Rust components and bundled Inter fonts. See the [third-party notices](native/buadive/vendor/NOTICE.md) for provenance and licensing details. The animated header uses GLIDE's own manta renderer.
