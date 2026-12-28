@@ -49,6 +49,19 @@ class UtteranceManager:
     @property
     def active_utterance_id(self): return self._utterance_id if self._in_speech else ""
 
+    def partial_audio(self):
+        """Take a private snapshot for an advisory decode, never a dispatch."""
+        if self._in_speech and self._active_frames:
+            return np.concatenate([f.samples for f in self._active_frames])
+
+    @property
+    def speech_ms(self):
+        return self._speech_accum_ms
+
+    @property
+    def silence_ms(self):
+        return self._silence_accum_ms
+
     def process_frame(self,frame:AudioFrame,vad:VadFrameAssessment)->Tuple[Optional[SpeechOnsetSignal],Optional[CompletedUtterance]]:
         if vad.suppressed_by_tts:
             self.reset(); return None,None

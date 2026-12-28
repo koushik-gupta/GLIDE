@@ -13,6 +13,7 @@ from .audio.capture import AudioCapture, AudioCaptureConfig
 from .audio.utterance_manager import UtteranceConfig, UtteranceManager
 from .audio.vad import SileroVadDetector
 from .interruption import recognize
+from .live import LivePreview
 from .handsfree import QuietGate, TurnFilter, retry_candidate
 from .commands import COMMANDS, CommandFilter, Decision
 from .recognition import FasterWhisperSttProvider, SttConfig
@@ -110,8 +111,11 @@ def _listen_once(args, stop, events, recovering=False):
     failed = Event()
     request = getattr(args, "question", None)
     ambient = desktop and request is not None and getattr(args, "hands_free", False)
+    live = ambient and getattr(args, "live_voice", False)
+    mic_paused = getattr(args, "mic_paused", None) if live else None
     log = getattr(args, "session_log", None)
-    turn_filter = TurnFilter()
+    limit_ms = 16000 if live else 8000
+    turn_filter = TurnFilter(limit_ms-400)
     gate = QuietGate()
     generation = 0
 
@@ -164,7 +168,7 @@ def _listen_once(args, stop, events, recovering=False):
                     log.emit("speech_timing", observation_ms=int(end-start),
                              inference_ms=round((monotonic()-started)*1000))
                 if interrupt is not None:
-                    action = recognize(result, start, end, interrupt, spoken)
+                    action = recognize(result, start, end, interrupt, spoken, live=live)
                     if action and ticket == generation and not stop.is_set():
                         send("interrupt", action)
                     if log:
@@ -216,12 +220,17 @@ def _listen_once(args, stop, events, recovering=False):
         stack.callback(close_whisper)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=max(1, len(providers))))
         pending = {}
-        capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6,
+        preview = LivePreview(pool, whisper, send, log, getattr(args, "live_captions", False),
+                              getattr(args, "headset", False)) if live else None
+        capture = AudioCapture(AudioCaptureConfig(device=args.device, ring_buffer_seconds=.6, prefer_native=live,
                                                    callback_stall_ms=1500 if desktop else 500),
                                start_stream=False)
         stack.callback(capture.stop)
         if stop.is_set():
             return
+        while mic_paused and mic_paused.is_set():
+            if stop.wait(.05):
+                return
         if not capture.start():
             raise RuntimeError(capture.last_error[1])
         if not recovering:
@@ -229,7 +238,7 @@ def _listen_once(args, stop, events, recovering=False):
         config = UtteranceConfig(
             min_speech_duration_ms=96,
             min_silence_duration_ms=448 if ambient else 224,
-            max_utterance_seconds=8 if ambient else 5)
+            max_utterance_seconds=limit_ms/1000 if ambient else 5)
         segmenter = UtteranceManager(config)
         question_segmenter = UtteranceManager(UtteranceConfig(
             min_silence_duration_ms=700, max_utterance_seconds=12))
@@ -250,6 +259,24 @@ def _listen_once(args, stop, events, recovering=False):
                 if future.done():
                     future.result()
                     del pending[name]
+            if mic_paused and mic_paused.is_set():
+                generation += 1
+                preview.reset()
+                segmenter.reset()
+                question_segmenter.reset()
+                vad.reset_states()
+                question_until = 0
+                prior_target = restricted = last = None
+                blocked, quiet = True, 0
+                capture.set_software_mute(True)
+                args.mic_state = audio_state = "muted"
+                while mic_paused.is_set():
+                    if stop.wait(.04):
+                        return
+                if not capture.set_software_mute(False) or not capture.start():
+                    raise RuntimeError("Could not reopen microphone.")
+                gate = QuietGate()
+                continue
             ok, error = capture.check_callback_health()
             if not ok:
                 # Release held inputs before PortAudio or a slow decoder drains.
@@ -292,6 +319,11 @@ def _listen_once(args, stop, events, recovering=False):
                     if log:
                         log.emit("mic", state=state, frame=int(frame.frame_index), peak=round(peak, 5))
                         peak = 0.0
+            # Buffered frames can still be inside the playback tail after
+            # the UI has cleared the target. Finish the restricted clip.
+            if (live and muted and not target and segmenter.in_speech and restricted
+                    and restricted[0] == "speech" and args.ambient_enabled.is_set()):
+                target = restricted
             if muted and not target:
                 playback = True
             if not target and (muted or (ambient and not recovering and not args.ambient_enabled.is_set()
@@ -344,7 +376,7 @@ def _listen_once(args, stop, events, recovering=False):
                     pending["question"] = pool.submit(transcribe_question, clip, question_ticket)
                     blocked, quiet = True, 0
                 continue
-            if "question" in pending or "ambient" in pending:
+            if "question" in pending or ("ambient" in pending and not live):
                 # Never start a second transcription halfway through a sentence.
                 if ambient and assessment.is_speech_continuing:
                     blocked, quiet = True, 0
@@ -355,16 +387,23 @@ def _listen_once(args, stop, events, recovering=False):
                 # Onset needs two consecutive frames. Include the first frame
                 # even if the busy state ended just before confirmation.
                 restricted = target or prior_target
-                spoken = speaker.spoken if restricted and speaker else ""
+                spoken = speaker.spoken if restricted and speaker and (muted or restricted[0] == "speech") else ""
             elif target and not restricted:
                 restricted = target
-                spoken = speaker.spoken if speaker else ""
+                spoken = speaker.spoken if speaker and (muted or target[0] == "speech") else ""
             prior_target = target if assessment.is_speech_onset_candidate else None
             if ambient and not segmenter.in_speech:
                 # A short reply window after a handled request allows quicker follow-ups.
                 followup = frame.captured_monotonic_ms < args.follow_until
                 config.min_silence_duration_ms = 256 if target else (352 if followup else 480)
             onset, utterance = segmenter.process_frame(frame, assessment)
+            if preview:
+                if onset:
+                    preview.reset(onset.t_speech_start_monotonic_ms)
+                    # Leave time for a first decode before cutting off a lead-in.
+                    config.min_silence_duration_ms = 288 if restricted else 416
+                if "ambient" not in pending:
+                    preview.poll(segmenter, config, frame.captured_monotonic_ms, restricted, spoken)
             if onset and not restricted and getattr(args, "desktop", False):
                 send("onset", onset.t_speech_start_monotonic_ms)
             if utterance is None:
@@ -372,7 +411,17 @@ def _listen_once(args, stop, events, recovering=False):
             start = utterance.t_speech_start_monotonic_ms
             end = utterance.t_speech_end_monotonic_ms
             if ambient:
-                if end-start > 7600 or utterance.audio_duration_ms >= 8000:
+                if preview:
+                    send("partial_end", start)
+                    stopped = preview.stopped
+                    preview.reset()
+                    # Capture the beginning of a fast follow-up even while the
+                    # previous final decodes. Never build a queue of actions.
+                    if stopped or "ambient" in pending:
+                        if log and not stopped:
+                            log.emit("decode_skipped", reason="decoder_busy")
+                        continue
+                if end-start > limit_ms-400 or utterance.audio_duration_ms >= limit_ms:
                     if log:
                         log.emit("decode_skipped", reason="too_long")
                     blocked, quiet = True, 0

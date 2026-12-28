@@ -18,6 +18,41 @@ from voice.preview import GRACE, PROMPTS, SLOT, Trial, listen
 from voice.schemas import now_monotonic_ms as clock
 
 
+def live_test(args):
+    """Use the production audio loop without a planner, speaker, logger or input client."""
+    from voice.session_log import protected
+    args.desktop = args.hands_free = args.live_voice = args.live_captions = True
+    args.question, args.ambient_enabled, args.follow_until = Event(), Event(), 0
+    args.ambient_enabled.set()
+    stop, events = Event(), Queue(maxsize=64)
+    thread = Thread(target=listen, args=(args, stop, events), daemon=True)
+    print("Live mic check · No actions or cloud requests. Ctrl+C to exit. First use may download Whisper.")
+    thread.start()
+    try:
+        while thread.is_alive() or not events.empty():
+            try:
+                kind, *values = events.get(timeout=.2)
+            except Empty:
+                continue
+            if kind == "partial":
+                hint = values[0]
+                print(f"Preview {hint.revision} · {hint.caption or hint.label}", flush=True)
+            elif kind == "turn":
+                turn = values[0]
+                text = "[hidden]" if protected(turn.text) else turn.text
+                print(f"Final · {text} · {clock()-turn.end} ms after speech", flush=True)
+                args.follow_until = clock() + 12000
+            elif kind == "unclear":
+                print("Low confidence. Please repeat.", flush=True)
+            elif kind in ("ready", "notice", "offline", "error"):
+                print(kind, values[0], flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        thread.join(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("whisper", "vosk", "compare"), default="whisper")
@@ -25,11 +60,16 @@ def main():
     parser.add_argument("--vosk-model", type=Path, help="Local directory. Vosk downloads its small English model when omitted.")
     parser.add_argument("--device", type=int, help="PortAudio input index")
     parser.add_argument("--list-devices", action="store_true")
+    parser.add_argument("--live", action="store_true", help="Test hands-free voice and previews without desktop control")
     args = parser.parse_args()
     if args.list_devices:
         import sounddevice
         print(sounddevice.query_devices())
         return
+    if args.live:
+        if args.engine != "whisper":
+            parser.error("--live uses the hands-free Whisper recognizer")
+        return live_test(args)
     args.engines = ("vosk", "whisper") if args.engine == "compare" else (args.engine,)
 
     import tkinter as tk

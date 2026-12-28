@@ -21,6 +21,7 @@ class View:
     ambient: bool = False
     hands_free: bool = False
     mic_state: str = ""
+    voice_preview: str = ""
 
     @property
     def identity(self):
@@ -51,11 +52,15 @@ def snapshot(dialogue, control, ready, level, event):
         phase, detail = "reply", dialogue.text
     elif not ready:
         phase = "starting"
+    hint = getattr(dialogue, "hint", None)
+    preview = ""
+    if hint and phase in ("idle", "reply") and dialogue.mic_state != "muted":
+        preview = hint.caption or hint.label
     return View(phase, detail, control.mode, status, control.message, ready,
                 dialogue.request is not None, level, dialogue.expiry, event, dialogue.activity,
                 ready and dialogue.ambient_ready and not dialogue.voice_offline and
                 dialogue.mic_state in ("", "ready", "speech") and
-                not (dialogue.speaker and dialogue.speaker.muted()), dialogue.hands_free, dialogue.mic_state)
+                not (dialogue.speaker and dialogue.speaker.muted()), dialogue.hands_free, dialogue.mic_state, preview)
 
 
 class Link:

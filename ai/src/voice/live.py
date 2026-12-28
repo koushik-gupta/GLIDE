@@ -1,0 +1,118 @@
+"""Advisory rolling recognition. Only a final transcript can start a desktop task."""
+from dataclasses import dataclass
+import re
+from time import monotonic
+
+from .commands import interpret
+from .interruption import recognize, echo
+from .questions import ordinary_question, requires_disclosure_review
+from .session_log import protected
+from .vocabulary import correct
+
+INCOMPLETE = re.compile(r"(?:^| )(?:please|can you|could you|i need you to|open|launch|switch to|"
+                        r"look up|search|and|and then|then|for|in|to|the|actually|instead of|"
+                        r"tell me|explain|what is|how do i|go to)$", re.I)
+LOCAL = re.compile(r"(?:open|launch) (?:calculator|notepad|chrome|edge|firefox|file explorer|vs code)", re.I)
+
+
+@dataclass(frozen=True)
+class Hint:
+    start: int
+    revision: int
+    label: str
+    caption: str
+
+
+class LivePreview:
+    """At most one partial on the same single-thread executor as final recognition."""
+    def __init__(self, pool, provider, send, log=None, captions=False, headset=False):
+        self.pool, self.provider, self.send = pool, provider, send
+        self.log, self.captions, self.headset = log, captions, headset
+        self.job = None
+        self.cooldown = 0
+        self.reset()
+
+    def reset(self, start=None):
+        self.start = start
+        self.revision = self.words = 0
+        self.last = ""
+        self.next_ms = 512
+        self.cut = self.stopped = False
+
+    def poll(self, segment, cfg, now, target, spoken):
+        if self.job and self.job.done():
+            job, self.job = self.job, None
+            try:
+                result = job.result()
+            except Exception:
+                # A missed preview must not kill the session or invalidate a final.
+                self.cooldown = monotonic() + 10
+                if self.log:
+                    self.log.emit("partial_unavailable")
+            else:
+                cost = round((monotonic() - self.submitted)*1000)
+                if cost > 450:
+                    self.cooldown = monotonic() + 5
+                if (self.key == segment.active_utterance_id and segment.in_speech
+                        and self.target == target and now-self.sampled <= 800):
+                    self.apply(result, cfg, self.sampled, target, spoken)
+        if not segment.in_speech or self.start is None or self.stopped:
+            return
+        if self.headset and target and target[0] == "speech" and segment.speech_ms >= 160:
+            self.cut_speech(target)
+        if (self.job or monotonic() < self.cooldown or segment.silence_ms > 64
+                or segment.speech_ms < 320 or now-self.start < self.next_ms):
+            return
+        elapsed = now-self.start
+        self.next_ms = elapsed + (448 if elapsed < 3000 else 736 if elapsed < 5000 else 1024)
+        if not self.last:
+            cfg.min_silence_duration_ms = 416 if target else 608
+        wave = segment.partial_audio()
+        self.key, self.target, self.sampled = segment.active_utterance_id, target, now
+        self.submitted = monotonic()
+        self.job = self.pool.submit(self.provider.transcribe, wave, round(wave.size/16))
+
+    def cut_speech(self, target):
+        if not self.cut:
+            self.send("quiet_reply", target, self.start)
+            self.cut = True
+
+    def apply(self, result, cfg, end, target, spoken):
+        m = result.metrics
+        if not (-.65 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .32):
+            return
+        text = " ".join(correct(result.transcript_raw).split()).rstrip(" .!?,")
+        if not text or text == self.last or len(text) > 300 or echo(text, spoken):
+            return
+        if target:
+            action = recognize(result, self.start, end, target, spoken, live=True)
+            if action and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
+                self.send("interrupt", action)
+                self.stopped = True
+                return
+            if target[0] == "speech" and (action or re.match(r"^(?:hey )?glide\b|^wait\b", text, re.I)):
+                self.cut_speech(target)
+        count = len(text.split())
+        revised = bool(self.last and not text.casefold().startswith(self.last.casefold()+" "))
+        self.last = text
+        if INCOMPLETE.search(text):
+            cfg.min_silence_duration_ms = 864
+            label = "Listening…"
+        elif LOCAL.fullmatch(text) or interpret(text) in {"pause video", "play video", "stop scrolling"}:
+            cfg.min_silence_duration_ms = 288
+            label = "Local command"
+        else:
+            cfg.min_silence_duration_ms = 544 if not target else 384
+            if count-self.words < 3 and not revised:
+                return
+            label = "Listening…"
+        self.revision += 1
+        self.words = count
+        caption = ""
+        if (self.captions and not target and (ordinary_question(text) or LOCAL.fullmatch(text))
+                and not protected(text) and not requires_disclosure_review(text)):
+            caption = text if len(text) <= 48 else "…" + text[-47:]
+        self.send("partial", Hint(self.start, self.revision, label, caption))
+        if self.log:
+            self.log.emit("partial", revision=self.revision, words=count, revised=revised,
+                          inference_ms=round(m.inference_latency_ms))

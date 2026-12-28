@@ -27,6 +27,7 @@ class AudioCaptureConfig:
     callback_startup_timeout_ms: int = 5000
     device: Optional[object] = None
     start_muted: bool = False
+    prefer_native: bool = False
 
 class AudioCapture:
     """PortAudio-backed capture; callback only copies into a bounded in-memory ring."""
@@ -45,6 +46,7 @@ class AudioCapture:
         self._cond = threading.Condition(self._lock)
         self._software_muted = bool(self._cfg.start_muted)
         self._stream = None
+        self._native = None
         self._stream_active = False
         self._device_name = ""
         self._frame_counter = 0
@@ -91,24 +93,49 @@ class AudioCapture:
                 device_info = sd.query_devices(device, "input")
                 device_name = str(device_info.get("name", "") or "")
             except Exception:
-                device_name = ""
-            stream = sd.InputStream(samplerate=self._cfg.sample_rate_hz,
-                blocksize=self._cfg.block_size_samples, device=device,
-                channels=1, dtype="float32", callback=self._sounddevice_callback)
-            with self._lock:
-                if self._stopped or self._software_muted:
-                    stream.close()
-                    return False
-                self._last_frame_monotonic_ms = 0
-                self._stream_started_monotonic_ms = now_monotonic_ms()
-            stream.start()
-            with self._lock:
-                if self._stopped or self._software_muted:
-                    stream.stop(); stream.close(); return False
-                self._stream = stream
-                self._stream_active = True
-                self._device_name = (device_name or str(device))[:256]
-            return True
+                device_info, device_name = {}, ""
+            formats = []
+            if self._cfg.prefer_native and self._cfg.block_size_samples == 512:
+                rate = int(device_info.get("default_samplerate") or 0)
+                if rate in (44100, 48000):
+                    from .native import NativeMic
+                    native = NativeMic(rate)
+                    available = min(2, int(device_info.get("max_input_channels") or 1))
+                    for channels in range(available, 0, -1):
+                        formats.append((rate, native.packet, channels, native))
+            formats.append((self._cfg.sample_rate_hz, self._cfg.block_size_samples, 1, None))
+            for rate, size, channels, native in formats:
+                stream = None
+                try:
+                    stream = sd.InputStream(samplerate=rate, blocksize=size, device=device,
+                                            channels=channels, dtype="float32", callback=self._sounddevice_callback)
+                    with self._lock:
+                        cancelled = self._stopped or self._software_muted
+                        if not cancelled:
+                            self._native = native
+                            self._ring.clear()
+                            self._last_frame_monotonic_ms = 0
+                            self._stream_started_monotonic_ms = now_monotonic_ms()
+                    if cancelled:
+                        stream.close()
+                        return False
+                    stream.start()
+                except Exception:
+                    if stream is not None:
+                        stream.close()
+                    if native is None:
+                        raise
+                    continue
+                with self._lock:
+                    if not self._stopped and not self._software_muted:
+                        self._stream = stream
+                        self._stream_active = True
+                        self._device_name = (device_name or str(device))[:256]
+                        return True
+                # PortAudio may wait for a callback that needs our mutex.
+                stream.stop()
+                stream.close()
+                return False
         except Exception as exc:
             self._set_error("AUDIO_DEVICE_OPEN_FAILED", exc)
             return False
@@ -121,11 +148,16 @@ class AudioCapture:
         with self._cond:
             if self._software_muted or self._stopped: return
             try:
-                samples = np.asarray(indata, dtype=np.float32).reshape(-1).copy()
+                samples = np.asarray(indata, dtype=np.float32).copy()
+                if self._native is None:
+                    samples = samples.reshape(-1)
+                if status and getattr(status, "input_overflow", False):
+                    self._frame_counter += 1
                 if samples.size == 0: return
                 self._frame_counter += 1
                 stamp = now_monotonic_ms()
-                self._ring.append(AudioFrame(samples, self._cfg.sample_rate_hz,
+                rate = self._native.rate if self._native else self._cfg.sample_rate_hz
+                self._ring.append(AudioFrame(samples, rate,
                                              stamp, self._frame_counter))
                 self._last_frame_monotonic_ms = stamp
                 self._cond.notify()
@@ -144,7 +176,8 @@ class AudioCapture:
             if not self._ring and not self._stopped and not self._software_muted:
                 self._cond.wait(timeout=max(0.0, float(timeout_s)))
             if self._stopped or self._software_muted or not self._ring: return None
-            return self._ring.popleft()
+            frame, native = self._ring.popleft(), self._native
+        return native.push(frame) if native else frame
 
     def set_software_mute(self, muted: bool) -> bool:
         target = bool(muted)
@@ -154,6 +187,7 @@ class AudioCapture:
             self._software_muted = target
             self._ring.clear()
             if target:
+                self._native = None
                 stream, self._stream = self._stream, None
                 self._stream_active = False
                 self._last_frame_monotonic_ms = 0

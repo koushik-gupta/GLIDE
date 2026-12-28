@@ -125,7 +125,8 @@ def speak(text, cancel):
 
 
 class Speaker:
-    def __init__(self, log=None):
+    def __init__(self, log=None, *, feedback="conversation"):
+        self.feedback = feedback
         self.log = log
         self.disabled = False
         self.pool = ThreadPoolExecutor(max_workers=1)
@@ -136,6 +137,13 @@ class Speaker:
         self.spoken = ""
 
     def say(self, text):
+        if self.feedback == "silent":
+            return
+        if self.feedback == "brief":
+            text = re.sub(r"```.*?```", " Code shown on screen. ", text, flags=re.S)
+            text = re.split(r"(?<=[.!?])\s+|\n", text.strip(), maxsplit=1)[0]
+            if len(text) > 110:
+                text = text[:107].rsplit(" ", 1)[0] + "…"
         if not self.disabled and not self.busy.is_set():
             self.sequence += 1
             self.spoken = text
@@ -155,7 +163,7 @@ class Speaker:
             if self.log:
                 self.log.emit("playback_end", result=result, elapsed_ms=round((monotonic()-started)*1000))
         finally:
-            self.quiet_until = monotonic() + .16
+            self.quiet_until = monotonic() + .26
             self.busy.clear()
 
     def muted(self, capture_ms=None):

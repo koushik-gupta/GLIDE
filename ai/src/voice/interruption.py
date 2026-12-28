@@ -2,9 +2,12 @@
 from dataclasses import dataclass
 import re
 
+from .vocabulary import correct
 from .questions import FOLLOW, ordinary_question
 
-STOP = re.compile(r"(?:(?:hey )?glide )?(?:(?:actually|please) )?(?:stop(?: talking| speaking| that)?|cancel(?: that| this| the task)?|wait|never mind|nevermind)")
+REDIRECT = re.compile(r"(?:(?:hey )?glide )?(?:please )?(?:open|launch) "
+                      r"(calculator|notepad|chrome|edge|firefox|file explorer|vs code)")
+STOP = re.compile(r"(?:(?:hey )?glide )?(?:(?:actually|please) )?(?:stop(?: talking| speaking| that| now| it| this| stop(?: stop)?)?|cancel(?: that| this| it| the task)?|abort|wait|never mind|nevermind)")
 PREFIX = re.compile(r"^(?:(?:hey )?glide|wait|actually|hold on) +")
 ACTION = re.compile(r"\b(?:open|play|start|stop|click|run|confirm|approve|cancel|search|launch|close|press|type|scroll|save|switch|yes|ignore|instead of)\b")
 
@@ -15,10 +18,19 @@ class Interruption:
     start: int
     end: int
     question: str = ""
+    local: str = ""
 
 
-def recognize(result, start, end, target, spoken):
-    """Only a stop or an answer-only clarification. Never return a desktop command."""
+def echo(heard, spoken):
+    if not spoken:
+        return False
+    def words(s):
+        return " " + " ".join(re.findall(r"\w+", s.casefold())) + " "
+    return words(heard) in words(spoken)
+
+
+def recognize(result, start, end, target, spoken, *, live=False):
+    """Allow only a narrow, explicitly addressed subset of requests while busy."""
     metrics = result.metrics
     if not (128 <= end-start <= 5500 and 0 <= result.t_stt_complete_monotonic_ms-end <= 2000
             and -.5 <= metrics.avg_logprob <= 0 and 0 <= metrics.no_speech_prob < .2):
@@ -26,20 +38,23 @@ def recognize(result, start, end, target, spoken):
     text = " ".join(result.transcript_raw.lower().replace(",", " ").split()).rstrip(".!?")
     if not text or len(text) > 180 or re.search(r'[.!?;"“”]', text):
         return None
-    # SAPI provides no PCM reference. Reject substrings of the current reply.
-    def words(s):
-        return " " + " ".join(re.findall(r"\w+", s.casefold())) + " "
-
-    if spoken and words(text) in words(spoken):
+    if echo(text, spoken):
         return None
     if STOP.fullmatch(text):
         return Interruption(target, start, end)
-    if target[0] != "speech" or not PREFIX.match(text):
+    if live and target[0] in ("speech", "request"):
+        match = REDIRECT.fullmatch(correct(text).casefold())
+        if (match and not echo("open " + match[1], spoken)
+                and (target[0] == "request" or re.match(r"^(?:hey )?glide ", text))):
+            return Interruption(target, start, end, local=match[1])
+    if target[0] != "speech" and not (live and target[0] == "request" and PREFIX.match(text)):
+        return None
+    if not PREFIX.match(text) and not (live and FOLLOW.fullmatch(text)):
         return None
     question = PREFIX.sub("", text, count=1).removesuffix(" instead")
     if (not ordinary_question(question) or ACTION.search(question)
             or not (FOLLOW.fullmatch(question) or question.startswith(
                 ("explain ", "why ", "what ", "how ", "give me ", "tell me ", "describe ")))
-            or (spoken and words(question) in words(spoken))):
+            or echo(question, spoken)):
         return None
     return Interruption(target, start, end, question)

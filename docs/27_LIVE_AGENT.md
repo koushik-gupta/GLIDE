@@ -40,14 +40,14 @@ Omit --browser to disable the relay. Add --voice-only to skip the webcam. For br
 Reload **GLIDE Local Browser 1.1.0** in the extension manager after pulling these changes. The browser protocol now distinguishes background from foreground searches. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
 
 ~~~powershell
-.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --barge-in --watch-workspace --avoid-cursor --engine build-windows\bin\Release\gestureflow_core.exe
+.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --live-captions --watch-workspace --avoid-cursor --engine build-windows\bin\Release\gestureflow_core.exe
 ~~~
 
 Each new switch is optional. For a first test use headphones and harmless documents. Omit --browser until the relay is installed. Add --voice-only to test without the camera.
 
 | Feature | How to test | Limits |
 | --- | --- | --- |
-| --barge-in | Ask “Explain recursion.” During a long spoken reply, say “Wait, explain it with an example instead.” Try “Glide stop” or “Actually, cancel that” while waiting for a tool or a model. | Hands-free only. The existing VAD and single Whisper decoder wait for a complete phrase. Overlapping audio is restricted to stops and prefixed ordinary questions during playback. No approvals or desktop commands. A late interruption can be discarded when its target ends. X remains available. |
+| --live-captions | Say “What is recursion?” and watch the folded logo. Try “Wait, explain it with an example instead” during the reply. | Short, filtered previews of selected local commands and ordinary questions. Fast phrases can finish before a preview appears. Caption filtering is heuristic. |
 | --watch-workspace | Move VS Code between displays while hands-free is active. Ask “What changed on my extended monitor?” | Samples recognized app, display, zone and focus locally about every 2 seconds at idle or 650 ms during activity plus sampling time. Each question still requests a fresh map. No pixel stream, cloud vision or generic screen reading. |
 | --browser | Keep typing in another app. Say “Open YouTube, search for a Python tutorial and play the first result.” | The extension creates inactive tabs in its paired browser window. It validates the result twice and checks playback. Browser throttling, ads, consent or autoplay can prevent success. It never switches to foreground automatically. For visible playback restart with --foreground-browser as well. |
 | --avoid-cursor | Move onto the folded logo. Hold Ctrl while approaching to keep the logo still for a click or drag. | Opt-in for the floating Qt interface only. Keeps the logo within its current display and waits 1.5 seconds between moves. |
@@ -73,7 +73,7 @@ With logging enabled, check speech_timing for speech duration and local decoding
 Run the following from the repository root. The browser fixtures run locally. The Playwright check needs a Chromium installation. On Windows, also verify cancellation mid-search, pause and rearm between workspace checks, and compare headset and speaker behavior. Use a dummy token in a scratch document to check filtering.
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pytest ai/tests/test_assistant_integration.py ai/tests/test_handsfree.py ai/tests/test_island.py ai/tests/test_live_agent.py ai/tests/test_workspace.py -q
+.\.venv\Scripts\python.exe -m pytest ai/tests/test_assistant_integration.py ai/tests/test_handsfree.py ai/tests/test_island.py ai/tests/test_live_agent.py ai/tests/test_live_voice.py ai/tests/test_workspace.py -q
 node browser/test_worker.js
 node browser/test_observe.js
 .\.venv\Scripts\python.exe browser/test_dom.py
@@ -81,17 +81,43 @@ node browser/test_observe.js
 
 Design references include [Freefall](https://github.com/walidboulanouar/freefall) for echo handling, execution modes and timing, and [Open Skydive](https://github.com/Valen-Team/open-skydive) for interruption and privacy boundaries. These GLIDE implementations use the existing Windows, Python and extension stack.
 
+## Live voice on Windows
+
+Live voice is the default for hands-free `--assistant`. This Python update uses the existing engine, Silero, one local Whisper model and Windows speech. An existing working installation needs no new key or C++ rebuild. The first run can download Whisper.
+
+**Check the microphone first** in PowerShell from the project root. Speak a few harmless phrases and watch for the final transcript and delay. This test shows selected previews and accepted turns in the terminal. It runs without desktop actions, session logging, spoken replies or cloud chat. Press Ctrl+C to exit. If needed, run with `--list-devices` and pass `--device N` with the input number.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/voice_preview.py --live
+~~~
+
+**Start GLIDE** with the existing Windows engine. Add `--voice-only` to skip the webcam. Add `--headset` only when wearing headphones. It cuts speech after about 160 ms of detected speech, including possible background voices. Actual delay depends on capture, the desktop loop and playback.
+
+~~~powershell
+.\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --live-captions --engine build-windows\bin\Release\gestureflow_core.exe
+~~~
+
+1. Say “Can you open…” then pause briefly and finish with “Calculator.” When the preview detects an unfinished phrase, GLIDE waits longer. Keep the whole request under 15 seconds.
+2. Say “Open Chrome, actually open Calculator” in one breath. Only the final app should open. Corrections cover a small set of named launch commands. Search queries and dictation keep their wording.
+3. With Groq configured, ask “Explain recursion.” While GLIDE is answering, say “Wait, explain it with an example instead.” You can also correct an automatic question while waiting for the answer. If the original reply finishes before recognition, try again as a fresh follow-up.
+4. During a spoken answer, try “Glide, open Calculator.” Only specific single-app launches are eligible and the usual policy applies. Say “Glide stop” or “Actually, cancel that” to interrupt. An action already dispatched can still finish. A voice interruption cannot approve a proposal.
+5. Press Alt+Shift+Space to mute or reopen the microphone while the live assistant runs. Check the logo for the state change. Muting does not cancel a running task. Use X in the focused panel to stop work.
+
+Use `--feedback brief` for a short spoken summary or `--feedback silent` for text replies. The default is `--feedback conversation`. Omit `--live-captions` to hide preliminary words. Only the final transcript can launch an app or go to Groq. Preliminary words stay local and out of session logs. They can still be visible to others on screen. Use `--classic-voice` for final-only recognition with playback listening disabled. Adding `--barge-in` to classic mode enables the earlier limited interruption grammar.
+
+The design follows [BUADive’s voice implementation](https://github.com/AliSharjeell/BUADive/tree/fca26c6c54c5edee82b6a425a6e28b1ae357288e/crates/buadive-voice/src). GLIDE converts supported 44.1 or 48 kHz microphone input locally, falls back to 16 kHz, and periodically re-decodes the current utterance. It backs off on slow decodes. Partial results can shorten or extend a pause, quiet a reply or request a stop. GLIDE keeps its existing recognizer and speech engine. It has no speaker enrollment, acoustic echo cancellation or automatic resumption of interrupted tasks.
+
 ## Hands-free listening
 
 Try “Open Notepad and Calculator”, “Could you check system status?”, “Scroll down” or “Pause the video”. For a pointer click, use “Click here” or “Please click”. A bare “click” or “hold” is ignored. For 12 seconds after a handled request, GLIDE accepts short media follow-ups such as “pause” and waits slightly less for the end of a sentence. After an answer the 12 seconds start again when playback and its short echo guard finish. This window does not grant extra permissions.
 
-Try “Hi”, “What is recursion?”, “Give me an example”, “Make it simpler”, then “Would you mind opening Calculator?” Wait for the mint listening dot between turns. Press X in the focused panel to stop a long reply. By default GLIDE suspends recognition during playback. The optional --barge-in mode uses transcript matching to reject likely echoes. It has no acoustic echo cancellation or speaker identification.
+Try “Hi”, “What is recursion?”, “Give me an example”, “Make it simpler”, then “Would you mind opening Calculator?” Wait for the mint listening dot between turns. Press X in the focused panel to stop a long reply. Live mode listens for interruptions during playback and uses transcript matching to reject likely echoes. Headphones reduce the chance of hearing GLIDE’s own reply.
 
 Greetings and common social replies work locally. For related ordinary questions GLIDE may resend up to two recent ordinary exchanges to Groq (300 characters per question, 800 per answer). This context is held in memory for up to two minutes after the most recent answer. A new unrelated question, staged workflow, manual cloud review or session change clears the conversation context. Tool output and manually reviewed answers are excluded. Follow-up detection uses wording and timing, so restate the topic if a reference is ambiguous. The separate Save last answer shortcut still uses its own local copy.
 
-- While active, the microphone runs locally. The mint dot reacts to voice activity. GLIDE skips quiet blocks before Silero VAD, uses one CPU INT8 Whisper model for completed speech, and drops stale, overlapping and low-confidence turns. The first launch may download the model. Use --voice-only to save camera and tracking work. Keep the default tiny.en model for lower resource use.
+- While active, the microphone runs locally. The mint dot reacts to voice activity. GLIDE skips quiet blocks before Silero VAD, uses one CPU INT8 Whisper model for previews and completed speech, and drops stale, overlapping and low-confidence turns. The first launch may download the model. Use --voice-only to save camera and tracking work. Keep the default tiny.en model for lower resource use.
 - Ordinary conversation, quoted commands and negations are filtered heuristically. This is not speaker identification. A person or a recording saying a clear request can trigger the assistant. Use headphones or append --wake-word for the previous manually armed workflow in shared spaces. That mode still recognizes short local commands while armed.
-- GLIDE ignores microphone input while a proposal or review is pending. During spoken replies the default is to ignore microphone input. With --barge-in, a clarification can be sent to Groq in answer-only mode. With --review-questions, only stop requests are handled during playback. With Groq configured, ordinary spoken and typed questions like “How does a compiler work?” send the question text automatically. No audio is uploaded. Nearby voices can be mistaken for questions and private details can escape detection. Add `--review-questions` to require Y before sharing any cloud request. Sensitive or ambiguous requests may require review or be blocked locally. X discards a draft but cannot recall text already sent. Ordinary questions use answer-only mode. Free-form action proposals need confirmation. Y is still required for sensitive proposals. Press A for an explicit question if your wording is being filtered.
+- GLIDE ignores microphone input while a proposal or review is pending. During spoken replies a clarification can be sent to Groq in answer-only mode. With --review-questions, automatic cloud clarifications are disabled. Stops and eligible local launches remain available in live mode. With Groq configured, ordinary spoken and typed questions like “How does a compiler work?” send the question text automatically. No audio is uploaded. Nearby voices can be mistaken for questions and private details can escape detection. Add `--review-questions` to require Y before sharing any cloud request. Sensitive or ambiguous requests may require review or be blocked locally. X discards a draft but cannot recall text already sent. Ordinary questions use answer-only mode. Free-form action proposals need confirmation. Y is still required for sensitive proposals. Press A for an explicit question if your wording is being filtered.
 - Physical mouse activity stops cursor injection and invalidates pending work. New app and media requests remain available. Ctrl+Shift+G restores cursor control after mouse takeover. From active cursor control, Ctrl+Shift+G pauses both input and ambient recognition. The local microphone stream stays open during pause. Ctrl+Shift+Q exits and closes it. A reconnect or watchdog pause never automatically rearms.
 - Test on your own headset before relying on hands-free actions. With a harmless window focused, try “I told him to open Calculator”, “Do not click here”, “Open Calculator”, and “Check system status”. Only the final two should act. Verify a physical mouse movement cancels pending work and voice cannot approve a proposal.
 

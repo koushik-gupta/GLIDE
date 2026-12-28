@@ -44,6 +44,9 @@ class Dialogue:
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
         self.log = None
         self.barge_in = False
+        self.live_voice = self.mic_paused = False
+        self.cut_reply = self.hint = None
+        self.hint_until = 0
         self.tool_started = 0
         self.capture_ticket = None
         self.private_turn = False
@@ -173,6 +176,9 @@ class Dialogue:
             self.follow_session = None
 
     def begin(self, control):
+        if self.mic_paused:
+            self.text = "Microphone muted. Alt+Shift+Space resumes listening."
+            return
         if self.voice_offline:
             self.text = "Microphone offline. You can still type a request."
             return
@@ -204,7 +210,7 @@ class Dialogue:
 
     def interruption_target(self, control):
         session = self._session(control)
-        if (not self.barge_in or not self.hands_free or not session or not control.assistant_active
+        if (self.mic_paused or not self.barge_in or not self.hands_free or not session or not control.assistant_active
                 or self.voice_offline or self.waiting or self.proposal or self.draft
                 or self.stopping.is_set()):
             return None
@@ -215,33 +221,91 @@ class Dialogue:
         if self.speaker and self.speaker.muted():
             return ("speech", self.speaker.sequence, session)
 
+    def quiet_reply(self, target, start, control, now):
+        if (not self.live_voice or target[0] != "speech" or target != self.interruption_target(control)
+                or not max(control.armed_since, control.voice_since) <= start <= now):
+            return
+        self.speaker.cancel.set()
+        # The final transcript may arrive after SAPI has stopped. Bind this
+        # exception to the precise utterance, reply generation and session.
+        self.cut_reply = (target, start)
+        self.hint = None
+
+    def update_hint(self, hint, control, now):
+        if (self.live_voice and not self.mic_paused and control.assistant_active and
+                not (self.draft or self.proposal or self.waiting or self.voice_offline) and
+                max(control.armed_since, control.voice_since) <= hint.start <= now and
+                (not self.hint or (hint.start, hint.revision) > (self.hint.start, self.hint.revision))):
+            self.hint, self.hint_until = hint, now + 1600
+
     def barge(self, action, control, now):
-        if (not action.target or action.target != self.interruption_target(control)
+        resumed = (self.live_voice and self.cut_reply == (action.target, action.start)
+                   and self.speaker and self.speaker.sequence == action.target[1]
+                   and self._session(control) == action.target[2] and control.assistant_active
+                   and not (self.task or self.running or self.future or self.draft or self.proposal
+                            or self.waiting or self.stopping.is_set() or self.voice_offline))
+        if (self.mic_paused or not action.target or (not resumed and action.target != self.interruption_target(control))
                 or action.start < max(control.armed_since, control.voice_since)
                 or not 0 <= now-action.end <= 2200):
             return False
-        if action.question:
-            # Bypass all action routing. Only ordinary chat can supply context.
-            if (action.target[0] != "speech" or not ordinary_question(action.question)
-                    or requires_disclosure_review(action.question) or self.review_questions
-                    or not self.cloud or self.running or self.future):
+        self.cut_reply = None
+        if action.local:
+            # Never reinterpret model output, free dictation or a partial as an action.
+            if (not self.live_voice or not self.runner or action.question
+                    or action.target[0] not in ("speech", "request")
+                    or (action.target[0] == "request" and (not self.answer_only or self.planning))
+                    or action.local not in ("calculator", "notepad", "chrome", "edge", "firefox",
+                                            "file explorer", "vs code")):
                 return False
+            phrase = "open " + action.local
+            flow = classify(phrase, self.limit)
+            if not isinstance(flow, Workflow) or len(flow.steps) != 1 or flow.steps[0].tool != "open":
+                return False
+            session = self._session(control)
+            previous, self.session = self.session, session
+            if not self._authorized(control, session):
+                self.session = previous
+                return False
+            self.interrupt()
+            self.session = session
+            self.record_input(phrase, "interrupt")
+            self._stage(flow, now)
+        elif action.question:
+            # Bypass all action routing. Only ordinary chat can supply context.
+            replacing = (action.target[0] == "request" and self.live_voice and self.future
+                         and self.current_question and self.answer_only and not self.planning)
+            if (not (action.target[0] == "speech" or replacing) or not ordinary_question(action.question)
+                    or requires_disclosure_review(action.question) or self.review_questions
+                    or not self.cloud or self.running or (self.future and not replacing)):
+                return False
+            question = action.question
+            if replacing and refers_back(question):
+                question = self.current_question.rstrip(".!?") + ", " + question
+                if not ordinary_question(question) or requires_disclosure_review(question):
+                    return False
             session = self._session(control)
             previous = self.session
             self.session = session
             if not self._authorized(control, session):
                 self.session = previous
                 return False
-            self.speaker.cancel.set()
+            if replacing:
+                self.cancel_request()
+            if self.speaker:
+                self.speaker.cancel.set()
             if not (self.last_answer and self.last_answer[0] == session and now < self.last_answer[1]
                     and refers_back(action.question)):
                 self.history = ()
             self.follow_session = None
             self.record_input(action.question, "interrupt")
-            self._ask(action.question, now, automatic=True)
+            self._ask(question, now, automatic=True)
         else:
             was_running = self.running
+            history, answer = self.history, self.last_answer
             self.interrupt()
+            if (self.live_voice and action.target[0] == "speech" and history and answer
+                    and answer[0] == self._session(control) and now < answer[1]):
+                self.history, self.last_answer = history, answer
             self.text = ("Stopped. An operation already sent may still finish."
                          if was_running else "Stopped.")
         if self.log:
@@ -256,6 +320,7 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
+        self.cut_reply = self.hint = None
         if self.speaker:
             self.speaker.cancel.set()
         self.history = ()
@@ -568,6 +633,8 @@ class Dialogue:
         if self.task or self.running:
             return self._update_tool(key, control, now)
         cancel = key in (88, 120)
+        if cancel:
+            self.cut_reply = None
         if self.waiting and (cancel or now >= self.capture_deadline):
             self.interrupt()
             if self.log:
@@ -736,6 +803,8 @@ def run(args, link=None):
         raise RuntimeError("Build gestureflow_core first.")
     args.desktop = True
     args.hands_free = args.assistant and not getattr(args, "wake_word", False)
+    args.live_voice = args.hands_free and not getattr(args, "classic_voice", False)
+    args.mic_paused = Event()
     args.ambient_enabled = Event()
     args.follow_until = 0
     args.engines = ("vosk",)
@@ -785,7 +854,9 @@ def run(args, link=None):
         stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         media = Media()
         stack.callback(media.close)
-        args.speaker = Speaker(log) if args.question and not args.no_speech else None
+        feedback = getattr(args, "feedback", "conversation")
+        args.speaker = (Speaker(log, feedback=feedback) if args.question and not args.no_speech
+                        and feedback != "silent" else None)
         if args.speaker:
             stack.callback(args.speaker.close)
         runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
@@ -801,7 +872,12 @@ def run(args, link=None):
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
         dialogue.log = log
-        dialogue.barge_in = getattr(args, "barge_in", False)
+        dialogue.live_voice = args.live_voice
+        dialogue.barge_in = args.live_voice or getattr(args, "barge_in", False)
+        if args.live_voice:
+            import win32api
+            chord_down = False
+            print("GLIDE: Live voice · Alt+Shift+Space toggles the microphone. X cancels.")
         dialogue.review_questions = getattr(args, "review_questions", False)
         dialogue.hands_free = args.hands_free
         if args.hands_free:
@@ -843,8 +919,27 @@ def run(args, link=None):
                 event += 1
                 if dialogue.text in ("Calibrating", "Show your face", "Show your hand", "Hold still"):
                     dialogue.text = progress
+            if args.live_voice:
+                pressed = all(win32api.GetAsyncKeyState(vk) & 0x8000 for vk in (0x12, 0x10, 0x20))
+                if pressed and not chord_down:
+                    dialogue.mic_paused = not dialogue.mic_paused
+                    if dialogue.mic_paused:
+                        args.mic_paused.set()
+                        if dialogue.waiting:
+                            dialogue.interrupt()
+                        control.message = "Microphone muted"
+                    else:
+                        args.mic_paused.clear()
+                        control.message = "Listening locally"
+                    control.audio_gap(clock())
+                    dialogue.hint = dialogue.cut_reply = None
+                    args.follow_until = 0
+                    event += 1
+                chord_down = pressed
+                if clock() > dialogue.hint_until or not control.assistant_active:
+                    dialogue.hint = None
             if args.hands_free:
-                dialogue.ambient_ready = bool(control.assistant_active and not (
+                dialogue.ambient_ready = bool(not dialogue.mic_paused and control.assistant_active and not (
                     dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
                     or dialogue.running or dialogue.future or offline))
                 if runner.watch:
@@ -871,7 +966,7 @@ def run(args, link=None):
                     kind, *data = events.get_nowait()
                 except Empty:
                     break
-                if offline and kind not in ("ready", "offline", "error"):
+                if (offline or dialogue.mic_paused) and kind not in ("ready", "offline", "error"):
                     continue
                 if kind in ("listening", "transcribing", "draft") and (
                         not dialogue.waiting or not data or data[-1] != dialogue.capture_ticket):
@@ -893,6 +988,7 @@ def run(args, link=None):
                 elif kind == "error":
                     raise RuntimeError(data[0])
                 elif kind in ("notice", "offline"):
+                    dialogue.hint = dialogue.cut_reply = None
                     if kind == "offline":
                         dialogue.voice_offline = True
                         offline, ready, level = True, False, 0.
@@ -907,6 +1003,14 @@ def run(args, link=None):
                 elif kind == "unclear" and dialogue.ambient_ready:
                     control.message = "Please repeat"
                     event += 1
+                elif kind == "partial":
+                    dialogue.update_hint(data[0], control, clock())
+                elif kind == "partial_end":
+                    if dialogue.hint and dialogue.hint.start == data[0]:
+                        dialogue.hint = None
+                elif kind == "quiet_reply":
+                    if key not in (88, 120):
+                        dialogue.quiet_reply(*data, control, clock())
                 elif kind == "interrupt":
                     if key not in (88, 120) and dialogue.barge(data[0], control, clock()):
                         key = -1
@@ -983,7 +1087,7 @@ def run(args, link=None):
                 event += 1
             if (ready or offline) and key in (65, 97):
                 dialogue.begin(control)
-            dialogue.mic_state = getattr(args, "mic_state", "")
+            dialogue.mic_state = "muted" if dialogue.mic_paused else getattr(args, "mic_state", "")
             dialogue.settle_display(clock())
             if link or log:
                 view = snapshot(dialogue, control, ready or offline, level, event)
@@ -998,6 +1102,10 @@ def run(args, link=None):
             lines = [f"{control.mode.upper()} / {status.upper()} / {control.message}",
                      "Ctrl+Shift+G  Arm / pause     Ctrl+Shift+Q  Emergency stop",
                      "C  Center    Q  Quit    Say head mode or hand mode"]
+            if dialogue.mic_paused:
+                lines.append("Mic off - Alt+Shift+Space to resume")
+            elif dialogue.hint:
+                lines.append(dialogue.hint.caption or dialogue.hint.label)
             if args.speaker and args.speaker.busy.is_set():
                 lines.append("Speaking - say Glide stop or press X." if dialogue.barge_in and args.hands_free
                              else "Speaking - X stops speech. Voice commands muted.")
@@ -1022,6 +1130,10 @@ if __name__ == "__main__":
     parser.add_argument("--no-conversation-log", action="store_true", help="Disable local assistant transcripts and diagnostics")
     parser.add_argument("--avoid-cursor", action="store_true", help="Move the folded logo away from the pointer. Hold Ctrl to pin it.")
     parser.add_argument("--watch-workspace", action="store_true", help="Track local window layout changes while hands-free is active")
+    parser.add_argument("--classic-voice", action="store_true", help="Use final-only recognition with --assistant")
+    parser.add_argument("--headset", action="store_true", help="Stop speech at voice onset. Use headphones to avoid echo.")
+    parser.add_argument("--live-captions", action="store_true", help="Show short, filtered voice previews on the floating logo")
+    parser.add_argument("--feedback", choices=("silent", "brief", "conversation"), default="conversation")
     parser.add_argument("--barge-in", action="store_true", help="Listen for stops and spoken clarifications while busy (headset recommended)")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for YouTube playback with --browser")
@@ -1040,6 +1152,8 @@ if __name__ == "__main__":
     parser.add_argument("--engine", type=Path, default=ROOT / "build/bin/Release/gestureflow_core.exe")
     try:
         args = parser.parse_args()
+        if (args.headset or args.live_captions) and (not args.assistant or args.classic_voice or args.wake_word):
+            parser.error("--headset and --live-captions require live hands-free --assistant")
         if (args.barge_in or args.watch_workspace) and (not args.assistant or args.wake_word):
             parser.error("--barge-in and --watch-workspace require hands-free --assistant")
         if args.foreground_browser and not args.browser:

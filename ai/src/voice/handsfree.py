@@ -6,6 +6,7 @@ import numpy as np
 
 from .audio.vad import VadFrameAssessment
 from .commands import interpret
+from .vocabulary import correct
 from .questions import FOLLOW, QUESTION, ordinary_question, small_talk
 
 SILENT = VadFrameAssessment(0., False, False, False, 0, 0.)
@@ -57,7 +58,7 @@ DANGEROUS = {"click", "double click", "right click", "hold"}
 
 
 def addressed(raw, followup=False):
-    text = " ".join(raw.replace("’", "'").split()).strip().rstrip("!.?")
+    text = " ".join(correct(raw).replace("’", "'").split()).strip().rstrip("!.?")
     if not text or len(text) > 300 or re.search(r"[!?;]|\.\s|[“”\"]", text):
         return ""
     if NEGATIVE.search(text):
@@ -124,7 +125,8 @@ def retry_candidate(result, start, end, followup):
 
 
 class TurnFilter:
-    def __init__(self):
+    def __init__(self, max_duration=7600):
+        self.max_duration = max_duration
         self.previous = None
         self.last_end = -1
         self.reason = ""
@@ -134,7 +136,7 @@ class TurnFilter:
         m = result.metrics
         # A short "hi" may span only three 32 ms blocks. Never lower the
         # duration floor for desktop commands or cloud-bound transcripts.
-        if start < self.last_end or not 96 <= end-start <= 7600:
+        if start < self.last_end or not 96 <= end-start <= self.max_duration:
             return None
         self.last_end = end
         if second is not None:

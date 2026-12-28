@@ -189,6 +189,15 @@ class Thought(QWidget):
         self.last = {}
         self.above = True
 
+    def caption(self, text, now):
+        # Transient captions must never enter the activity or deduplication history.
+        self.text = self.fontMetrics().elidedText(text, Qt.ElideLeft, 330)
+        self.started = now
+        self.resize(self.fontMetrics().horizontalAdvance(self.text)+44, 55)
+        self.place()
+        self.show()
+        self.update()
+
     def pulse(self, text, now, *, explicit=False):
         if not explicit and now - self.last.get(text, -10.) < 4:
             return
@@ -240,7 +249,8 @@ def thought_text(old, v):
     if v.phase != old.phase and v.phase in ("review", "proposal"):
         return "Review request" if v.phase == "review" else "Confirm action"
     if v.event != old.event:
-        label = {"please repeat": "Please repeat", "centered": "Centered", "calibrating": "Calibrating…",
+        label = {"microphone muted": "Mic off · Alt+Shift+Space", "listening locally": "Listening locally",
+                 "please repeat": "Please repeat", "centered": "Centered", "calibrating": "Calibrating…",
                  "scroll up": "Scrolling up", "scroll down": "Scrolling down",
                  "stop scrolling": "Scrolling stopped", "contacting windows media": "Media control",
                  "release the button first": "Release the button first"}.get(v.message.lower())
@@ -590,8 +600,13 @@ class Island(QWidget):
                     self.panel_offset = None
                     self.move(pos)
             text = thought_text(old, v)
-            if text:
+            if v.voice_preview and old.voice_preview != v.voice_preview:
+                self.thought.caption(v.voice_preview, now)
+            elif text:
                 self.thought.pulse(text, now, explicit=v.event != old.event and v.message in CALIBRATION_FEEDBACK)
+            elif old.voice_preview and not v.voice_preview:
+                self.thought.hide()
+                self.thought.text = ""
             if self.thought.isVisible():
                 if now - self.thought.started >= 2.1 or v.phase == "listening":
                     self.thought.hide()
@@ -760,7 +775,11 @@ class Island(QWidget):
             p.drawEllipse(QPointF(98, 33), 3, 3)
             state = v.mode.title()+" · "+v.status.capitalize()
             if phase in ("idle", "reply") and v.hands_free:
-                if v.ambient:
+                if v.mic_state == "muted":
+                    state = "Mic off · Alt+Shift+Space"
+                elif v.voice_preview and phase == "reply":
+                    state = v.voice_preview
+                elif v.ambient:
                     state = "Listening · Ask another" if phase == "reply" else "Listening locally"
                     if self.until > monotonic() and self.last_event == "Please repeat":
                         state = "Please repeat · Listening"
@@ -793,10 +812,12 @@ class Island(QWidget):
                      "listening": "Listening…", "thinking": "Thinking…"}[phase]
             prompt = "Say “Hey Glide” or press A to talk" if v.assistant else "Local commands are available"
             if v.hands_free:
-                prompt = "Listening locally · Just ask" if v.ambient else state
+                prompt = v.voice_preview or ("Listening locally · Just ask" if v.ambient else state)
             sub = {"starting": "Starting local voice recognition",
                    "idle": "Press A to simulate voice or type below" if self.preview else prompt,
                    "listening": v.detail, "thinking": v.activity or "Waiting for your assistant"}[phase]
+            if phase == "idle" and v.voice_preview:
+                title = "Listening…"
             label(p, title, 12, 195, W-24, 27, INK, CENTER, 600, -.75)
             label(p, sub, 15, 226, W-30, 14, MUTED, CENTER)
         elif phase == "speaking":
