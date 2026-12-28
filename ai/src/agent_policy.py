@@ -92,6 +92,8 @@ class Plan:
             if (self.target == "heading" and self.app is None and _safe_query(self.query)
                     and re.fullmatch(QUERY, self.query)):
                 return
+            if self.target == "select" and self.query in ("1", "2", "3") and self.app is None:
+                return
             if self.target in ("outline", "highlight") and not self.query:
                 return
             if (self.target == "youtube" and _safe_query(self.query)
@@ -131,7 +133,7 @@ class Plan:
         """Only known low-impact operations may bypass the local prompt."""
         self.validate()
         if self.tool == "web":
-            return (self.target == "highlight" or self.target == "youtube"
+            return (self.target in ("highlight", "select") or self.target == "youtube"
                     and Plan("search", "youtube", self.query).automatic)
         if self.tool in ("workspace", "ensure"):
             return True
@@ -183,6 +185,7 @@ class Plan:
             return "Check the Python example locally"
         if self.tool == "web":
             return {"outline": "Read visible headings of the connected HTTPS tab locally",
+                    "select": "Play YouTube result " + self.query,
                     "highlight": "Highlight first YouTube video",
                     "youtube": "Search YouTube and open the first video for “" + self.query + "”"}[self.target]
         if self.tool == "observe":
@@ -232,7 +235,10 @@ def plan(request, catalog=()):
         raise Refused(BLOCKED)
 
     phrase = text.lower()
-    if re.fullmatch(r"(?:what(?: is|'s) on (?:my |the )?(?:screen|desktop)|what (?:apps|windows) are open|"
+    result = re.fullmatch(r"(?:click(?: on)?|play|open) (?:the )?(first|second|third|1st|2nd|3rd) (?:youtube )?(?:video|result|one)(?: on youtube)?", phrase)
+    if result:
+        return Plan("web", "select", dict(first="1", second="2", third="3").get(result[1], result[1][0]))
+    if re.fullmatch(r"(?:(?:check|show me) )?(?:what(?: is|'s) on (?:my |the )?(?:screen|desktop)|what (?:apps|windows) are open|"
                     r"(?:list|show|show me) (?:the |my )?(?:open|visible) (?:windows|apps)|inspect (?:my |the )?screen)", phrase):
         return Plan("workspace", "overview")
     display = re.fullmatch(r"what(?: is|'s) on (?:my |the )?(primary|main|second|secondary|external) (?:display|screen|monitor)", phrase)

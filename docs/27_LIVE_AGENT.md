@@ -37,7 +37,7 @@ Omit --browser to disable the relay. Add --voice-only to skip the webcam. For br
 
 ## Try the new features on Windows
 
-Reload **GLIDE Local Browser 1.1.0** in the extension manager after pulling these changes. The browser protocol now distinguishes background from foreground searches. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
+Reload **GLIDE Local Browser 1.2.0** in the extension manager after pulling these changes. The browser protocol now distinguishes background from foreground searches. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
 
 ~~~powershell
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --live-captions --watch-workspace --avoid-cursor --engine build-windows\bin\Release\gestureflow_core.exe
@@ -192,6 +192,7 @@ To test, ask “What is Python?”, wait for listening, say “Okay, now open No
 | Request | Result or safety check |
 | --- | --- |
 | Search YouTube for Python tutorials and play the first video | Opens a new results tab. Checks the first standard video card and its identity twice, opens a separate watch tab, verifies playback independently. A consent screen, ads, autoplay restrictions or changed layout may stop verification. |
+| Click the first video | With YouTube home or search results active in the paired window, opens a verified standard video in a new foreground tab. Also try “play the second video” and “open the third one”. For two minutes a follow-up from the opened watch tab can reuse the original results document if it remains open and unchanged. No pointer injection. |
 | Highlight the first video | On an active YouTube results page, outlines the first visible standard video card for 1.8 seconds. |
 | Read page headings | After Y, shows visible heading text from the HTTPS document granted at connection. Reconnect the extension to change the grant. Password, payment, one-time-code and modal indicators can block this read. |
 | Inspect Notepad | After Y, Windows UI Automation lists visible menus, buttons and tabs. |

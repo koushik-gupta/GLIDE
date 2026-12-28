@@ -45,6 +45,24 @@ chrome.action.onClicked.addListener(tab => {
         current.tab = tab.id;
         reply({ok:true}); return;
       }
+      if (m.op === "select") {
+        if (![1,2,3].includes(m.rank)) throw Error();
+        const previous = task;
+        const tab = await readTab(previous, false);
+        if (!valid(previous) || !tab || tab.incognito || tab.windowId !== grant.windowId ||
+            tab.pendingUrl || !tab.url) throw Error();
+        const url = new URL(tab.url);
+        if (url.origin !== "https://www.youtube.com") {reply({ok:false}); return;}
+        const follow = url.pathname === "/watch" && previous?.source &&
+          previous.tab === tab.id && previous.video === url.searchParams.get("v") &&
+          Date.now() < previous.source.expires;
+        const query = follow ? previous.query : url.pathname === "/" ? null : url.searchParams.get("search_query");
+        if (!follow && url.pathname !== "/" && (url.pathname !== "/results" || !query)) {reply({ok:false}); return;}
+        task = {id:m.id, query, rank:m.rank, windowId:grant.windowId,
+          tab:follow ? previous.source.tab : tab.id, background:!!follow,
+          source:follow ? previous.source : null, anchor:follow ? tab.id : null, anchorUrl:tab.url};
+        reply({ok:true}); return;
+      }
       const outline = m.op === "outline";
       const current = task;
       const owned = ["candidate","commit","playing"].includes(m.op);
@@ -63,7 +81,7 @@ chrome.action.onClicked.addListener(tab => {
       const expected = outline ? "" : m.op === "highlight" ? u.searchParams.get("search_query") :
         m.op === "playing" ? current.video : current.query;
       const [snapshot] = await chrome.scripting.executeScript({
-        target:{tabId:tab.id},func:observe,args:[m.op,expected,background]});
+        target:{tabId:tab.id},func:observe,args:[m.op,expected,background,owned ? current.rank || 1 : 1]});
       if (outline && grant?.doc !== snapshot.documentId) throw Error();
       const result = snapshot.result;
       if (!valid(current)) throw Error();
@@ -71,6 +89,7 @@ chrome.action.onClicked.addListener(tab => {
       if (!owned || m.op === "playing") {reply(result); return;}
       if (!/^[\w-]{11}$/.test(result.video) || !result.title || current.video) throw Error();
       if (m.op === "candidate") {
+        if (current.source && current.source.doc !== snapshot.documentId) throw Error();
         current.target = {...result, doc:snapshot.documentId};
         reply({ok:true}); return;
       }
@@ -79,12 +98,19 @@ chrome.action.onClicked.addListener(tab => {
       const checked = await readTab(current, background);
       if (!valid(current) || current.target !== t || !checked || checked.incognito ||
           checked.id !== tab.id || checked.url !== tab.url || checked.pendingUrl) throw Error();
+      if (current.anchor) {
+        const anchor = await readTab(current, false);
+        if (!valid(current) || anchor?.id !== current.anchor || anchor.pendingUrl ||
+            anchor.url !== current.anchorUrl) throw Error();
+      }
+      current.source = {tab:tab.id, doc:t.doc, expires:Date.now()+120000};
       current.video = t.video;
       current.target = null;
       // Never replay the navigation, even if the acknowledgement is lost.
-      const watch = await chrome.tabs.create({windowId:current.windowId, active:!background,
+      current.background = background && !current.anchor;
+      const watch = await chrome.tabs.create({windowId:current.windowId, active:!current.background,
         url:"https://www.youtube.com/watch?v="+current.video});
-      if (!valid(current) || watch.incognito || (background && watch.active !== false)) throw Error();
+      if (!valid(current) || watch.incognito || (current.background && watch.active !== false)) throw Error();
       current.tab = watch.id;
       reply({ok:true});
     } catch { reply({failed:true}); }

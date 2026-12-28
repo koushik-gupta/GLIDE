@@ -232,6 +232,8 @@ class Dialogue:
             return
         if self.stream:
             self.stream.silenced = True
+        if self.log:
+            self.log.emit("speech_cut", kind=target[0])
         self.speaker.cancel.set()
         # The final transcript may arrive after SAPI has stopped. Bind this
         # exception to the precise utterance, reply generation and session.
@@ -266,7 +268,7 @@ class Dialogue:
                             or self.waiting or self.stopping.is_set() or self.voice_offline))
         if (self.mic_paused or not action.target or (not (resumed or same_request or finished) and action.target != current)
                 or action.start < max(control.armed_since, control.voice_since)
-                or not 0 <= now-action.end <= 2200):
+                or not 0 <= now-action.end <= (3200 if self.live_voice and not action.local else 2200)):
             return False
         self.cut_reply = None
         if action.pause:
@@ -295,15 +297,8 @@ class Dialogue:
             checkpoint = None
             if request and not finished and self.current_question:
                 checkpoint = (session, now+120000, self.history, self.current_question, "")
-            elif self.history and self.last_answer and self.last_answer[0] == session and now < self.last_answer[1]:
-                # Replay from the last completed sentence, never from a partial token.
-                spoken = getattr(self.speaker, "spoken", "")
-                offset = getattr(self.speaker, "completed", 0)
-                rest = ""
-                if (isinstance(spoken, str) and type(offset) is int
-                        and " ".join(self.last_answer[2].split()).startswith(" ".join(spoken.split()))):
-                    rest = spoken[offset:].strip()
-                checkpoint = (session, self.last_answer[1], self.history, "", self.last_answer[2], rest)
+            else:
+                checkpoint = self._bookmark(session, now)
             self.interrupt()
             self.saved_answer = checkpoint
             self.session = session
@@ -394,7 +389,24 @@ class Dialogue:
                     and not control.held_until and not control.scroll_until
                     and (control.mode != "hand" or control.hand.wheel == "NEUTRAL"))
 
+    def _bookmark(self, session, now):
+        if self.history and self.last_answer and self.last_answer[0] == session and now < self.last_answer[1]:
+            # Replay from the last completed sentence, never from a partial token.
+            spoken = getattr(self.speaker, "spoken", "")
+            offset = getattr(self.speaker, "completed", 0)
+            rest = ""
+            if (isinstance(spoken, str) and type(offset) is int
+                    and " ".join(self.last_answer[2].split()).startswith(" ".join(spoken.split()))):
+                rest = spoken[offset:].strip()
+            return (session, self.last_answer[1], self.history, "", self.last_answer[2], rest)
+
     def _stage(self, workflow, now):
+        # A follow-on app launch can arrive after playback was already cut.
+        # Keep ordinary conversation separate from tool output and approvals.
+        if self.live_voice and self.session and workflow.steps[0].tool in ("open", "focus", "ensure"):
+            bookmark = self._bookmark(self.session, now)
+            if bookmark:
+                self.saved_answer = bookmark
         self.history = ()
         if not self.session:
             self.text = "Arm GLIDE with Ctrl+Shift+G, then repeat the request."
@@ -700,6 +712,7 @@ class Dialogue:
         self.answer_only = automatic
         if self.log:
             self.log.emit("question_start", automatic=automatic, context=len(self.history))
+        self.saved_answer = None
         self.current_question = question if automatic else ""
         self.sent_at = now
         fast = route(question) == "fast"

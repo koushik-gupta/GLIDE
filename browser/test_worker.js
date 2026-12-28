@@ -21,9 +21,9 @@ const chrome = {
 };
 vm.runInNewContext(fs.readFileSync(__dirname+"/worker.js","utf8"),
   {chrome,importScripts(){},observe(){},URL,Date,encodeURIComponent});
-async function run(op){
+async function run(op,rank){
   reply=null;
-  await receive({op,query:"cats & dogs",id:"task",until:Date.now()+1000});
+  await receive({op,rank,query:"cats & dogs",id:"task",until:Date.now()+1000});
   return reply;
 }
 async function setup(){
@@ -46,6 +46,16 @@ async function setup(){
   assert.equal(opened[1],"https://www.youtube.com/watch?v=abcdefghijk");
   assert.ok((await run("commit")).failed);
   assert.equal(opened.length,2);
+  await setup();
+  assert.ok((await run("select",2)).ok);
+  assert.ok((await run("candidate")).ok);
+  assert.equal(scripts.at(-1).args[3],2);
+  assert.ok((await run("commit")).ok);
+  assert.ok((await run("select",3)).ok);
+  assert.ok((await run("select",4)).failed);
+  await setup();
+  tab.windowId=99;
+  assert.ok((await run("select",1)).failed);
   async function background() {
     opened=[]; options=[]; scripts=[];
     snapshot={documentId:"abc",result:{video:"abcdefghijk",title:"Title"}};

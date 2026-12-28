@@ -13,6 +13,7 @@ let protectedInput = false, covered = false;
 const document = {
   hidden:true,hasFocus:()=>false,title:"Search",
   elementFromPoint:()=>covered ? null : first,
+  querySelectorAll(){return [first];},
   querySelector(s){
     if (s.startsWith("input")) return protectedInput;
     if (s.startsWith("video")) return player;
@@ -31,6 +32,10 @@ const observe = context.observe;
   assert.equal(await observe("highlight","glide",true),null);
   assert.equal(await observe("outline","",true),null);
   assert.equal((await observe("candidate","glide",true)).video,"abcdefghijk");
+  const another = {...first,href:"https://www.youtube.com/watch?v=zzzzzzzzzzz"};
+  document.querySelectorAll=()=>[first,first,another];
+  assert.equal((await observe("candidate","glide",true,2)).video,"zzzzzzzzzzz");
+  assert.equal(await observe("candidate","glide",true,3),null);
   covered = true;
   assert.equal(await observe("candidate","glide",true),null);
   covered = false;
@@ -41,6 +46,9 @@ const observe = context.observe;
   document.title = "Password manager";
   assert.equal(await observe("candidate","glide",true),null);
   document.title = "Lesson";
+  location.href = "https://www.youtube.com/";
+  assert.equal((await observe("candidate",null,true)).video,"abcdefghijk");
+  assert.equal(await observe("candidate","glide",true),null);
   location.href = first.href;
   assert.equal((await observe("playing","abcdefghijk",true)).playing,true);
   assert.equal((await observe("playing","abcdefghijx",true)).playing,false);

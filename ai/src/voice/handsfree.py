@@ -96,6 +96,8 @@ def addressed(raw, followup=False):
         return body
     if not body or body.casefold() in {"yes", "confirm", "approve", "okay", "ok", "thank you"}:
         return ""
+    if re.fullmatch(r"(?:click(?: on)?|play|open) (?:the )?(?:first|second|third|1st|2nd|3rd) (?:youtube )?(?:video|result|one)(?: on youtube)?", body, re.I):
+        return body
     command = interpret(body)
     if command:
         # Require explicit pointing language or an address for potentially destructive input.

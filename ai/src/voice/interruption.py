@@ -34,7 +34,7 @@ def echo(heard, spoken):
 def recognize(result, start, end, target, spoken, *, live=False):
     """Allow only a narrow, explicitly addressed subset of requests while busy."""
     metrics = result.metrics
-    if not (128 <= end-start <= 5500 and 0 <= result.t_stt_complete_monotonic_ms-end <= 2000
+    if not (128 <= end-start <= 5500 and 0 <= result.t_stt_complete_monotonic_ms-end <= (3000 if live else 2000)
             and -.5 <= metrics.avg_logprob <= 0 and 0 <= metrics.no_speech_prob < .2):
         return None
     raw = canonical(result.transcript_raw) if live else result.transcript_raw
@@ -50,7 +50,7 @@ def recognize(result, start, end, target, spoken, *, live=False):
     if live and target[0] in ("speech", "request", "stream"):
         redirect = re.sub(r"^(?:glide )?wait (?:first )?(?=open |launch )", "glide ", text)
         match = REDIRECT.fullmatch(correct(redirect).casefold())
-        if (match and not echo("open " + match[1], spoken)
+        if (match and result.t_stt_complete_monotonic_ms-end <= 2000 and not echo("open " + match[1], spoken)
                 and ((target[0] == "request" and not spoken) or re.match(r"^(?:hey )?glide ", redirect))):
             return Interruption(target, start, end, local=match[1])
     if target[0] not in ("speech", "stream") and not (live and target[0] == "request" and PREFIX.match(text)):

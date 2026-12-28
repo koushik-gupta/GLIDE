@@ -127,8 +127,9 @@ class Browser:
         import win32pipe
         if not valid():
             raise Refused("Cancelled.")
-        self.send(dict(id=ident, op=op, until=int(time()*1000)+1400, **fields))
-        end = monotonic() + 1.6
+        budget = 3000 if op in ("candidate", "commit") else 1400
+        self.send(dict(id=ident, op=op, until=int(time()*1000)+budget, **fields))
+        end = monotonic() + budget/1000 + .2
         while monotonic() < end and valid():
             size = win32pipe.PeekNamedPipe(self.pipe, 0)[1]
             if size:
@@ -174,7 +175,12 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
         if not valid():
             raise Refused("Cancelled.")
         started = monotonic()
-        response = request(ident, op, valid, **args)
+        try:
+            response = request(ident, op, valid, **args)
+        except (Refused, TimeoutError) as exc:
+            if log:
+                log.emit("browser_failure", op=op, reason=type(exc).__name__)
+            raise
         if log:
             log.emit("browser_roundtrip", op=op, transport_ms=round((monotonic()-started)*1000))
         if not valid():
@@ -196,13 +202,18 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
         if not ask("highlight").get("video"):
             raise Refused(STALE)
         return Outcome("Highlighted the first visible YouTube result.", True)
+    if step.target == "select":
+        step.validate()
+        if ask("select", rank=int(step.query)).get("ok") is not True:
+            return Outcome("Open a YouTube search results tab in the paired window first.")
+    else:
+        if progress:
+            progress("Searching YouTube in background" if background else "Searching YouTube")
+        op = "background_search" if background else "search"
+        if step.target != "youtube" or ask(op, query=step.query).get("ok") is not True:
+            raise Refused(STALE)
     if progress:
-        progress("Searching YouTube in background" if background else "Searching YouTube")
-    op = "background_search" if background else "search"
-    if step.target != "youtube" or ask(op, query=step.query).get("ok") is not True:
-        raise Refused(STALE)
-    if progress:
-        progress("Checking the first video")
+        progress("Checking the selected video")
     for _ in range(24):
         sleep(.24)
         if ask("candidate").get("ok") is True:

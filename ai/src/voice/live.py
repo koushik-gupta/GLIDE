@@ -53,7 +53,7 @@ class LivePreview:
             else:
                 cost = round((monotonic() - self.submitted)*1000)
                 if cost > 450:
-                    self.cooldown = monotonic() + 5
+                    self.cooldown = monotonic() + (30 if cost > 800 else 5)
                 if (self.key == segment.active_utterance_id and segment.in_speech
                         and result is not None and self.target == target and now-self.sampled <= 800):
                     self.apply(result, cfg, self.sampled, target, spoken)
@@ -91,7 +91,7 @@ class LivePreview:
                 self.send("interrupt", action)
                 self.stopped = True
                 return
-            if target[0] in ("speech", "stream") and (action or re.match(r"^(?:hey )?glide\b|^wait\b", text, re.I)):
+            if target[0] in ("speech", "stream") and (action or re.match(r"^(?:(?:hey )?glide |wait[, ]+)(?:explain|open|tell|give|stop|cancel)\b", text, re.I)):
                 self.cut_speech(target)
         count = len(text.split())
         revised = bool(self.last and not text.casefold().startswith(self.last.casefold()+" "))

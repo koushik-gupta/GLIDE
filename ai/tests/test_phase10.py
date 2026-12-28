@@ -351,3 +351,50 @@ def test_enrollment_resamples_and_persists_only_protected_vector(monkeypatch, tm
     assert len(protect.call_args.args[0]) == 8
     assert list(tmp_path.iterdir()) == [owner.PROFILE]
     assert owner.PROFILE.read_bytes() == b"encrypted"
+
+
+def test_log_calculator_after_cancelled_playback_then_continue(monkeypatch):
+    from voice.handsfree import Turn
+    d, c = session(monkeypatch)
+    d.speaker.muted.return_value = False
+    d.speaker.cancel.is_set.return_value = True
+    d.ambient_ready = True
+    d.last_answer = (d.session, 120000, "First. Second.")
+    d.history = (("Explain binary search", "First. Second."),)
+    assert d.ambient(Turn("open calculator", 200, 800, ""), c, Mock(), 1500)
+    assert d.task.target == "calculator"
+    d._finish_tool("Calculator opened")
+    assert d.ambient(Turn("Continue explaining", 900, 1200, ""), c, Mock(), 1500)
+    d.speaker.append_stream.assert_called_once_with("Second.")
+    assert d.history[0][0] == "Explain binary search"
+    d.pool.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("phrase,rank", [("Click the first video.",1), ("play second result",2),
+                                         ("open the third one",3)])
+def test_select_current_results_without_pointer_or_new_search(phrase, rank, monkeypatch):
+    import agent_browser
+    from voice.commands import interpret
+    body = addressed(phrase)
+    assert body and not interpret(body)
+    step, = classify(body, 5).steps
+    assert step.automatic and step.target == "select"
+    monkeypatch.setattr(agent_browser, "sleep", lambda _: None)
+    request = Mock(return_value={"ok":True,"playing":True})
+    assert agent_browser.automate(step, lambda:True, request).verified
+    assert [c.args[1] for c in request.call_args_list] == ["select","candidate","commit","playing"]
+    assert request.call_args_list[0].kwargs == {"rank":rank}
+
+
+def test_screen_check_uses_local_workspace():
+    step, = classify(addressed("check what's on the screen"), 5).steps
+    assert (step.tool, step.target) == ("workspace", "overview")
+
+
+def test_slow_interruption_keeps_launch_deadline():
+    target = ("speech", 1, (1, "head"))
+    stt = NS(transcript_raw="Wait, explain it simpler", metrics=NS(avg_logprob=-.1, no_speech_prob=.01),
+             t_stt_complete_monotonic_ms=3126)
+    assert recognize(stt, 100, 1000, target, "", live=True).question
+    stt.transcript_raw = "Glide open calculator"
+    assert not recognize(stt, 100, 1000, target, "", live=True)
