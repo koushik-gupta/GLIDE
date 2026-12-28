@@ -1,7 +1,7 @@
-// The installer and libraries come from the same checksum-pinned upstream tree.
+// The installer and Rust dependencies are part of the checked-in GLIDE tree.
 mod desktop;
 #[allow(dead_code)]
-#[path = "../upstream/crates/buadive-app/src/install.rs"]
+#[path = "../vendor/installer/install.rs"]
 mod install;
 
 use anyhow::{Context, Result, ensure};
