@@ -31,10 +31,14 @@ def schema(name):
 
 
 def validate(name, args):
-    if (name not in REGISTRY or type(args) is not dict or args.keys() != REGISTRY[name].keys()
-            or name == "find_files" and (args["folder"] not in FOLDERS
-                or not re.fullmatch(QUERY, args["query"]) or ".." in args["query"])):
-        raise ValueError("Unsupported tool or arguments")
+    if type(name) is not str or name not in REGISTRY or type(args) is not dict or args.keys() != REGISTRY[name].keys():
+        raise ValueError("Unknown tool or arguments")
+    for key, rule in REGISTRY[name].items():
+        value = args[key]
+        if (rule["type"] != "string" or type(value) is not str or not value.isprintable()
+                or ".." in value or ("enum" in rule and value not in rule["enum"])
+                or ("pattern" in rule and not re.fullmatch(rule["pattern"], value))):
+            raise ValueError("Invalid tool argument")
 
 
 def unique(pairs):
@@ -87,8 +91,17 @@ def exchange(proc, name, args, valid, deadline, seq=3):
             raise ValueError()
         send("notifications/initialized", {})
         listed = send("tools/list", {}, 2)
-        if listed != {"tools": [schema(n) for n in REGISTRY]}:
-            raise ValueError()
+        available = listed.get("tools")
+        if (type(available) is not list or listed.get("nextCursor") or
+                any(type(t) is not dict or t.get("name") not in REGISTRY
+                    or t != schema(t["name"]) for t in available)
+                or len({t["name"] for t in available}) != len(available)):
+            raise ValueError("Untrusted tool schema")
+        proc.glide_tools = available
+    if name is None:
+        return proc.glide_tools
+    if not any(t["name"] == name for t in proc.glide_tools):
+        raise ValueError("Tool unavailable")
     reply = send("tools/call", {"name": name, "arguments": args}, seq)
     content = reply.get("content")
     if (reply.get("isError", False) is not False or type(content) is not list or len(content) != 1
@@ -122,6 +135,12 @@ class Session:
 
     def call(self, name, args, valid, timeout=3):
         validate(name, args)
+        return self._request(name, args, valid, timeout)
+
+    def tools(self, valid, timeout=3):
+        return self._request(None, {}, valid, timeout)
+
+    def _request(self, name, args, valid, timeout):
         deadline = monotonic() + timeout
         while not self.lock.acquire(timeout=.05):
             if not valid() or monotonic() >= deadline:

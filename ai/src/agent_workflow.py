@@ -41,7 +41,7 @@ class Workflow:
                 raise Refused("Ask to close one application separately.")
             if step in self.steps[:i]:
                 raise Refused("Repeated action blocked. Ask for each action once.")
-            if i < len(self.steps)-1 and step.tool not in ("open", "focus", "ensure"):
+            if i < len(self.steps)-1 and step.tool not in ("open", "focus", "ensure", "mcp"):
                 raise Refused("Put a website, folder or search last. GLIDE cannot verify its contents yet.")
         return self
 

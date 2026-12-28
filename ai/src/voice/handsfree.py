@@ -116,7 +116,7 @@ def addressed(raw, followup=False, *, head=False):
     if DIRECT.match(body):
         return body
     # Delivery and sensitive-content checks are separate from addressee detection.
-    if named or (polite and re.match(r"^(?:tell me|help me|explain|summarize|describe|compare|give me)\b", body, re.I)):
+    if named or polite:
         return body
     if QUESTION.match(body) and not re.match(r"^(?:and )?(?:what|how) about\b", body, re.I):
         return body

@@ -61,9 +61,14 @@ def grant(workflow):
     if not root or len(workflow.steps) != 1:
         return
     step = workflow.steps[0]
-    if step.tool not in ("store", "site") and not (step.tool == "open" and step.app and not workflow.reviewed):
+    if step.tool not in ("store", "site", "mcp") and not (step.tool == "open" and step.app and not workflow.reviewed):
         return
-    key = hashlib.sha256(repr(step).encode()).hexdigest()
+    scope = repr(step)
+    if step.tool == "mcp":
+        import agent_mcp
+        scope += json.dumps(agent_mcp.schema(step.target), sort_keys=True)
+        scope += os.getenv("GLIDE_PROJECT", "")
+    key = hashlib.sha256(scope.encode()).hexdigest()
     return Path(root) / "GLIDE" / "LaunchPermissions" / key
 
 

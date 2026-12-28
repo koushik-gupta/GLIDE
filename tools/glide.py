@@ -468,6 +468,7 @@ class Dialogue:
                 self.session = None
                 self.text = str(exc) if isinstance(exc, Refused) else "Window unavailable."
                 return
+        self.local_results = []
         self.workflow = workflow.check(self.limit)
         self.recoveries = 0
         self.index = 0
@@ -477,8 +478,9 @@ class Dialogue:
         permission = agent_discovery.grant(workflow)
         trusted = permission and permission.is_file()
         self.proposal = workflow.label if workflow.approval and not trusted else ""
-        if self.proposal and permission:
-            self.proposal += " · Remember this exact launch on this PC"
+        self.pending_permission = permission if self.proposal else None
+        if self.pending_permission:
+            self.proposal += " · Remember this exact action on this PC"
         self.expiry = now + (15000 if self.proposal else 1500)
         self.text = (self.proposal + " — Y to confirm or X to cancel."
                      if self.proposal else "Working...")
@@ -504,6 +506,10 @@ class Dialogue:
     def _finish_tool(self, message):
         self.pause_after_step = False
         private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace", "project", "revision")
+        if self.workflow and any(step.tool == "mcp" for step in self.workflow.steps):
+            private = True
+            message = "\n".join([*self.local_results, message])[:3000]
+            self.local_results = []
         self.running = False
         self.follow_session = self.session
         self.session = self.workflow = self.task = None
@@ -537,6 +543,8 @@ class Dialogue:
                 self.log.emit("tool_end", step=self.index + 1, verified=verified,
                               elapsed_ms=now-self.tool_started)
             message = result.message if type(result) is Outcome else str(result)
+            if verified and self.index+1 < total and self.workflow.steps[self.index].tool == "mcp":
+                self.local_results.append(message[:200])
             self.last_task_status = (session, now+120000, self.index+int(verified), total)
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
@@ -561,7 +569,9 @@ class Dialogue:
             return
         if self.proposal and key not in (89, 121):
             return
-        if self.proposal and self.proposal.endswith(" · Remember this exact launch on this PC") and (permission := agent_discovery.grant(self.workflow)):
+        permission = getattr(self, "pending_permission", None)
+        self.pending_permission = None
+        if self.proposal and permission and permission == agent_discovery.grant(self.workflow):
             agent_discovery.remember(permission)
         task, self.task = self.task, None
         self.proposal = ""
@@ -589,7 +599,7 @@ class Dialogue:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
         self.text = "Working..."
-        if task.tool in ("close", "uia", "workspace", "ensure", "project", "revision", "product"):
+        if task.tool in ("mcp", "close", "uia", "workspace", "ensure", "project", "revision", "product"):
             self.activity = task.label
         elif task.tool == "answer":
             self.activity = "Checking Python" if task.target == "check" else "Saving answer"
@@ -615,6 +625,7 @@ class Dialogue:
         # Wake-word dictation uses the same whole-phrase local commands.
         # Never turn a transcription into an unreviewed click or drag.
         self.planning = False
+        self.dynamic_request = False
         self.chat_only = False
         intent = text.strip().casefold().rstrip(".!?")
         now = clock()
@@ -730,10 +741,10 @@ class Dialogue:
                     self.activity = self.text = "Checking installed apps and websites"
                     self.future = self.pool.submit(agent_discovery.resolve, *lookup)
                     return
-                if native and task is None and self.cloud:
-                    menu = agent_discovery.choices(text, catalog, self.runner.browser, self.runner.desktop)
-                    if menu:
-                        task = "planner"
+                if (task is None and self.cloud and self.session and isinstance(self.runner, Runner)
+                        and not ordinary_question(text) and not (self.history and refers_back(text))):
+                    self.dynamic_request = True
+                    task = "planner"
             except Refused as exc:
                 self.follow_session = self.session
                 self.session = None
@@ -796,12 +807,13 @@ class Dialogue:
         self.text = f"Asking {self.provider}..."
         self.activity = "Planning steps"
         self.native_plan = None
+        if getattr(self, "dynamic_request", False):
+            import agent_dynamic
+            self.activity = "Discovering available tools"
+            self.future = self.pool.submit(agent_dynamic.plan, text, self.limit, self.runner)
+            return
         if isinstance(self.runner, Runner) and self.runner.desktop:
             from agent_workflow import NativePlan
-            menu = agent_discovery.choices(text, self.runner.catalog, self.runner.browser, self.runner.desktop)
-            if menu and classify(text, self.limit, self.runner.catalog) is None:
-                self.future = self.pool.submit(agent_discovery.select, text, menu, self.limit)
-                return
             self.native_plan = NativePlan()
         planner = self.native_plan.propose if self.native_plan else propose
         self.future = self.pool.submit(planner, text, self.limit)
@@ -919,7 +931,15 @@ class Dialogue:
                 reply = self.future.result()
                 if self.log:
                     self.log.emit("model_end", elapsed_ms=now-self.sent_at, planning=planning)
-                if planning:
+                if planning and getattr(self, "dynamic_request", False) and type(reply) is Reply:
+                    if reply.action or not self._authorized(control, self.session):
+                        raise AssistantError("Session changed. Response discarded.")
+                    self.text = reply.text
+                    self.follow_session = self.session
+                    self.record_reply("cloud", private=True)
+                    if self.speaker:
+                        self.speaker.say(self.text)
+                elif planning:
                     if (type(reply) is not Workflow or reply.reviewed is not True
                             or not self._authorized(control, self.session)):
                         raise AssistantError("Plan expired or invalid. No action taken.")

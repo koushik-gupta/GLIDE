@@ -176,7 +176,10 @@ class Runner:
             started = perf_counter()
             verified = False
             try:
-                if step.tool == "uia":
+                if step.tool == "mcp":
+                    import agent_dynamic
+                    outcome = agent_dynamic.execute(step, self.mcp, check)
+                elif step.tool == "uia":
                     if not self.desktop or not native_run or not native_run[3]:
                         raise Refused("UI Automation was not prepared.")
                     bound, ident, index, session = native_run

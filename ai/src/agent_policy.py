@@ -1,6 +1,7 @@
 """Offline, single-operation plans. No model output or desktop access here."""
 from dataclasses import dataclass
 import re
+import json
 from urllib.parse import urlencode
 import unicodedata
 from agent_catalog import App
@@ -82,6 +83,10 @@ class Plan:
                 self.tool == "search" and self.target == "youtube" or
                 self.tool == "web" and self.target in ("youtube", "youtube2", "youtube3"))):
             raise Refused(BLOCKED)
+        if self.tool == "mcp" and self.app is None:
+            import agent_mcp
+            agent_mcp.validate(self.target, json.loads(self.query, object_pairs_hook=agent_mcp.unique))
+            return
         if self.tool == "site" and self.app is None and self.target in ("browser", "chrome", "edge", "firefox"):
             if re.fullmatch(r"https://[a-z0-9.-]+(?:/[a-zA-Z0-9._/?=&+-]*)?", self.query) and len(self.query) <= 180:
                 return
@@ -215,6 +220,8 @@ class Plan:
 
     @property
     def label(self):
+        if self.tool == "mcp":
+            return self.target.replace("_", " ") + (" " + self.query if self.query != "{}" else "")
         if self.tool == "site":
             return "Open " + self.query + " in " + APPS[self.target]
         if self.tool == "store":
