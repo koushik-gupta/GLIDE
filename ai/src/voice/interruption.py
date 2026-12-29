@@ -29,6 +29,7 @@ class Interruption:
     side: str = ""
     clear: bool = False
     proceed: bool = False
+    clarification: bool = False
 
 
 def correction(raw):
@@ -47,6 +48,23 @@ def correction(raw):
         from .handsfree import direct_request
         if direct_request(rest) or re.match(r"^(?:fill|choose|select|go|type|delete|send) +", rest, re.I):
             return rest
+    return ""
+
+
+def clarification_reply(body, goal):
+    """Accept a restated instruction or an explicitly identified search value."""
+    from .handsfree import addressed, direct_request
+    meant = re.fullmatch(r"i meant +(.+)", body, re.I)
+    reply = meant[1] if meant else body
+    if re.match(r"to\b", reply, re.I) or not reply.strip():
+        return ""
+    search = r"(?:search|find|look up)"
+    if direct_request(reply):
+        verb = search if re.match(search + r"\b", reply, re.I) else re.escape(reply.split()[0])
+        if addressed(reply) and re.search(r"\b" + verb + r"\b", goal, re.I):
+            return reply
+    elif meant and re.search(r"\b" + search + r"\b", goal, re.I):
+        return "make it " + reply
     return ""
 
 
@@ -99,6 +117,10 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         edit = correction(raw)
         if edit:
             return Interruption(target, start, end, correction=edit)
+        if target[0] == "agent" and getattr(target[1], "clarifying", False) is True:
+            edit = clarification_reply(body, target[1].goal)
+            if edit:
+                return Interruption(target, start, end, correction=edit, clarification=True)
     if live and target[0] == "tool" and getattr(result, "task_status", False):
         return Interruption(target, start, end, status=True)
     if live and head and target[0] in ("speech", "request", "stream"):

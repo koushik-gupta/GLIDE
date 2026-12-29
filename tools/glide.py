@@ -395,6 +395,7 @@ class Dialogue:
             return True
         if action.correction:
             if (not self.live_voice or not self.agent or action.target[1] is not self.agent
+                    or (action.clarification and (not self.agent.clarifying or self.agent.pausing))
                     or kind not in ("request", "tool", "agent") or not self._authorized(control, self.session)):
                 return False
             if self.agent.local is not None:
@@ -800,12 +801,22 @@ class Dialogue:
             return
         self._advance_agent(now, result)
 
+    def _clarification_expiry(self, now):
+        if self.speaker and self.speaker.muted():
+            return self.agent_deadline
+        return min(self.agent_deadline, now + 30000)
+
     def _poll_agent(self, key, control, now, media=None):
         from agent_autonomy import CORRECT, End, Unclear
         agent = self.agent
-        if (key in (88, 120) or now >= self.expiry or now >= self.agent_deadline
-                or not self._authorized(control, self.session)):
+        if agent.clarifying and self.expiry == self.agent_deadline:
+            self.expiry = self._clarification_expiry(now)
+        expired = now >= min(self.expiry, self.agent_deadline)
+        if key in (88, 120) or expired or not self._authorized(control, self.session):
             self.interrupt()
+            if expired and agent.clarifying and key not in (88, 120):
+                self._announce("Clarification timed out. Task stopped.")
+                return self.text
             self.text = "Agent stopped. No further steps will start."
             return self.text
         continuing = self.agent_result is CONTINUE
@@ -843,8 +854,8 @@ class Dialogue:
                     except Unclear as exc:
                         agent.clarifying = True
                         self.agent_result = CORRECT
-                        self.expiry = min(self.agent_deadline, now + 15000)
                         self._announce(f"{exc} Rephrase the change, say continue for the original task, or stop.")
+                        self.expiry = self._clarification_expiry(now)
                         return
                 if review or self.review_questions:
                     self.private_turn = True

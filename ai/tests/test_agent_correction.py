@@ -508,3 +508,101 @@ def test_conversational_not_really_is_not_a_value_edit(live):
     t.drain()
     assert not t.hear("not really, I think so")
     assert not agent.corrections and "really good books" in t.d.proposal
+
+
+def clarify(t):
+    t.answers.append([search("cats")])
+    agent = t.start()
+    t.drain()
+    assert t.hear("actually open calculator")
+    t.d.update(-1, t.c)
+    assert agent.clarifying and not t.d.proposal
+    return agent
+
+
+@pytest.mark.parametrize("phrase", ["search dogs", "I meant dogs", "I meant search dogs"])
+def test_plain_reply_only_during_clarification(live, phrase):
+    t = live
+    agent = clarify(t)
+    for chatter in ("we should search dogs", "how are you", "open notepad", "I meant to tell you yesterday"):
+        assert not t.hear(chatter)
+    assert agent.clarifying and not agent.corrections
+    t.answers.append([search("dogs")])
+    assert t.hear(phrase)
+    t.d.update(-1, t.c)
+    t.drain()
+    assert agent.goal == "search dogs" and not agent.clarifying
+    assert "dogs" in t.d.proposal and not t.run.called
+    assert not t.hear(phrase)
+    t.approve()
+    t.finish()
+    assert t.run.call_count == 1
+
+
+def test_plain_reply_requires_private_review_then_approval(live):
+    t = live
+    clarify(t)
+    t.answers.append([search("my address")])
+    assert t.hear("I meant my address")
+    t.d.update(-1, t.c)
+    assert "Share" in t.d.proposal and len(t.calls) == 1
+    t.approve()
+    t.drain()
+    assert "my address" in t.d.proposal and not t.run.called
+
+
+def test_clarification_timeout_starts_after_playback(live, monkeypatch):
+    t = live
+    now = 10000
+    monkeypatch.setattr(glide, "clock", lambda: now)
+    speaker = t.d.speaker = Mock()
+    speaker.muted.return_value = True
+    agent = clarify(t)
+    now += 20000
+    t.d.update(-1, t.c)
+    assert t.d.agent is agent
+    speaker.muted.return_value = False
+    t.d.update(-1, t.c)
+    now += 29999
+    t.d.update(-1, t.c)
+    assert t.d.agent is agent and not t.hear("I like dogs")
+    now += 1
+    t.d.update(-1, t.c)
+    assert not t.d.agent and not agent.worker and not t.run.called
+    assert "timed out" in t.d.text.lower() and "stopped" in t.d.text.lower()
+    speaker.say.assert_called_with(t.d.text)
+
+
+def test_clarification_respects_task_deadline_without_speech(live, monkeypatch):
+    t = live
+    now = 10000
+    monkeypatch.setattr(glide, "clock", lambda: now)
+    clarify(t)
+    assert t.d.expiry == now + 30000
+    t.d.agent_deadline = now + 5000
+    now += 5000
+    t.d.update(-1, t.c)
+    assert "timed out" in t.d.text.lower() and not t.d.agent and not t.run.called
+
+
+def test_hold_on_during_clarification_preserves_original(live):
+    t = live
+    agent = clarify(t)
+    t.answers.append([search("dogs")])
+    assert t.hear("hold on, search dogs")
+    t.d.update(-1, t.c)
+    t.drain()
+    assert t.d.task_stack[-1].agent is agent and agent.goal == "search cats"
+    assert "dogs" in t.d.proposal and not t.run.called
+
+
+def test_late_plain_reply_cannot_change_continued_task(live):
+    t = live
+    agent = clarify(t)
+    now = glide.clock()
+    result = SimpleNamespace(native=True, metrics=None, transcript_raw="search dogs",
+                             t_stt_complete_monotonic_ms=now)
+    reply = recognize(result, now-700, now, t.d.interruption_target(t.c), "", live=True)
+    assert reply and t.hear("continue")
+    assert not t.d.barge(reply, t.c, now)
+    assert not agent.corrections
