@@ -113,6 +113,8 @@ class LivePreview:
 
     def apply(self, result, cfg, end, target, spoken):
         m = result.metrics
+        if self.log and getattr(self.log, "full", False) is True:
+            self.log.emit("asr_partial", speech_start_ms=self.start, text=result.transcript_raw)
         if not getattr(result, "native", False) and not (-.65 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .32):
             self.prepare(result.transcript_raw, False)
             return

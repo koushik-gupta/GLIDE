@@ -145,7 +145,9 @@ class Dialogue:
         self.private_turn = protected(text)
         self.displayed = None
         if self.log:
-            self.log.conversation("user", text, source=source, private=self.private_turn)
+            self.log.conversation("user", text, source=source, private=self.private_turn,
+                                  **({"turn_id": timing.turn_id, "speech_start_ms": timing.start}
+                                     if timing else {}))
 
     def record_reply(self, source, private=False):
         if self.log:
@@ -389,11 +391,16 @@ class Dialogue:
         self.cut_reply = None
         if kind == "autonomous" and action.target == current and self.desktop_session:
             task = self.desktop_session
+            if self.log:
+                command = ("pause" if action.pause else "resume" if action.proceed
+                           else action.correction or "stop")
+                self.log.conversation("user", command, source="interrupt", turn_id=task.turn_id)
             if action.pause:
                 task.steer(paused=True)
                 self.text = "Paused. Say resume to observe the screen again."
             elif action.proceed:
                 task.steer(paused=False)
+                self.text = "Resumed."
             elif action.correction:
                 task.steer(edit=action.correction)
                 self.text = "Updating the goal."
@@ -401,6 +408,8 @@ class Dialogue:
                 self.interrupt()
                 control.release()
                 self.text = "Autonomous task stopped."
+            if self.log:
+                self.log.conversation("assistant", self.text, source="interrupt", turn_id=task.turn_id)
             return True
         if self.autonomous_seconds:
             # A final spoken response has no live agent. Never route its interruption
@@ -1169,6 +1178,7 @@ class Dialogue:
         if (not goal.strip() or not goal.isprintable() or len(goal) > 4000 or not control
                 or not self._authorized(control, session) or self.future):
             self.text = "Autonomous request unavailable."
+            self.record_reply("native")
             return
 
         def authorized():
@@ -1187,7 +1197,8 @@ class Dialogue:
                 previous.close_idle()
                 previous = None
         self.desktop_session = DesktopSession(goal, self.limit, self.autonomous_seconds, authorized,
-                                              lambda: control.client.release_all(timeout=.35), previous)
+                                              lambda: control.client.release_all(timeout=.35), previous,
+                                              log=self.log, turn_id=self.timing.turn_id if self.timing else None)
         self.expiry = clock() + self.autonomous_seconds * 1000
         self.text = self.desktop_session.progress
         self.future = self.pool.submit(self.desktop_session.run)
@@ -1436,8 +1447,12 @@ class Dialogue:
                 self.interrupt()
                 control.release()
                 self.text = "Autonomous task stopped."
+                if self.log:
+                    self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
             elif self.future.done():
                 self.text = self.future.result()
+                if self.log:
+                    self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
                 if task.reuse_until:
                     self.native_idle = (self.session, task)
                 self.session = self.future = self.desktop_session = None
@@ -1693,9 +1708,10 @@ def run(args, link=None):
         log = args.session_log = None
         if args.assistant and not getattr(args, "no_conversation_log", False):
             try:
-                log = args.session_log = ConversationLog()
+                log = args.session_log = ConversationLog(full=True)
                 stack.callback(log.close)
-                print(f"GLIDE: Local conversation log {log.path} (--no-conversation-log to disable)")
+                print(f"GLIDE: Recording speech WAVs, unredacted transcripts, actions and replies locally at {log.path} "
+                      "(--no-conversation-log to disable). Delete these files manually when finished.")
             except OSError:
                 print("GLIDE: Cannot open local conversation log. Continuing without logging.")
         camera = None
@@ -1995,7 +2011,7 @@ if __name__ == "__main__":
     parser.add_argument("--enable-cursor", action="store_true", required=True,
                         help="Enable real movement, pinch buttons and local voice actions")
     parser.add_argument("--voice-only", action="store_true", help="Skip the camera and use voice without tracking")
-    parser.add_argument("--no-conversation-log", action="store_true", help="Disable local assistant transcripts and diagnostics")
+    parser.add_argument("--no-conversation-log", action="store_true", help="Disable local conversation recordings and diagnostics")
     parser.add_argument("--avoid-cursor", action="store_true", help="Move the folded logo away from the pointer. Hold Ctrl to pin it.")
     parser.add_argument("--watch-workspace", action="store_true", help="Track local window layout changes while hands-free is active")
     parser.add_argument("--classic-voice", action="store_true", help="Use final-only recognition with --assistant")
@@ -2038,7 +2054,7 @@ if __name__ == "__main__":
                 parser.error("Build the native agent with python tools/build_native.py")
             if not 10 <= args.autonomous_timeout <= 300:
                 parser.error("Choose an autonomous timeout of 10 to 300 seconds")
-            args.autonomous = args.assistant = args.no_conversation_log = True
+            args.autonomous = args.assistant = True
             args.watch_workspace = False
             print("Hands-free agent: screen text and images may go to the configured model. "
                   "Say Hey GLIDE with your goal. Say stop or press Ctrl+Shift+Q to halt.")

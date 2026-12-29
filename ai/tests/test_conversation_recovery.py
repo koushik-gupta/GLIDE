@@ -139,3 +139,23 @@ def test_display_does_not_erase_pending_review():
     d.settle_display(100000)
     assert d.draft and snapshot(d, c, True, 0, 0).phase == "review"
     d.pool.submit.assert_not_called()
+
+
+def test_debug_recording_preserves_audio_and_long_transcripts(tmp_path):
+    import wave
+    import numpy as np
+    from voice.audio.utterance_manager import CompletedUtterance
+    log = ConversationLog(tmp_path, full=True)
+    clip = CompletedUtterance("first", np.linspace(-1, 1, 1600), 16000, 1, 101, 100)
+    text = "Read tab " + "বাংলা" * 1500
+    try:
+        log.clip(clip, "hands_free")
+        for _ in range(350):
+            log.conversation("user", text, source="hands_free", private=True)
+    finally:
+        log.close()
+    rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+    assert len(rows) == 353 and rows[-2]["text"] == text
+    assert rows[1]["utterance_id"] == "first"
+    with wave.open(str(tmp_path / rows[1]["audio"])) as audio:
+        assert (audio.getnframes(), audio.getframerate(), audio.getsampwidth()) == (1600, 16000, 2)

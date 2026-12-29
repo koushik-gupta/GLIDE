@@ -1,6 +1,7 @@
-"""Local assistant diagnostics. No raw room speech, audio, or screen content."""
+"""Local assistant diagnostics and full conversation debugging."""
 import json
 import os
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Full, Queue, Empty
@@ -60,14 +61,16 @@ def protected(text):
 
 class ConversationLog:
     """One writer. Producers never wait for disk on the desktop or audio loop."""
-    def __init__(self, folder=None):
+    def __init__(self, folder=None, *, full=False):
+        self.full = full
         if folder is None:
             folder = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "GLIDE" / "Conversations"
         folder.mkdir(parents=True, mode=0o700, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.path = folder / f"glide_{stamp}_{uuid4().hex[:8]}.jsonl"
+        prefix = "glide_debug" if full else "glide"
+        self.path = folder / f"{prefix}_{stamp}_{uuid4().hex[:8]}.jsonl"
         self.start = monotonic()
-        self.queue = Queue(maxsize=256)
+        self.queue = Queue(maxsize=0 if full else 256)
         self.closed = Event()
         self.dropped = 0
         self.last_state = None
@@ -76,7 +79,7 @@ class ConversationLog:
                                 "w", encoding="utf-8", buffering=1)
         self.worker = Thread(target=self._write, daemon=True, name="GLIDE session log")
         self.worker.start()
-        self.emit("start", utc=datetime.now(timezone.utc).isoformat())
+        self.emit("start", full=full, utc=datetime.now(timezone.utc).isoformat())
 
     def emit(self, event, **data):
         if self.closed.is_set():
@@ -86,9 +89,33 @@ class ConversationLog:
         except Full:
             self.dropped += 1
 
-    def conversation(self, role, text, *, source, private=False):
+    def clip(self, utterance, source):
+        """Queue the complete VAD segment. The writer owns all WAV I/O."""
+        if self.full:
+            self.emit("voice_clip", source=source, utterance_id=utterance.utterance_id,
+                      speech_start_ms=utterance.t_speech_start_monotonic_ms,
+                      duration_ms=utterance.audio_duration_ms, hz=utterance.sample_rate_hz,
+                      _samples=utterance.audio_samples)
+
+    def _save_audio(self, item):
+        samples = item.pop("_samples")
+        folder = self.path.with_suffix("")
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            path = folder / (uuid4().hex + ".wav")
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+                with wave.open(f, "wb") as wav:
+                    wav.setparams((1, 2, item["hz"], 0, "NONE", ""))
+                    wav.writeframes((samples.clip(-1, 1) * 32767).astype("<i2").tobytes())
+            item["audio"] = path.relative_to(self.path.parent).as_posix()
+        except (OSError, wave.Error) as exc:
+            item["audio_error"] = type(exc).__name__
+
+    def conversation(self, role, text, *, source, private=False, **fields):
         if text:
-            self.emit(role, source=source, text="[redacted]" if private or protected(text) else text[:6000])
+            if not self.full:
+                text = "[redacted]" if private or protected(text) else text[:6000]
+            self.emit(role, source=source, text=text, **fields)
 
     def state(self, view, online, ui=None):
         state = (view.phase, view.status, view.ambient, online, ui[1:] if ui else None)
@@ -103,7 +130,7 @@ class ConversationLog:
     def _write(self):
         try:
             with self.stream:
-                old = sorted((p for p in self.path.parent.glob("glide_*.jsonl")
+                old = [] if self.full else sorted((p for p in self.path.parent.glob("glide_*.jsonl")
                               if re.fullmatch(r"glide_\d{8}_\d{6}_[0-9a-f]{8}\.jsonl", p.name)
                               and p != self.path), reverse=True)
                 for path in old[9:]:
@@ -121,9 +148,11 @@ class ConversationLog:
                         continue
                     if item is None:
                         break
+                    if "_samples" in item:
+                        self._save_audio(item)
                     line = json.dumps(item, ensure_ascii=True) + "\n"
                     size += len(line)
-                    if size > 8 * 1024 * 1024:
+                    if not self.full and size > 8 * 1024 * 1024:
                         self.stream.write('{"event":"size_limit"}\n')
                         print("GLIDE: Conversation log reached its size limit.")
                         break
@@ -142,4 +171,4 @@ class ConversationLog:
             self.queue.put_nowait(None)
         except Full:
             pass
-        self.worker.join(timeout=1)
+        self.worker.join(timeout=None if self.full else 1)

@@ -145,3 +145,37 @@ def test_failed_goal_cannot_retain_session(pipe):
     session.run()
     assert not session.reuse_until
     spawn.return_value.stdin.close.assert_called_once()
+
+
+def test_full_local_debug_timeline(live, pipe, tmp_path):
+    from voice.session_log import ConversationLog
+    started, packets, replies, _ = pipe
+    d = live.d
+    log = d.log = ConversationLog(tmp_path, full=True)
+    d.autonomous_seconds, d.ambient_ready = 60, True
+    now = glide.clock()
+    try:
+        assert d.ambient(Turn("Read the first tab", now-700, now, "", now), live.c, None, now)
+        assert started.wait(4) and packets[0]["debug"]
+        assert live.hear("pause")
+        assert live.hear("actually search dogs instead")
+        assert live.hear("resume")
+        replies.put(b'{"op":"status","step":1,"activity":"Acting"}')
+        replies.put(b'{"op":"trace","run_id":"abc","trace":{"kind":"tool_result","content":"Found"}}')
+        replies.put(json.dumps(dict(op="end", success=True, summary="Read the tab", steps=1,
+                                   ms=123, full_summary="Read the tab" + "." * 8000)).encode())
+        assert d.future.result(timeout=4) == "Read the tab"
+        d.update(-1, live.c)
+    finally:
+        log.close()
+    raw = log.path.read_text()
+    assert "Excluded" not in raw and '"key":' not in raw
+    events = [json.loads(line) for line in raw.splitlines()]
+    assert len({e["turn_id"] for e in events if "turn_id" in e}) == 1
+    assert [e["text"] for e in events if e["event"] == "user"] == [
+        "Read the first tab", "pause", "actually search dogs instead", "resume"]
+    assert [e["text"] for e in events if e["event"] == "assistant"][-1] == "Read the tab"
+    assert next(e for e in events if e["event"] == "native_trace")["trace"]["content"] == "Found"
+    result = next(e for e in events if e["event"] == "native_result")
+    assert result["elapsed_ms"] == 123 and result["summary"] == "Read the tab" + "." * 8000
+    assert events[-1]["dropped"] == 0

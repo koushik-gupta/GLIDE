@@ -243,7 +243,7 @@ class Speaker:
             self.cancel.clear()
             self.busy.set()
             if self.log:
-                self.log.emit("playback_start", characters=len(text))
+                self.log.emit("playback_start", characters=len(text), **({"text": text} if getattr(self.log, "full", False) is True else {}))
             self.pool.submit(self._read, text)
 
     def _read(self, text):

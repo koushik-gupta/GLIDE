@@ -122,6 +122,24 @@ def test_partial_revisions_do_not_dispatch_or_log_words():
     assert "Notepad" not in str(log.mock_calls) and "password" not in str(log.mock_calls)
 
 
+def test_full_debug_keeps_revised_speech_without_dispatch(tmp_path):
+    import json
+    from voice.session_log import ConversationLog
+    log = ConversationLog(tmp_path, full=True)
+    send = Mock()
+    live = LivePreview(None, None, send, log)
+    live.reset(100)
+    try:
+        for phrase in ("open calculator", "open notepad"):
+            live.apply(result(phrase), NS(), 1100, None, "")
+    finally:
+        log.close()
+    rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+    assert [row["text"] for row in rows if row["event"] == "asr_partial"] == [
+        "open calculator", "open notepad"]
+    assert all(call.args[0] == "partial" for call in send.call_args_list)
+
+
 def test_old_partial_is_dropped():
     send, pool = Mock(), Mock()
     pool.submit.return_value.result.return_value = result("Glide stop")

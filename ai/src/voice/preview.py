@@ -169,11 +169,16 @@ def _listen_once(args, stop, events, recovering=False):
                     model_name=args.model, cpu_threads=2, initial_prompt="", single_pass=True,
                     language=None if language == "auto" else language)) if ambient else None)
 
-            def filtered(wave, duration, turn=None, final=False):
+            def filtered(wave, duration, turn=None, final=False, clip=None, source="hands_free"):
                 if owner and not owner.matches(wave):
                     return None
+                if log and owner and clip is not None:
+                    log.clip(clip, source)
                 result = (whisper.transcribe(wave, duration, turn=turn, final=final)
                           if native else whisper.transcribe(wave, duration))
+                if final and log and getattr(log, "full", False) is True:
+                    log.emit("asr_final", utterance_id=turn, text=result.transcript_raw,
+                             address_match=not strict or bool(NAME.match(result.transcript_raw.strip())))
                 if strict and not NAME.match(result.transcript_raw.strip()):
                     return None
                 return result
@@ -182,12 +187,13 @@ def _listen_once(args, stop, events, recovering=False):
                 start = clip.t_speech_start_monotonic_ms
                 end = clip.t_speech_end_monotonic_ms
                 if log:
-                    log.emit("decode_start", duration_ms=int(clip.audio_duration_ms))
+                    log.emit("decode_start", utterance_id=clip.utterance_id, duration_ms=int(clip.audio_duration_ms))
                 started = monotonic()
-                result = filtered(clip.audio_samples, clip.audio_duration_ms, clip.utterance_id, True)
+                result = filtered(clip.audio_samples, clip.audio_duration_ms, clip.utterance_id, True, clip,
+                                  "interrupt" if interrupt is not None else "hands_free")
                 if result is None:
                     if log:
-                        log.emit("decode_end", reason="speaker_or_address")
+                        log.emit("decode_end", utterance_id=clip.utterance_id, reason="speaker_or_address")
                     if getattr(args, "live", False):
                         send("notice", "Skipped by voice or address filter.")
                     return
@@ -200,12 +206,12 @@ def _listen_once(args, stop, events, recovering=False):
                     if action and ticket == generation and not stop.is_set():
                         send("interrupt", action, result.t_stt_complete_monotonic_ms)
                     if log:
-                        log.emit("decode_end", reason="interrupt" if action else "busy_ignored",
+                        log.emit("decode_end", utterance_id=clip.utterance_id, reason="interrupt" if action else "busy_ignored",
                                  elapsed_ms=int(result.t_stt_complete_monotonic_ms-end))
                     return
                 if ticket != generation or not args.ambient_enabled.is_set():
                     if log:
-                        log.emit("decode_end", reason="superseded")
+                        log.emit("decode_end", utterance_id=clip.utterance_id, reason="superseded")
                     return
                 followup = start < args.follow_until
                 second = None
@@ -214,13 +220,13 @@ def _listen_once(args, stop, events, recovering=False):
                     second = whisper.transcribe(wave, round(wave.size / 16))
                     if ticket != generation or not args.ambient_enabled.is_set() or stop.is_set():
                         if log:
-                            log.emit("decode_end", reason="superseded")
+                            log.emit("decode_end", utterance_id=clip.utterance_id, reason="superseded")
                         return
                 turn = turn_filter.accept(result, start, end, followup, second=second, autonomous=autonomous,
                                           paused=getattr(args, "tasks_paused", False),
                                           head=getattr(args, "head_tracking", False))
                 if log:
-                    log.emit("decode_end", reason=turn_filter.reason,
+                    log.emit("decode_end", utterance_id=clip.utterance_id, reason=turn_filter.reason,
                              elapsed_ms=int((second or result).t_stt_complete_monotonic_ms-end),
                              retry_silence=round(float(second.metrics.no_speech_prob), 3) if second else None,
                              backend="rust" if native else "python",
@@ -241,7 +247,11 @@ def _listen_once(args, stop, events, recovering=False):
                     if owner and not owner.matches(clip.audio_samples):
                         send("draft", "", ticket)
                         return
+                    if log:
+                        log.clip(clip, "explicit")
                     result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
+                    if log and getattr(log, "full", False) is True:
+                        log.emit("asr_final", utterance_id=clip.utterance_id, text=result.transcript_raw)
                     send("draft", result.transcript_raw.strip(),
                          clip.t_speech_start_monotonic_ms, result.t_stt_complete_monotonic_ms, ticket)
                 except Exception:
@@ -479,6 +489,8 @@ def _listen_once(args, stop, events, recovering=False):
             start = utterance.t_speech_start_monotonic_ms
             end = utterance.t_speech_end_monotonic_ms
             if ambient:
+                if log and not owner:
+                    log.clip(utterance, "interrupt" if restricted is not None else "hands_free")
                 if preview:
                     send("partial_end", start)
                     stopped = preview.stopped
@@ -486,12 +498,13 @@ def _listen_once(args, stop, events, recovering=False):
                     # Capture the beginning of a fast follow-up even while the
                     # previous final decodes. Never build a queue of actions.
                     if stopped or "ambient" in pending:
-                        if log and not stopped:
-                            log.emit("decode_skipped", reason="decoder_busy")
+                        if log:
+                            log.emit("decode_skipped", utterance_id=utterance.utterance_id,
+                                     reason="partial_stop" if stopped else "decoder_busy")
                         continue
                 if end-start > limit_ms-400 or utterance.audio_duration_ms >= limit_ms:
                     if log:
-                        log.emit("decode_skipped", reason="too_long")
+                        log.emit("decode_skipped", utterance_id=utterance.utterance_id, reason="too_long")
                     blocked, quiet = True, 0
                     continue
                 pending["ambient"] = pool.submit(transcribe_turn, utterance, generation, restricted, spoken)

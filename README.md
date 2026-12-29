@@ -140,7 +140,8 @@ The agent uses `GLIDE_REASONING_MODEL` when configured. Select a model supportin
 
 - Recognition runs locally. Hands-free execution has no per-step approval prompt. Use a local provider if screen data must stay on the machine.
 - Set `GLIDE_PRIVATE` to additional semicolon-separated app or title exclusions in the environment. Filtering is heuristic and may miss information visible in screenshots.
-- Python conversation logs are disabled in the native launcher. The Rust runtime can retain task history locally.
+- **Conversation recording is on by default** for `--native`, `--assistant` and `--autonomous`. Open `%LOCALAPPDATA%\GLIDE\Conversations` in Explorer. Each session has a `glide_debug_*.jsonl` timeline and a matching folder of microphone WAV clips. The `audio` field links to the clip. Match speech start times and turn IDs to follow recognition, interruptions, native actions, verification, replies and playback.
+- These files are unredacted. Voice detection can capture background speech, including utterances GLIDE ignores. Private text spoken aloud or returned by tools may appear in the log. Get consent from anyone nearby. Delete the log and matching folder when done. They do not expire automatically. Use `--no-conversation-log` to disable this recording. Rust's own task history is separate.
 - **Reliability** · Recognition, display scaling, accessibility support and playback behavior vary by device and application. Test on your target Windows machine before relying on hands-free operation.
 
 ## Development

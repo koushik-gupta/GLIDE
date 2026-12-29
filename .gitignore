@@ -72,3 +72,7 @@ ai/models/**/*.tflite
 ui/node_modules/
 ui/dist/
 ui/.vite/
+
+# Local conversation diagnostics and microphone recordings
+glide_debug_*.jsonl
+glide_debug_*/

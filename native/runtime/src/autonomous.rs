@@ -10,6 +10,45 @@ use glide_voice::ContextSpeechCorrector;
 use serde_json::{Value, json};
 use std::{io, thread, time::Duration};
 
+// Forward tool activity from the existing trace store, never the credential-bearing
+// startup packet, model thoughts, or screen snapshots.
+fn flush_debug(
+    receiver: &mut Option<tokio::sync::broadcast::Receiver<(String, glide_core::TraceEvent)>>,
+) -> Result<()> {
+    use glide_core::TraceEventKind::*;
+    use tokio::sync::broadcast::error::TryRecvError;
+    let Some(rx) = receiver else { return Ok(()) };
+    loop {
+        match rx.try_recv() {
+            Ok((run_id, trace)) => {
+                if matches!(
+                    trace.kind,
+                    ToolCall
+                        | ToolResult
+                        | Verification
+                        | Error
+                        | LocalDecision
+                        | StreamAction
+                        | RunCancelled
+                        | RunCompleted
+                        | ReadinessCheck
+                ) {
+                    let packet = json!({"op":"trace", "run_id":run_id, "trace":trace});
+                    if packet.to_string().len() < 4 * 1024 * 1024 {
+                        send(packet)?;
+                    } else {
+                        send(
+                            json!({"op":"trace","run_id":run_id,"trace":{"oversize":true,"step":trace.step}}),
+                        )?;
+                    }
+                }
+            }
+            Err(TryRecvError::Lagged(n)) => send(json!({"op":"trace","trace":{"missed":n}}))?,
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
 fn stop(hub: &SteeringHub) {
     hub.request_cancel();
     emergency_release_all_inputs();
@@ -190,6 +229,7 @@ pub async fn run() -> Result<()> {
     }
     // Like the upstream runner, preserve the previous native outcome, never a Python plan.
     let mut active_session = None;
+    let mut debug = (q["debug"] == true).then(|| agent.traces.subscribe());
     let result = async {
     let (mut goal, mut utterance) = (goal.to_owned(), 1);
     loop {
@@ -241,6 +281,7 @@ pub async fn run() -> Result<()> {
                     _ = hub.cancelled() => return Ok(()),
                     _ = &mut timeout => { stop(&hub); return send(json!({"op":"end","success":false})); },
                     _ = tick.tick() => {
+                        flush_debug(&mut debug)?;
                         let status = agent.status();
                         send(json!({"op":"status","step":status.step,
                             "activity":format!("{:?}",status.activity),"paused":hub.is_paused()}))?;
@@ -252,14 +293,23 @@ pub async fn run() -> Result<()> {
             }
         };
         emergency_release_all_inputs();
+        flush_debug(&mut debug)?;
         let reusable = outcome.success && !hub.is_cancelled() && !hub.is_paused();
         events = hub.subscribe();
         idle.store(reusable, std::sync::atomic::Ordering::Release);
-        send(
-            json!({"op":"end","success":outcome.success && !hub.is_cancelled(),
-        "steps":outcome.steps_taken,"ms":outcome.total_ms,"session":reusable,
-        "summary":outcome.summary.chars().take(512).collect::<String>()}),
-        )?;
+        let mut reply = json!({"op":"end","success":outcome.success && !hub.is_cancelled(),
+        "steps":outcome.steps_taken,"ms":outcome.total_ms,"run_id":outcome.run_id,"session":reusable,
+        "summary":outcome.summary.chars().take(512).collect::<String>()});
+        if debug.is_some() && outcome.summary.chars().nth(512).is_some() {
+            // Preserve the full result without changing the spoken/displayed answer.
+            let full = json!(outcome.summary);
+            if full.to_string().len() < 4 * 1024 * 1024 - 16384 {
+                reply["full_summary"] = full;
+            } else {
+                reply["oversize"] = json!(true);
+            }
+        }
+        send(reply)?;
         if !reusable {
             break;
         }
