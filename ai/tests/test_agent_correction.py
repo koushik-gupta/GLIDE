@@ -356,3 +356,155 @@ def test_partial_transcript_cannot_commit_a_correction():
                              t_stt_complete_monotonic_ms=900)
     preview.apply(result,SimpleNamespace(),900,("tool",object(),(4,"head")),"")
     assert not preview.stopped and all(c.args[0]!="interrupt" for c in send.call_args_list)
+
+
+@pytest.mark.parametrize("phase", ["planning", "execution"])
+@pytest.mark.parametrize("phrase, replacement", [
+    ("search dogs instead", "dogs"),
+    ("actually not cats, dogs", "dogs"),
+    ("wait, make it dogs", "dogs"),
+    ("not cats, dogs", "dogs"),
+    ("not now, later", None),
+    ("not cat, dog", None),
+    ("not really, I think so", None),
+    ("we should search dogs instead", None),
+    ("wait, I was talking to someone", None),
+    ("actually I prefer dogs", None),
+])
+def test_edit_phrases_at_busy_boundaries(live, phase, phrase, replacement):
+    t = live
+    goal = "read snow boots then search cats"
+    steps = [READ, search("cats")]
+    planning = phase == "planning"
+    block, entered, release = barrier(steps if planning else OK)
+    t.answers.append(block if planning else steps)
+    agent = t.start(goal)
+    if not planning:
+        t.run.side_effect = block
+        t.drain()
+        t.approve()
+    expected = goal.replace("cats", replacement or "cats")
+    t.answers.append([search(replacement or "cats")])
+    try:
+        assert entered.wait(4)
+        assert t.hear(phrase) == bool(replacement)
+    finally:
+        release.set()
+    if planning:
+        t.drain()
+    else:
+        t.finish()
+    assert t.d.agent is agent and agent.goal == expected and not agent.pausing
+    assert agent.verified == (0 if planning else 1)
+    if replacement:
+        assert "dogs" in t.d.proposal and "cats" not in t.d.proposal
+
+
+@pytest.mark.parametrize("reply", ["continue", "actually search dogs", "stop"])
+def test_unclear_edit_holds_until_voice_decision(live, reply):
+    t = live
+    t.answers.append([search("cats")])
+    agent = t.start()
+    t.drain()
+    deadline = t.d.agent_deadline
+    assert t.hear("actually open calculator")
+    t.approve()
+    t.drain()
+    assert t.d.agent is agent and agent.goal == "search cats"
+    assert "continue" in t.d.text.lower() and not t.d.proposal
+    t.approve()
+    assert not t.run.called and not t.d.future and len(t.calls) == 1
+    value = "cats" if reply == "continue" else "dogs"
+    t.answers.append([search(value)])
+    assert t.hear(reply)
+    if reply == "stop":
+        assert not t.d.agent and not t.run.called
+        return
+    t.d.update(-1, t.c)
+    t.drain()
+    assert t.d.agent_deadline == deadline and value in t.d.proposal and not t.run.called
+    t.approve()
+    t.finish()
+    assert t.run.call_count == 1
+
+
+def test_failed_edit_batch_keeps_verified_state_and_private_review(live):
+    t = live
+    t.answers.extend([[READ, search("cats")], [search("cats")]])
+    agent = t.start("read page then search cats")
+    t.drain()
+    t.approve()
+    agent.private_history = True
+    assert t.hear("not cats, dogs")
+    assert t.hear("actually click the second result")
+    t.finish()
+    assert agent.goal == "read page then search cats" and not agent.replacements
+    assert agent.verified == 1 and t.d.agent is agent
+    assert t.hear("continue")
+    t.d.update(-1, t.c)
+    assert "Share" in t.d.proposal and len(t.calls) == 1
+    t.approve()
+    t.drain()
+    assert "cats" in t.d.proposal and t.run.call_count == 1
+    t.approve()
+    t.finish()
+    assert [c.args[0].target for c in t.run.call_args_list] == ["read", "search"]
+
+
+def test_change_only_matching_instruction():
+    goal = "search cats then click the first result and read page"
+    assert corrected_goal(goal, "click the second result") == goal.replace("first", "second")
+    with pytest.raises(Refused):
+        corrected_goal("search cats and search birds", "make it dogs")
+
+
+def test_change_click_after_search_requires_new_approval(live):
+    t = live
+    first = ("click", {"position": 1, "role": "result"})
+    second = ("click", {"position": 2, "role": "result"})
+    goal = "search cats then click the first result and read page"
+    t.answers.extend([[search("cats"), first, READ], [second, READ]])
+    agent = t.start(goal)
+    t.drain()
+    t.approve()
+    assert t.hear("actually click the second result")
+    t.finish()
+    assert t.d.agent is agent and agent.goal == goal.replace("first", "second")
+    assert t.d.proposal and agent.verified == t.run.call_count == 1
+    assert agent_web.arguments(t.d.task)["position"] == 2
+    assert agent.pending[1].target == "read"
+
+
+def test_continue_after_unclear_edit_during_staged_retry(live):
+    t = live
+    inspect = ("inspect", {})
+    t.answers.extend([[READ], [inspect], [inspect]])
+    t.run.side_effect = [Outcome("empty", observation="empty"), OK]
+    agent = t.start("read page")
+    t.drain()
+    t.approve()
+    t.finish()
+    assert agent.retry and t.d.proposal
+    assert t.hear("make it dogs")
+    t.d.update(-1, t.c)
+    assert t.hear("continue")
+    t.d.update(-1, t.c)
+    t.drain()
+    assert t.d.agent is agent and agent.retry and t.d.proposal
+    t.approve()
+    t.finish()
+    assert [c.args[0].target for c in t.run.call_args_list] == ["read", "inspect"]
+
+
+def test_search_edit_cannot_cross_a_second_search():
+    with pytest.raises(Refused):
+        corrected_goal("search cats then search for birds", "make it dogs")
+
+
+def test_conversational_not_really_is_not_a_value_edit(live):
+    t = live
+    t.answers.append([search("really good books")])
+    agent = t.start("search really good books")
+    t.drain()
+    assert not t.hear("not really, I think so")
+    assert not agent.corrections and "really good books" in t.d.proposal

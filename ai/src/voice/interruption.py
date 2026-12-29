@@ -28,6 +28,7 @@ class Interruption:
     correction: str = ""
     side: str = ""
     clear: bool = False
+    proceed: bool = False
 
 
 def correction(raw):
@@ -35,14 +36,14 @@ def correction(raw):
     body = re.sub(r"^(?:(?:hey )?glide[, ]+)?(?:please )?", "", raw.strip(), flags=re.I)
     if not body.isprintable():
         return ""
-    if re.fullmatch(r"not +[^,]+, *[^,]+", body, re.I):
-        return body
-    prefix = re.match(r"^(actually|instead|no)[, ]+", body, re.I)
+    prefix = re.match(r"^(actually|instead|no|wait)[, ]+", body, re.I)
     rest = body[prefix.end():] if prefix else body
-    rest = re.sub(r"[, ]+instead$", "", rest, flags=re.I)
+    rest, suffix = re.subn(r"[, ]+instead$", "", rest, flags=re.I)
+    if re.fullmatch(r"not +(?!really *,)[^,]+, *[^,]+", rest, re.I):
+        return rest
     if re.fullmatch(r"(?:make it|change that to) +.+", rest, re.I):
         return rest
-    if prefix and prefix[1].lower() != "no":
+    if suffix or (prefix and prefix[1].lower() in ("actually", "instead")):
         from .handsfree import direct_request
         if direct_request(rest) or re.match(r"^(?:fill|choose|select|go|type|delete|send) +", rest, re.I):
             return rest
@@ -75,6 +76,8 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         if body.casefold() in CLEAR:
             return Interruption(target, start, end, clear=True)
         if target[0] in ("tool", "agent") or (target[0] == "request" and hasattr(target[1], "pausing")):
+            if target[0] == "agent" and body.casefold() in RESUME and getattr(target[1], "clarifying", False):
+                return Interruption(target, start, end, proceed=True)
             if body.casefold() in {"pause", "pause task", "pause the task", "hold on", "wait"}:
                 return Interruption(target, start, end, pause=True)
             side = re.fullmatch(r"(?:hold on[, ]+|pause[, ]+and +)(.+)", body, re.I)

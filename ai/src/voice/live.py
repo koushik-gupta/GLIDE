@@ -123,7 +123,7 @@ class LivePreview:
             return
         if target:
             action = recognize(result, self.start, end, target, spoken, live=True)
-            if action and not action.correction and not action.pause and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
+            if action and not action.proceed and not action.correction and not action.pause and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
                 self.send("interrupt", action)
                 self.stopped = True
                 return

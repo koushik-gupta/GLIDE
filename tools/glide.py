@@ -43,6 +43,7 @@ from voice.live import launch_phrase
 from voice.schemas import now_monotonic_ms as clock
 
 TITLE = "GLIDE | Desktop"
+CONTINUE = object()
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ class Dialogue:
 
     def settle_display(self, now):
         # A completed turn is transient. Never expire a live review or proposal.
-        if (self.draft or self.proposal or self.task or self.running or self.future
+        if (self.agent or self.draft or self.proposal or self.task or self.running or self.future
                 or self.waiting or self.voice_offline or self.text == self.welcome
                 or (self.speaker and self.speaker.muted())):
             self.displayed = None
@@ -220,7 +221,7 @@ class Dialogue:
         session = self._session(control)
         if (not self.hands_free or not self.ambient_ready or not session or self.voice_offline
                 or self.stopping.is_set() or self.waiting or self.draft or self.proposal
-                or self.task or self.running or self.future
+                or self.agent or self.task or self.running or self.future
                 or (self.speaker and self.speaker.muted())
                 or turn.start < max(control.armed_since, control.voice_since)
                 or not 0 <= now - turn.end <= 2400):
@@ -278,7 +279,7 @@ class Dialogue:
             return
         if self.speaker and self.speaker.muted():
             return
-        if self.request and not (self.task or self.running or self.waiting or self.future or self.draft or self.proposal):
+        if self.request and not (self.agent or self.task or self.running or self.waiting or self.future or self.draft or self.proposal):
             if control.held_until or control.hand.down or control.scroll_until:
                 self.text = "Finish the drag or scroll before asking."
                 return
@@ -291,7 +292,7 @@ class Dialogue:
             self.request.set()
 
     def typed(self, text, control):
-        if not self.request or self.task or self.running or self.waiting or self.future or self.draft or self.proposal:
+        if not self.request or self.agent or self.task or self.running or self.waiting or self.future or self.draft or self.proposal:
             return
         if control.hand.down or control.held_until or control.scroll_until:
             self.text = "Finish the drag or scroll before asking."
@@ -312,6 +313,8 @@ class Dialogue:
         if self.agent and session == self.session and (self.task or self.agent_result is not None):
             return ("agent", self.agent, session)
         if self.task_stack and (self.proposal or self.draft or self.task) and session == self.session:
+            if len(self.task_stack) >= self.STACK_LIMIT and self.task:
+                return ("tool", self.workflow, session)
             return ("foreground", self.workflow or self.draft or self.proposal, session)
         if self.proposal:
             return None
@@ -383,6 +386,13 @@ class Dialogue:
             control.release()
             self._announce("All tasks stopped.")
             return True
+        if action.proceed:
+            if (not self.agent or not self.agent.clarifying or self.agent.pausing
+                    or self.agent.corrections or action.target != current):
+                return False
+            self.agent.clarifying = False
+            self.agent_result = CONTINUE
+            return True
         if action.correction:
             if (not self.live_voice or not self.agent or action.target[1] is not self.agent
                     or kind not in ("request", "tool", "agent") or not self._authorized(control, self.session)):
@@ -392,10 +402,12 @@ class Dialogue:
                 if self.speaker:
                     self.speaker.say(self.text)
                 return True
-            if action.correction.casefold().startswith("not "):
-                old = action.correction[4:].partition(",")[0].strip().casefold()
-                if (old not in self.agent.replacements and old not in self.agent.goal.casefold()
-                        and not any(old in edit.casefold() for edit in self.agent.corrections)):
+            pair = re.fullmatch(r"not +([^,]+), *[^,]+", action.correction, re.I)
+            if pair:
+                from agent_autonomy import literal
+                old = pair[1].strip()
+                if (old.casefold() not in self.agent.replacements
+                        and not any(literal(old).search(text) for text in [self.agent.goal, *self.agent.corrections])):
                     return False
             self.agent.corrections.append(action.correction)
             self.text = self.activity = "Correction received."
@@ -408,13 +420,22 @@ class Dialogue:
                 self.speaker.say(f"Working on step {self.index+1} of {len(self.workflow.steps)}.")
             return True
         if action.pause:
-            if not self.live_voice or not (self.agent or self.running):
+            if not self.live_voice or not (self.agent or self.running or self.task):
                 return False
             if self.task_stack and now - self.task_stack[0].paused_at >= self.PAUSE_TTL:
                 self.task_stack[:] = [item for item in self.task_stack if now-item.paused_at < self.PAUSE_TTL]
                 self._announce("Expired paused tasks removed.")
+            if not self.agent and not self.running:
+                remaining = Workflow(self.workflow.steps[self.index:], reviewed=True, goal=self.workflow.goal)
+                self._park(control, now, None, remaining)
+                return True
             if len(self.task_stack) >= self.STACK_LIMIT:
-                self._announce("Cannot pause another task because three are already paused. Current task continues.")
+                control.release()
+                if self.agent:
+                    self.agent.pausing = True
+                else:
+                    self.pause_after_step = True
+                self._announce("Cannot pause another task because three are already paused. Stopping after verification.")
                 return True
             control.release()
             self.pause_after_step = True
@@ -639,11 +660,15 @@ class Dialogue:
         session, agent, side = self.session, self.agent, self.side_request
         side_timing = self.side_timing
         deadline = self.agent_deadline if agent else self.deadline
-        refused = False
-        if agent and agent.corrections:
+        from agent_autonomy import Unclear
+        refused = unclear = False
+        full = len(self.task_stack) >= self.STACK_LIMIT
+        if not full and agent and agent.corrections:
             try:
                 agent.private_history |= agent.revise()
                 completed = False
+            except Unclear:
+                unclear = True
             except Refused:
                 refused = True
         control.release()
@@ -656,6 +681,9 @@ class Dialogue:
         # another request. Only a verified suffix can be resumed.
         self.interrupt()
         self.last_task_status = None
+        if full:
+            self._announce("Current task stopped. Three tasks are already paused. Say resume to return to one.")
+            return
         if refused:
             self._announce("Correction refused. Task stopped without saving or starting another task.")
             return
@@ -665,6 +693,8 @@ class Dialogue:
             notice = "Task paused." if count == 1 else f"{count} tasks paused."
         else:
             notice = "Task finished." if completed else "Step limit reached."
+        if unclear:
+            notice += " Unclear edit discarded. Original request kept."
         self._announce(notice)
         self.follow_session = session
         if side and self._session(control) == session and not self.stopping.is_set():
@@ -771,15 +801,19 @@ class Dialogue:
         self._advance_agent(now, result)
 
     def _poll_agent(self, key, control, now, media=None):
-        from agent_autonomy import CORRECT, End
+        from agent_autonomy import CORRECT, End, Unclear
         agent = self.agent
         if (key in (88, 120) or now >= self.expiry or now >= self.agent_deadline
                 or not self._authorized(control, self.session)):
             self.interrupt()
             self.text = "Agent stopped. No further steps will start."
             return self.text
-        if self.agent_result is not None and not ((agent.corrections or agent.pausing) and self.agent_result is CORRECT):
-            if key in (89, 121) or agent.corrections or agent.pausing:
+        continuing = self.agent_result is CONTINUE
+        if agent.clarifying and not (agent.corrections or agent.pausing):
+            return
+        editing = agent.corrections or agent.pausing
+        if self.agent_result is not None and not continuing and not (editing and self.agent_result is CORRECT):
+            if key in (89, 121) or editing:
                 # With an edit queued, advance only records the verified receipt.
                 self._advance_agent(now, self.agent_result)
             return
@@ -792,12 +826,26 @@ class Dialogue:
             decision = future.result() if future else CORRECT
             if agent.pausing and (type(decision) is not End or decision.success):
                 return self._park(control, now, media, completed=type(decision) is End)
-            if agent.corrections and (type(decision) is not End or decision.success):
+            if (agent.corrections or continuing) and (type(decision) is not End or decision.success):
                 if agent.verified >= agent.limit:
                     self._finish_tool("Step limit reached. Correction could not be applied.")
                     return
-                review = agent.revise()
-                self.pending_permission = None
+                self.pending_permission = self.task = None
+                self.proposal = ""
+                agent.clarifying = False
+                if continuing and not agent.corrections:
+                    if not agent.worker and agent.verified:
+                        return self._finish_tool("Original task already finished.")
+                    review = agent.private_history or requires_disclosure_review(agent.goal)
+                else:
+                    try:
+                        review = agent.revise()
+                    except Unclear as exc:
+                        agent.clarifying = True
+                        self.agent_result = CORRECT
+                        self.expiry = min(self.agent_deadline, now + 15000)
+                        self._announce(f"{exc} Rephrase the change, say continue for the original task, or stop.")
+                        return
                 if review or self.review_questions:
                     self.private_turn = True
                     self.agent_result = CORRECT
@@ -809,7 +857,8 @@ class Dialogue:
                     self._advance_agent(now, CORRECT)
                     if future:
                         self.expiry = expires
-                    self.activity = self.text = "Correction received. Updating remaining steps."
+                    self.activity = self.text = ("Continuing original task." if continuing else
+                                                 "Correction received. Updating remaining steps.")
                 return
             if type(decision) is End:
                 count = agent.verified
@@ -1671,7 +1720,7 @@ def run(args, link=None):
             if args.hands_free:
                 args.head_tracking = control.armed and control.mode == "head" and not control.voice_only
                 dialogue.ambient_ready = bool(not dialogue.mic_paused and control.assistant_active and not (
-                    dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
+                    dialogue.agent or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
                     or dialogue.running or dialogue.future or offline))
                 if runner.watch:
                     scope = dialogue._session(control) if ready and control.assistant_active and not offline else None
@@ -1730,7 +1779,7 @@ def run(args, link=None):
                         offline, ready, level = True, False, 0.
                         event += 1
                     key = -1
-                    if dialogue.task or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.future or dialogue.running:
+                    if dialogue.agent or dialogue.task or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.future or dialogue.running:
                         dialogue.interrupt()
                     if offline:
                         offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")

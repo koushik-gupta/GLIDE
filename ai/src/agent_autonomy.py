@@ -30,7 +30,15 @@ def describe(step):
 CORRECT = object()
 
 
-def corrected_goal(goal, edit, replacements=None):
+class Unclear(Refused):
+    """A safe edit with no unique target in the current task."""
+
+
+def literal(value):
+    return re.compile(r"(?<!\w)" + re.escape(value) + r"(?!\w)", re.I)
+
+
+def corrected_goal(goal, edit, replacements=None, *, retry=False):
     """Replace a literal or a search argument, never append competing instructions."""
     if not edit.isprintable() or not goal.isprintable():
         raise Refused("Invalid correction. Task stopped.")
@@ -41,14 +49,16 @@ def corrected_goal(goal, edit, replacements=None):
     pair = pair.groups() if pair else None
     value = re.fullmatch(r"(?:make it|change that to) +(.+)", edit, re.I)
     search = re.fullmatch(r"(?:search|look up|find) +(?:for +)?(.+)", edit, re.I)
+    clauses = re.split(r"(,? +(?:and then|then|and) +|, +)", goal, flags=re.I)
     if value or search:
         # Retain an explicit destination and later clauses when replacing a query.
-        match = re.search(r"\b(?:search|look up|find) +(?:(?:[^,]+? +)?for +)?"
-                          r"(.+?)(?= +(?:on|in|then|and) +|,|[.!?]?$)", goal, re.I)
-        if match and (value or not re.search(r"\b(?:on|in|for|then|and)\b", search[1], re.I)):
-            pair = (match[1], (value or search)[1])
-        elif value:
-            edit = value[1]
+        query = re.compile(r"\b(?:search|look up|find) +(?:(?:.+? +)?for +)?"
+                           r"(.+?)(?= +(?:on|in) +|[.!?]?$)", re.I)
+        matches = [m[1] for clause in clauses[::2] if (m := query.search(clause))]
+        if len(matches) == 1 and (value or not re.search(r"\b(?:on|in|for|then|and)\b", search[1], re.I)):
+            pair = (matches[0], (value or search)[1])
+        elif value or len(matches) > 1:
+            raise Unclear("I couldn't identify a single search to change.")
     if pair:
         old, new = (part.strip() for part in pair)
         # Repeated "not X, Y" edits can still refer to the original X.
@@ -59,12 +69,21 @@ def corrected_goal(goal, edit, replacements=None):
                 if current.casefold() == old.casefold():
                     replacements[key] = new
             replacements[original] = new
-        pattern = r"(?<!\w)" + re.escape(old) + r"(?!\w)"
-        goal, count = re.subn(pattern, lambda _: new, goal, flags=re.I)
-        if not old or not new or not count:
-            raise Refused("I couldn't identify the value to change. Task stopped.")
+        goal, count = literal(old).subn(lambda _: new, goal)
+        if not old or not new or count != 1:
+            raise Unclear("I couldn't identify a single value to change.")
     else:
-        goal = edit
+        # Replace only a uniquely matching instruction, preserving its neighbours.
+        verb = edit.split()[0]
+        targets = [i for i in range(0, len(clauses), 2) if literal(verb).match(clauses[i])]
+        if len(targets) == 1:
+            clauses[targets[0]] = edit
+            goal = "".join(clauses)
+        elif retry and len(clauses) == 1 and search:
+            # A failed single read can be redirected to an explicit search.
+            goal = edit
+        else:
+            raise Unclear("Is that a new task? Say hold on followed by the new request.")
     goal = unicodedata.normalize("NFKC", goal).strip()
     if not goal or not goal.isprintable() or len(goal) > 4000 or NEGATED.search(goal) or SENSITIVE.search(goal):
         raise Refused("Invalid correction. Task stopped.")
@@ -92,7 +111,7 @@ class Agent:
         self.corrected = self.at_plan = self.private_history = False
         self.offset = 0
         self.attempted = set()
-        self.pausing = self.resumed = False
+        self.pausing = self.resumed = self.clarifying = False
 
     def resume(self):
         """Transfer only task state. Never reuse a worker, turn, approval or voice target."""
@@ -117,10 +136,12 @@ class Agent:
         if self.history:
             self.private_history |= requires_disclosure_review(self.goal)
         review = self.private_history or requires_disclosure_review(self.goal)
+        goal, replacements = self.goal, self.replacements.copy()
         for edit in edits:
-            self.goal = corrected_goal(self.goal, edit, self.replacements)
-            review |= requires_disclosure_review(edit) or requires_disclosure_review(self.goal)
-        classify(self.goal, self.limit, self.runner.catalog, browser=self.runner.browser is not None)
+            goal = corrected_goal(goal, edit, replacements, retry=bool(self.retry))
+            review |= requires_disclosure_review(edit) or requires_disclosure_review(goal)
+        classify(goal, self.limit, self.runner.catalog, browser=self.runner.browser is not None)
+        self.goal, self.replacements = goal, replacements
         self.corrected = True
         self.pending = ()
         self.retry = None
@@ -225,7 +246,7 @@ class Agent:
                     self.turn += 1
                     # A resumed repair still has Python's constrained replacement
                     # check below, but a new native run starts without a retry flag.
-                    retry = bool(self.retry) and not (self.resumed and self.turn == 1)
+                    retry = bool(self.retry) and self.turn > 1
                     if event != dict(op="plan", run=self.run, turn=self.turn, budget=budget,
                                      verified=self.verified-self.offset, retry=retry) or budget <= 0:
                         raise ValueError()
@@ -275,7 +296,7 @@ class Agent:
                 if any(step.tool == "uia" and not step.automatic for step in steps) and (
                         self.history or self.more or len(steps) != 1):
                     raise Refused("Request the control change separately.")
-                self.unchanged = (steps == self.pending and previous_more == self.more
+                self.unchanged = (result is not CORRECT and steps == self.pending and previous_more == self.more
                                   and not (self.resumed and self.turn == 1))
                 self.pending = steps
                 packet = (dict(op="keep") if self.unchanged else

@@ -285,3 +285,50 @@ def test_unconfirmed_release_blocks_side_request(live):
     t.d.update(-1,t.c)
     assert "release unconfirmed" in t.d.text
     assert not agent.worker and not t.d.agent and not t.d.task_stack and len(t.calls)==1
+
+
+@pytest.mark.parametrize("phrase", ["wait", "hold on"])
+@pytest.mark.parametrize("inflight", [False, True])
+def test_full_stack_halts_foreground_at_boundary(live, phrase, inflight):
+    t = live
+    for value in ("cats", "dogs", "birds"):
+        park(t, value)
+    saved = list(t.d.task_stack)
+    t.answers.append([READ, search("fish")])
+    agent = t.start("read page then search fish")
+    t.drain()
+    if inflight:
+        t.approve()
+        t.d.runner.job.result(timeout=4)
+    assert t.hear(phrase)
+    t.approve()
+    t.drain()
+    assert t.d.task_stack == saved and "three" in t.d.text.lower()
+    assert not t.d.agent and not t.d.running and not agent.worker
+    assert t.run.call_count == agent.verified == int(inflight)
+
+
+def test_unclear_edit_before_pause_keeps_original(live):
+    t = live
+    t.answers.append([search("cats")])
+    agent = t.start()
+    t.drain()
+    assert t.hear("actually open calculator")
+    assert t.hear("pause")
+    t.d.update(-1, t.c)
+    assert t.d.task_stack[-1].agent is agent and agent.goal == "search cats"
+    assert "unclear" in t.d.text.lower() and not t.run.called
+
+
+@pytest.mark.parametrize("phrase", ["wait", "hold on"])
+def test_full_stack_halts_staged_local_workflow(live, phrase):
+    t = live
+    for value in ("cats", "dogs", "birds"):
+        park(t, value)
+    saved = list(t.d.task_stack)
+    t.d.session = t.d._session(t.c)
+    t.d._stage(Workflow((make("read", {}, "read"),)), glide.clock())
+    assert t.hear(phrase)
+    t.approve()
+    assert t.d.task_stack == saved and "three" in t.d.text.lower()
+    assert not t.d.running and not t.d.task and not t.run.called
