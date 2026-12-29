@@ -238,15 +238,20 @@ class Dialogue:
     def interruption_target(self, control):
         session = self._session(control)
         if (self.mic_paused or not self.barge_in or not self.hands_free or not session or not control.assistant_active
-                or self.voice_offline or self.waiting or self.proposal or self.draft
-                or self.stopping.is_set()):
+                or self.voice_offline or self.waiting or self.draft or self.stopping.is_set()):
+            return None
+        # Keep a restricted target across the gap between planning and dispatch.
+        # Approval still requires a key, even when a transcript arrives late.
+        if self.agent and session == self.session and (self.task or self.agent_result is not None):
+            return ("agent", self.agent, session)
+        if self.proposal:
             return None
         if self.running and session == self.session:
-            return ("tool", self.runner.cancelled, session)
+            return ("tool", self.agent or self.runner.cancelled, session)
         if self.future and session == self.session:
             if self.stream and self.stream.playing and self.speaker and self.speaker.muted():
                 return ("stream", self.future, session)
-            return ("request", self.future, session)
+            return ("request", self.agent or self.future, session)
         if self.speaker and self.speaker.muted():
             return ("speech", self.speaker.sequence, session)
 
@@ -283,6 +288,10 @@ class Dialogue:
         current = self.interruption_target(control)
         same_request = (request and current and current[0] in ("request", "stream")
                         and action.target[1:] == current[1:])
+        # A final transcript can straddle verification and the next model call.
+        same_agent = (self.agent is not None and current and action.target[1] is self.agent
+                      and current[1:] == action.target[1:] and (action.correction or not any(
+                          (action.local, action.question, action.status, action.pause, action.pointer))))
         # Generation may finish between the first sound and the final transcript.
         finished = (request and self.completed_stream and self.completed_stream[0] == action.target[1:]
                     and self.speaker and self.speaker.sequence == self.completed_stream[1]
@@ -294,11 +303,28 @@ class Dialogue:
                    and self._session(control) == action.target[2] and control.assistant_active
                    and not (self.task or self.running or self.future or self.draft or self.proposal
                             or self.waiting or self.stopping.is_set() or self.voice_offline))
-        if (self.mic_paused or not action.target or (not (resumed or same_request or finished) and action.target != current)
+        if (self.mic_paused or not action.target or (not (resumed or same_request or same_agent or finished) and action.target != current)
                 or action.start < max(control.armed_since, control.voice_since)
                 or not 0 <= now-action.end <= (3200 if self.live_voice and not action.local else 2200)):
             return False
         self.cut_reply = None
+        if action.correction:
+            if (not self.live_voice or not self.agent or action.target[1] is not self.agent
+                    or kind not in ("request", "tool", "agent") or not self._authorized(control, self.session)):
+                return False
+            if self.agent.local is not None:
+                self.text = "This fixed local task can't be changed."
+                if self.speaker:
+                    self.speaker.say(self.text)
+                return True
+            if action.correction.casefold().startswith("not "):
+                old = action.correction[4:].partition(",")[0].strip().casefold()
+                if (old not in self.agent.replacements and old not in self.agent.goal.casefold()
+                        and not any(old in edit.casefold() for edit in self.agent.corrections)):
+                    return False
+            self.agent.corrections.append(action.correction)
+            self.text = self.activity = "Correction received."
+            return True
         if action.status:
             if kind != "tool" or not self.running or not self.workflow:
                 return False
@@ -527,11 +553,11 @@ class Dialogue:
         self.last_task_status = (self.session, now+120000,
             agent.verified + int(type(result) is Outcome and result.verified is True),
             agent.verified + len(agent.pending))
-        if (agent.local is None and type(result) is Outcome and
+        if (agent.local is None and not agent.corrections and type(result) is Outcome and
                 ((result.verified and (agent.more or len(agent.pending) > 1))
                  or (not result.verified and agent.retries and
                      (result.missing_window or result.observation in ("empty", "unavailable"))))
-                and (self.review_questions or requires_disclosure_review(agent.goal))):
+                and (self.review_questions or agent.private_history or requires_disclosure_review(agent.goal))):
             self.agent_result = result
             self.task = self.workflow.steps[self.index]
             self.expiry = min(self.agent_deadline, now + 15000)
@@ -542,24 +568,44 @@ class Dialogue:
         self._advance_agent(now, result)
 
     def _poll_agent(self, key, control, now):
-        from agent_autonomy import End
+        from agent_autonomy import CORRECT, End
         agent = self.agent
         if (key in (88, 120) or now >= self.expiry or now >= self.agent_deadline
                 or not self._authorized(control, self.session)):
             self.interrupt()
             self.text = "Agent stopped. No further steps will start."
             return self.text
-        if self.agent_result is not None:
-            if key in (89, 121):
+        if self.agent_result is not None and not (agent.corrections and self.agent_result is CORRECT):
+            if key in (89, 121) or agent.corrections:
+                # With an edit queued, advance only records the verified receipt.
                 self._advance_agent(now, self.agent_result)
             return
-        if not self.future.done():
+        if self.future and not self.future.done():
             return
         future, self.future = self.future, None
         self.planning = False
         self.activity = ""
         try:
-            decision = future.result()
+            decision = future.result() if future else CORRECT
+            if agent.corrections and (type(decision) is not End or decision.success):
+                if agent.verified >= agent.limit:
+                    self._finish_tool("Step limit reached. Correction could not be applied.")
+                    return
+                review = agent.revise()
+                self.pending_permission = None
+                if review or self.review_questions:
+                    self.private_turn = True
+                    self.agent_result = CORRECT
+                    self.expiry = min(self.agent_deadline, now + 15000)
+                    self.proposal = f"Share revised request and step history with {self.provider}?\n{agent.goal}"
+                    self.text = self.proposal + "\nY allows once. X stops."
+                else:
+                    expires = self.expiry
+                    self._advance_agent(now, CORRECT)
+                    if future:
+                        self.expiry = expires
+                    self.activity = self.text = "Correction received. Updating remaining steps."
+                return
             if type(decision) is End:
                 count = agent.verified
                 prefix = (("1 step verified. " if count == 1 else f"{count} steps verified. ") if count else "")
@@ -585,7 +631,7 @@ class Dialogue:
                         self._close_agent()
                         return
                     self.deadline = self.agent_deadline
-                    if agent.history or agent.more:
+                    if agent.history or agent.more or agent.corrected:
                         # A remembered single action does not authorize a new sequence.
                         self.pending_permission = None
                         self.proposal = decision.label
@@ -736,7 +782,7 @@ class Dialogue:
                 self.log.emit("tool_end", step=self.index + 1, verified=verified,
                               elapsed_ms=now-self.tool_started)
             message = result.message if type(result) is Outcome else str(result)
-            if self.agent and not (self.pause_after_step and verified and self.index + 1 < total):
+            if self.agent and (self.agent.corrections or not (self.pause_after_step and verified and self.index + 1 < total)):
                 self._agent_outcome(result, now)
                 return
             if verified and self.index+1 < total and self.workflow.steps[self.index].tool == "mcp":
@@ -1055,7 +1101,8 @@ class Dialogue:
         if self.last_answer and (self.last_answer[0] != self._session(control) or now >= self.last_answer[1]):
             self.last_answer = None
             self.history = ()
-        if self.agent and (self.future or self.agent_result is not None):
+        if self.agent and (self.future or self.agent_result is not None or
+                           (self.agent.corrections and not self.running)):
             return self._poll_agent(key, control, now)
         if self.task or self.running:
             return self._update_tool(key, control, now)

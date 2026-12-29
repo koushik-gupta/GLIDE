@@ -1,5 +1,6 @@
 """Plan from live schemas and local capabilities. Never expose observation results to the planner."""
 import json
+import re
 
 import agent_mcp
 import agent_web
@@ -75,6 +76,9 @@ def plan(text, limit, runner, *, recovery=None, turn=None):
                        "Do not broaden the scope beyond what was requested. If impossible return "
                        '{"steps":[]}. Prior attempts with outcome codes only: ' + json.dumps(recovery))
         if turn is not None:
+            if getattr(turn, "corrected", False):
+                system += (" The current user request replaces the earlier goal. Previous attempts "
+                           "are history only. Never reuse superseded arguments or repeat completed steps.")
             system += (
                 " This is an ongoing task. Plan only the remaining work, never repeat attempts. "
                 'Return {"keep":true} to keep the pending plan after a verified step, or '
@@ -115,10 +119,19 @@ def plan(text, limit, runner, *, recovery=None, turn=None):
             if type(i) is not int or not 0 <= i < len(menu):
                 raise ValueError()
             name, fields, bound = menu[i]
+            if type(args) is not dict:
+                raise ValueError()
+            if getattr(turn, "corrected", False):
+                # An old query such as "cat" is not authorized by "catfish".
+                for key, value in args.items():
+                    if bound and bound[0] == "web" and fields["fields"].get(key) != "verbatim request substring":
+                        continue
+                    if type(value) is str and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text, re.I):
+                        raise ValueError()
             if bound and bound[0] == "web":
                 steps.append(agent_web.make(bound[1], args, text))
                 continue
-            if type(args) is not dict or args.keys() != fields.keys():
+            if args.keys() != fields.keys():
                 raise ValueError()
             for k, value in args.items():
                 if type(value) is not str or not value or value.casefold() not in text.casefold():

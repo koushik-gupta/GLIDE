@@ -1,14 +1,16 @@
 """Host the native agent on GLIDE's permission, provider and tool boundaries."""
 from dataclasses import dataclass
+import re
+import unicodedata
 from threading import Event, Lock
 
 import agent_dynamic
 import agent_requests
 import glide_native
 from agent_execution import fingerprint
-from agent_policy import Refused
+from agent_policy import Refused, SENSITIVE
 from agent_windows import Outcome
-from agent_workflow import Workflow
+from agent_workflow import NEGATED, Workflow, classify
 from glide_assistant import AssistantError
 from voice.intent import Reply
 
@@ -22,6 +24,51 @@ class End:
 def describe(step):
     # App paths, result text, page instructions and window titles never enter a turn.
     return dict(tool=step.tool, target=step.target, arguments=step.query)
+
+
+# A parked planning turn has no permission to execute or contact the provider.
+CORRECT = object()
+
+
+def corrected_goal(goal, edit, replacements=None):
+    """Replace a literal or a search argument, never append competing instructions."""
+    if not edit.isprintable() or not goal.isprintable():
+        raise Refused("Invalid correction. Task stopped.")
+    edit = unicodedata.normalize("NFKC", edit).replace("’", "'").strip()
+    if not edit or not edit.isprintable() or len(edit) > 180 or SENSITIVE.search(edit):
+        raise Refused("Unsafe correction. Task stopped.")
+    pair = re.fullmatch(r"not +([^,]+), *([^,]+)", edit, re.I)
+    pair = pair.groups() if pair else None
+    value = re.fullmatch(r"(?:make it|change that to) +(.+)", edit, re.I)
+    search = re.fullmatch(r"(?:search|look up|find) +(?:for +)?(.+)", edit, re.I)
+    if value or search:
+        # Retain an explicit destination and later clauses when replacing a query.
+        match = re.search(r"\b(?:search|look up|find) +(?:(?:[^,]+? +)?for +)?"
+                          r"(.+?)(?= +(?:on|in|then|and) +|,|[.!?]?$)", goal, re.I)
+        if match and (value or not re.search(r"\b(?:on|in|for|then|and)\b", search[1], re.I)):
+            pair = (match[1], (value or search)[1])
+        elif value:
+            edit = value[1]
+    if pair:
+        old, new = (part.strip() for part in pair)
+        # Repeated "not X, Y" edits can still refer to the original X.
+        if replacements is not None:
+            original = old.casefold()
+            old = replacements.get(original, old)
+            for key, current in replacements.items():
+                if current.casefold() == old.casefold():
+                    replacements[key] = new
+            replacements[original] = new
+        pattern = r"(?<!\w)" + re.escape(old) + r"(?!\w)"
+        goal, count = re.subn(pattern, lambda _: new, goal, flags=re.I)
+        if not old or not new or not count:
+            raise Refused("I couldn't identify the value to change. Task stopped.")
+    else:
+        goal = edit
+    goal = unicodedata.normalize("NFKC", goal).strip()
+    if not goal or not goal.isprintable() or len(goal) > 4000 or NEGATED.search(goal) or SENSITIVE.search(goal):
+        raise Refused("Invalid correction. Task stopped.")
+    return goal
 
 
 class Agent:
@@ -39,6 +86,28 @@ class Agent:
         self.more = self.unchanged = False
         self.retry = None
         self.message = ""
+        self.corrections = []
+        self.replacements = {}
+        self.corrected = self.at_plan = self.private_history = False
+        self.offset = 0
+        self.attempted = set()
+
+    def revise(self):
+        # The dialogue thread drains only after the planner future returns.
+        from voice.questions import requires_disclosure_review
+        if self.history:
+            self.private_history |= requires_disclosure_review(self.goal)
+        review = self.private_history or requires_disclosure_review(self.goal)
+        for edit in self.corrections:
+            self.goal = corrected_goal(self.goal, edit, self.replacements)
+            review |= requires_disclosure_review(edit) or requires_disclosure_review(self.goal)
+        classify(self.goal, self.limit, self.runner.catalog, browser=self.runner.browser is not None)
+        self.corrections.clear()
+        self.corrected = True
+        self.pending = ()
+        self.retry = None
+        self.more = self.unchanged = False
+        return review
 
     def context(self):
         return dict(attempts=self.history, pending=list(map(describe, self.pending)),
@@ -80,7 +149,7 @@ class Agent:
             self.run = reply.get("run")
         if not self.run or type(self.run) is not str or reply.get("run") != self.run:
             raise ValueError()
-        if type(reply.get("verified")) is not int or reply["verified"] != self.verified:
+        if type(reply.get("verified")) is not int or reply["verified"] != self.verified - self.offset:
             raise ValueError()
         return reply
 
@@ -107,6 +176,7 @@ class Agent:
         if status == "verified" and result.observation in ("observed", "matched", "tab_reused", "tab_opened"):
             entry["evidence"] = result.observation
         self.history.append(entry)
+        self.attempted.add(fingerprint(step))
         return self.exchange(op="result", run=self.run, turn=self.turn,
                              key=fingerprint(step), tool=step.tool, status=status)
 
@@ -115,21 +185,38 @@ class Agent:
             try:
                 if not self.valid():
                     raise Refused("Agent cancelled.")
-                if self.worker is None:
-                    self.worker = glide_native.Worker("agent")
-                    event = self.exchange(goal=self.goal, limit=self.limit, local=self.local is not None)
-                else:
-                    event = self.receipt(result)
-                if event.get("op") == "end":
-                    return self.finish(event)
-                self.turn += 1
                 budget = self.limit-self.verified
-                if event != dict(op="plan", run=self.run, turn=self.turn, budget=budget,
-                                 verified=self.verified, retry=bool(self.retry)) or budget <= 0:
-                    raise ValueError()
+                if result is CORRECT and not self.at_plan:
+                    # The previous run ended or already acknowledged an unstarted
+                    # proposal. Continue with its remaining budget and history.
+                    self._dispose()
+                    self.run, self.turn, self.offset = None, 0, self.verified
+                if not self.at_plan:
+                    if self.worker is None:
+                        self.worker = glide_native.Worker("agent")
+                        event = self.exchange(goal=self.goal, limit=budget, local=self.local is not None)
+                    else:
+                        event = self.receipt(result)
+                    budget = self.limit-self.verified
+                    if event.get("op") == "end":
+                        return self.finish(event)
+                    self.turn += 1
+                    if event != dict(op="plan", run=self.run, turn=self.turn, budget=budget,
+                                     verified=self.verified-self.offset, retry=bool(self.retry)) or budget <= 0:
+                        raise ValueError()
+                    self.at_plan = True
+                if self.corrections:
+                    return CORRECT
                 previous_more = self.more
                 if self.local is None:
-                    proposal = agent_dynamic.plan(self.goal, budget, self.runner, turn=self)
+                    try:
+                        proposal = agent_dynamic.plan(self.goal, budget, self.runner, turn=self)
+                    except AssistantError:
+                        if self.corrections and self.valid():
+                            return CORRECT
+                        raise
+                    if self.corrections:
+                        return CORRECT
                 elif not self.history:
                     proposal = self.local
                 elif self.retry:
@@ -137,14 +224,19 @@ class Agent:
                 else:
                     proposal = Workflow(self.pending, reviewed=self.local.reviewed)
 
+                self.at_plan = False
                 if proposal is None or type(proposal) is Reply:
                     answer = type(proposal) is Reply
                     end = self.exchange(op="answer" if answer else "stop", run=self.run, turn=self.turn)
                     if end.get("op") != "end" or end.get("success") is not answer:
                         raise ValueError()
-                    self.stop.set()
-                    return proposal if answer else self.finish(end)
+                    if answer:
+                        self._dispose()
+                        return proposal
+                    return self.finish(end)
                 steps = proposal.check(budget).steps
+                if any(fingerprint(step) in self.attempted for step in steps):
+                    raise Refused("A previous step would be repeated. Task stopped.")
                 if self.retry:
                     # A recovery is allowed to substitute only the failed operation.
                     alternative = steps[0]
@@ -162,7 +254,7 @@ class Agent:
                           dict(op="revise", steps=list(map(fingerprint, steps)), more=self.more))
                 ack = self.exchange(run=self.run, turn=self.turn, **packet)
                 if ack != dict(op="execute", run=self.run, turn=self.turn,
-                               verified=self.verified, key=fingerprint(steps[0]), remaining=len(steps)):
+                               verified=self.verified-self.offset, key=fingerprint(steps[0]), remaining=len(steps)):
                     raise ValueError()
                 return proposal
             except (AssistantError, Refused):
@@ -176,11 +268,12 @@ class Agent:
                     self._dispose()
 
     def finish(self, event):
-        self.stop.set()
         if event.get("success") is True:
             if self.pending or self.more or not self.verified or event.get("reason") != "verified":
                 raise ValueError()
+            self._dispose()
             return End(True, "\n".join(self.results)[:3000])
+        self.stop.set()
         reason = {"limit": "Step limit reached.", "blocked": "No safe next step.",
                   "uncertain": self.message}.get(event.get("reason"), "Agent stopped.")
         return End(False, "\n".join([*self.results, reason])[-3000:])

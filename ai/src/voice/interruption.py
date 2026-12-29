@@ -23,6 +23,26 @@ class Interruption:
     pause: bool = False
     pointer: str = ""
     status: bool = False
+    correction: str = ""
+
+
+def correction(raw):
+    """Only explicit edits. Preserve the comma separating old and new values."""
+    body = re.sub(r"^(?:(?:hey )?glide[, ]+)?(?:please )?", "", raw.strip(), flags=re.I)
+    if not body.isprintable():
+        return ""
+    if re.fullmatch(r"not +[^,]+, *[^,]+", body, re.I):
+        return body
+    prefix = re.match(r"^(actually|instead|no)[, ]+", body, re.I)
+    rest = body[prefix.end():] if prefix else body
+    rest = re.sub(r"[, ]+instead$", "", rest, flags=re.I)
+    if re.fullmatch(r"(?:make it|change that to) +.+", rest, re.I):
+        return rest
+    if prefix and prefix[1].lower() != "no":
+        from .handsfree import direct_request
+        if direct_request(rest) or re.match(r"^(?:fill|choose|select|go|type|delete|send) +", rest, re.I):
+            return rest
+    return ""
 
 
 def echo(heard, spoken):
@@ -46,6 +66,12 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         return None
     if echo(text, spoken) or echo(result.transcript_raw, spoken):
         return None
+    if STOP.fullmatch(text):
+        return Interruption(target, start, end)
+    if live and target[0] in ("tool", "request", "agent") and result.transcript_raw.isprintable():
+        edit = correction(raw)
+        if edit:
+            return Interruption(target, start, end, correction=edit)
     if live and target[0] == "tool" and getattr(result, "task_status", False):
         return Interruption(target, start, end, status=True)
     if live and head and target[0] in ("speech", "request", "stream"):
@@ -55,8 +81,6 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
             return Interruption(target, start, end, pointer=command)
     if live and target[0] == "tool" and re.fullmatch(r"(?:glide )?pause (?:the )?task", text):
         return Interruption(target, start, end, pause=True)
-    if STOP.fullmatch(text):
-        return Interruption(target, start, end)
     if live and target[0] in ("speech", "request", "stream"):
         redirect = re.sub(r"^(?:glide )?wait (?:first )?(?=open |launch )", "glide ", text)
         match = REDIRECT.fullmatch(correct(redirect).casefold())
