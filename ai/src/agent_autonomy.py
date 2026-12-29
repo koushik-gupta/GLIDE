@@ -91,18 +91,35 @@ class Agent:
         self.corrected = self.at_plan = self.private_history = False
         self.offset = 0
         self.attempted = set()
+        self.pausing = self.resumed = False
+
+    def resume(self):
+        """Transfer only task state. Never reuse a worker, turn, approval or voice target."""
+        if not self.stop.is_set() or self.worker or not 0 <= self.verified < self.limit:
+            raise Refused("Paused task unavailable or out of steps.")
+        fresh = Agent(self.goal, self.runner, self.limit, self.retries, self.local)
+        fresh.verified = fresh.offset = self.verified
+        fresh.history, fresh.results = self.history.copy(), self.results.copy()
+        fresh.attempted = self.attempted.copy()
+        fresh.corrected, fresh.private_history = self.corrected, self.private_history
+        fresh.replacements = self.replacements.copy()
+        fresh.resumed = True
+        # Only a fixed sequence or a constrained repair needs the original suffix.
+        if self.local or self.retry:
+            fresh.pending, fresh.retry, fresh.more = self.pending, self.retry, self.more
+        return fresh
 
     def revise(self):
         # The dialogue thread drains only after the planner future returns.
         from voice.questions import requires_disclosure_review
+        edits, self.corrections = self.corrections, []
         if self.history:
             self.private_history |= requires_disclosure_review(self.goal)
         review = self.private_history or requires_disclosure_review(self.goal)
-        for edit in self.corrections:
+        for edit in edits:
             self.goal = corrected_goal(self.goal, edit, self.replacements)
             review |= requires_disclosure_review(edit) or requires_disclosure_review(self.goal)
         classify(self.goal, self.limit, self.runner.catalog, browser=self.runner.browser is not None)
-        self.corrections.clear()
         self.corrected = True
         self.pending = ()
         self.retry = None
@@ -110,8 +127,11 @@ class Agent:
         return review
 
     def context(self):
-        return dict(attempts=self.history, pending=list(map(describe, self.pending)),
-                    more=self.more, remaining=self.limit-self.verified)
+        state = dict(attempts=self.history, pending=list(map(describe, self.pending)),
+                     more=self.more, remaining=self.limit-self.verified)
+        if self.resumed and self.turn == 1:
+            state["resumed"] = "Desktop may have changed. Replan only unfinished work."
+        return state
 
     def keep(self, menu):
         if self.retry or not self.pending:
@@ -125,6 +145,7 @@ class Agent:
 
     def close(self):
         self.stop.set()
+        self.corrections = []
         # A running request releases its own pipe in finally.
         if self.lock.acquire(False):
             try:
@@ -201,21 +222,24 @@ class Agent:
                     if event.get("op") == "end":
                         return self.finish(event)
                     self.turn += 1
+                    # A resumed repair still has Python's constrained replacement
+                    # check below, but a new native run starts without a retry flag.
+                    retry = bool(self.retry) and not (self.resumed and self.turn == 1)
                     if event != dict(op="plan", run=self.run, turn=self.turn, budget=budget,
-                                     verified=self.verified-self.offset, retry=bool(self.retry)) or budget <= 0:
+                                     verified=self.verified-self.offset, retry=retry) or budget <= 0:
                         raise ValueError()
                     self.at_plan = True
-                if self.corrections:
+                if self.pausing or self.corrections:
                     return CORRECT
                 previous_more = self.more
                 if self.local is None:
                     try:
                         proposal = agent_dynamic.plan(self.goal, budget, self.runner, turn=self)
                     except AssistantError:
-                        if self.corrections and self.valid():
+                        if (self.pausing or self.corrections) and self.valid():
                             return CORRECT
                         raise
-                    if self.corrections:
+                    if self.pausing or self.corrections:
                         return CORRECT
                 elif not self.history:
                     proposal = self.local
@@ -248,7 +272,8 @@ class Agent:
                 if any(step.tool == "uia" and not step.automatic for step in steps) and (
                         self.history or self.more or len(steps) != 1):
                     raise Refused("Request the control change separately.")
-                self.unchanged = steps == self.pending and previous_more == self.more
+                self.unchanged = (steps == self.pending and previous_more == self.more
+                                  and not (self.resumed and self.turn == 1))
                 self.pending = steps
                 packet = (dict(op="keep") if self.unchanged else
                           dict(op="revise", steps=list(map(fingerprint, steps)), more=self.more))

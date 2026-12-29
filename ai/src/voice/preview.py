@@ -216,6 +216,7 @@ def _listen_once(args, stop, events, recovering=False):
                             log.emit("decode_end", reason="superseded")
                         return
                 turn = turn_filter.accept(result, start, end, followup, second=second,
+                                          paused=getattr(args, "tasks_paused", False),
                                           head=getattr(args, "head_tracking", False))
                 if log:
                     log.emit("decode_end", reason=turn_filter.reason,

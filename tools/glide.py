@@ -1,6 +1,7 @@
 """Windows head, hand and local voice control with optional local or hosted models."""
 import argparse
 from contextlib import ExitStack
+from dataclasses import dataclass
 import os
 import re
 from pathlib import Path
@@ -26,6 +27,7 @@ from agent_runner import Runner
 from agent_screen import WorkspaceWatch
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
+from voice.interruption import CLEAR, RESUME
 from voice import languages, streaming
 from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
 from desktop_audio import Media, Speaker
@@ -42,13 +44,28 @@ from voice.schemas import now_monotonic_ms as clock
 TITLE = "GLIDE | Desktop"
 
 
+@dataclass(frozen=True)
+class PausedTask:
+    session: tuple
+    paused_at: int
+    remaining_ms: int
+    agent: object = None
+    workflow: Workflow = None
+
+
 class Dialogue:
+    STACK_LIMIT = 3
+    PAUSE_TTL = 600000
+
     def __init__(self, request, pool, speaker=None, *, runner=None, cloud=True, stopping=None):
         self.log = None
         self.last_task_status = None
         self.barge_in = False
         self.live_voice = self.mic_paused = False
-        self.stream = self.completed_stream = self.saved_answer = self.saved_steps = None
+        self.stream = self.completed_stream = self.saved_answer = None
+        self.task_stack = []
+        self.side_request = ""
+        self.pending_permission = None
         self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
         self.hint_until = 0
@@ -164,6 +181,10 @@ class Dialogue:
                 or not 0 <= now - turn.end <= 2400):
             return False
         self.record_input(turn.text, "hands_free")
+        if self.task_stack and turn.text.casefold() in RESUME | CLEAR | {"stop"}:
+            self.session = session
+            self.review(turn.text, control, media)
+            return True
         if turn.command:
             if turn.command in MEDIA:
                 control.message = media.submit(turn.command, control, turn.start, now)
@@ -238,12 +259,14 @@ class Dialogue:
     def interruption_target(self, control):
         session = self._session(control)
         if (self.mic_paused or not self.barge_in or not self.hands_free or not session or not control.assistant_active
-                or self.voice_offline or self.waiting or self.draft or self.stopping.is_set()):
+                or self.voice_offline or self.waiting or (self.draft and not self.task_stack) or self.stopping.is_set()):
             return None
         # Keep a restricted target across the gap between planning and dispatch.
         # Approval still requires a key, even when a transcript arrives late.
         if self.agent and session == self.session and (self.task or self.agent_result is not None):
             return ("agent", self.agent, session)
+        if self.task_stack and (self.proposal or self.draft or self.task) and session == self.session:
+            return ("foreground", self.workflow or self.draft or self.proposal, session)
         if self.proposal:
             return None
         if self.running and session == self.session:
@@ -290,7 +313,7 @@ class Dialogue:
                         and action.target[1:] == current[1:])
         # A final transcript can straddle verification and the next model call.
         same_agent = (self.agent is not None and current and action.target[1] is self.agent
-                      and current[1:] == action.target[1:] and (action.correction or not any(
+                      and current[1:] == action.target[1:] and (action.correction or action.pause or not any(
                           (action.local, action.question, action.status, action.pause, action.pointer))))
         # Generation may finish between the first sound and the final transcript.
         finished = (request and self.completed_stream and self.completed_stream[0] == action.target[1:]
@@ -308,6 +331,12 @@ class Dialogue:
                 or not 0 <= now-action.end <= (3200 if self.live_voice and not action.local else 2200)):
             return False
         self.cut_reply = None
+        if action.clear:
+            self.task_stack.clear()
+            self.interrupt()
+            control.release()
+            self._announce("All tasks stopped.")
+            return True
         if action.correction:
             if (not self.live_voice or not self.agent or action.target[1] is not self.agent
                     or kind not in ("request", "tool", "agent") or not self._authorized(control, self.session)):
@@ -333,9 +362,19 @@ class Dialogue:
                 self.speaker.say(f"Working on step {self.index+1} of {len(self.workflow.steps)}.")
             return True
         if action.pause:
-            if not self.live_voice or kind != "tool" or not self.running:
+            if not self.live_voice or not (self.agent or self.running):
                 return False
+            if self.task_stack and now - self.task_stack[0].paused_at >= self.PAUSE_TTL:
+                self.task_stack[:] = [item for item in self.task_stack if now-item.paused_at < self.PAUSE_TTL]
+                self._announce("Expired paused tasks removed.")
+            if len(self.task_stack) >= self.STACK_LIMIT:
+                self._announce("Cannot pause another task because three are already paused. Current task continues.")
+                return True
+            control.release()
             self.pause_after_step = True
+            self.side_request = action.side
+            if self.agent:
+                self.agent.pausing = True
             self.activity = "Pausing after verification"
             return True
         if action.pointer:
@@ -417,6 +456,13 @@ class Dialogue:
                 self.history, self.last_answer = history, answer
             self.text = ("Stopped. An operation already sent may still finish."
                          if was_running else "Stopped.")
+            if self.task_stack and not action.pointer:
+                control.release()
+                if kind == "speech" and not checkpoint:
+                    self.task_stack.clear()
+                    self._announce("All paused tasks cancelled.")
+                else:
+                    self._announce(self.text + " Say resume for the paused task.")
         if action.pointer:
             self.record_input(action.pointer, "interrupt")
             return self._pointer(control, action.pointer, action.start, now)
@@ -440,7 +486,8 @@ class Dialogue:
         self.repairing = self.repair_prompt = False
         self.attempts = ()
         self.local_results = []
-        self.saved_answer = self.saved_steps = self.completed_stream = None
+        self.saved_answer = self.completed_stream = self.pending_permission = None
+        self.side_request = ""
         self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
         if self.speaker:
@@ -523,6 +570,92 @@ class Dialogue:
         self.text = (self.proposal + " — Y to confirm or X to cancel."
                      if self.proposal else "Working...")
 
+    def _announce(self, message):
+        self.text = message
+        if self.speaker:
+            self.speaker.say(message)
+
+    def _park(self, control, now, media, remaining=None, completed=False):
+        session, agent, side = self.session, self.agent, self.side_request
+        deadline = self.agent_deadline if agent else self.deadline
+        if agent and agent.corrections:
+            agent.private_history |= agent.revise()
+            completed = False
+        control.release()
+        # The pointer controller releases drags. Confirm keyboard release too.
+        if not control.client.release_all(timeout=.35):
+            self.interrupt()
+            self._announce("Input release unconfirmed. Stopped without starting another task.")
+            return
+        # Drop foreground state and close both native workers before admitting
+        # another request. Only a verified suffix can be resumed.
+        self.interrupt()
+        self.last_task_status = None
+        if not completed and (not agent or agent.verified < agent.limit):
+            self.task_stack.append(PausedTask(session, now, deadline-now, agent, remaining))
+            count = len(self.task_stack)
+            notice = "Task paused." if count == 1 else f"{count} tasks paused."
+        else:
+            notice = "Task finished." if completed else "Step limit reached."
+        self._announce(notice)
+        self.follow_session = session
+        if side and self._session(control) == session and not self.stopping.is_set():
+            self.session = session
+            self.record_input(side, "interrupt")
+            self.review(side, control, media)
+            self.text = notice + " " + self.text
+
+    def _resume(self, control, now):
+        from agent_autonomy import CORRECT
+        if self.agent or self.running or self.task or self.future or self.proposal or self.draft:
+            return
+        if not self.task_stack or not self._authorized(control, self.session):
+            self._announce("No paused task available in this session.")
+            return
+        frame = self.task_stack.pop()
+        if (frame.session != self.session or not 0 <= now-frame.paused_at < self.PAUSE_TTL
+                or frame.remaining_ms <= 0):
+            self._announce("Paused task expired or session changed.")
+            return
+        self.history = ()
+        self.saved_answer = self.last_answer = self.pending_permission = None
+        self.follow_session = self.last_task_status = None
+        self.answer_only = False
+        if isinstance(self.runner, Runner) and self.runner.browser:
+            self.runner.browser.scope = uuid.uuid4().hex
+        try:
+            if frame.agent:
+                if frame.agent.verified >= self.limit:
+                    raise Refused("Paused task is out of steps.")
+                agent = self.agent = frame.agent.resume()
+                agent.limit = min(self.limit, agent.limit)
+                self.agent_deadline = now + frame.remaining_ms
+                if agent.local is None and (self.review_questions or agent.private_history
+                                            or requires_disclosure_review(agent.goal)):
+                    self.private_turn = True
+                    self.agent_result = CORRECT
+                    self.expiry = min(self.agent_deadline, now+15000)
+                    self.proposal = f"Share the request and step history with {self.provider}?\n{agent.goal}"
+                    self.text = self.proposal + "\nY allows once. X stops."
+                else:
+                    self._advance_agent(now)
+            else:
+                self._stage(frame.workflow.check(self.limit), now)
+                if not self.task:
+                    return
+                self.deadline = now + frame.remaining_ms
+                self.pending_permission = None
+                self.proposal = frame.workflow.label
+                self.expiry = min(self.deadline, now+15000)
+                self.text = self.proposal + " — Y approves once. X stops."
+            notice = "Resuming paused task."
+            if self.task_stack:
+                notice += f" Still paused: {len(self.task_stack)}."
+            self.text = notice + " " + self.text
+        except Refused as exc:
+            self.interrupt()
+            self._announce(str(exc))
+
     def _close_agent(self):
         if self.agent:
             self.agent.close()
@@ -553,7 +686,7 @@ class Dialogue:
         self.last_task_status = (self.session, now+120000,
             agent.verified + int(type(result) is Outcome and result.verified is True),
             agent.verified + len(agent.pending))
-        if (agent.local is None and not agent.corrections and type(result) is Outcome and
+        if (agent.local is None and not agent.pausing and not agent.corrections and type(result) is Outcome and
                 ((result.verified and (agent.more or len(agent.pending) > 1))
                  or (not result.verified and agent.retries and
                      (result.missing_window or result.observation in ("empty", "unavailable"))))
@@ -567,7 +700,7 @@ class Dialogue:
             return
         self._advance_agent(now, result)
 
-    def _poll_agent(self, key, control, now):
+    def _poll_agent(self, key, control, now, media=None):
         from agent_autonomy import CORRECT, End
         agent = self.agent
         if (key in (88, 120) or now >= self.expiry or now >= self.agent_deadline
@@ -575,8 +708,8 @@ class Dialogue:
             self.interrupt()
             self.text = "Agent stopped. No further steps will start."
             return self.text
-        if self.agent_result is not None and not (agent.corrections and self.agent_result is CORRECT):
-            if key in (89, 121) or agent.corrections:
+        if self.agent_result is not None and not ((agent.corrections or agent.pausing) and self.agent_result is CORRECT):
+            if key in (89, 121) or agent.corrections or agent.pausing:
                 # With an edit queued, advance only records the verified receipt.
                 self._advance_agent(now, self.agent_result)
             return
@@ -587,6 +720,8 @@ class Dialogue:
         self.activity = ""
         try:
             decision = future.result() if future else CORRECT
+            if agent.pausing and (type(decision) is not End or decision.success):
+                return self._park(control, now, media, completed=type(decision) is End)
             if agent.corrections and (type(decision) is not End or decision.success):
                 if agent.verified >= agent.limit:
                     self._finish_tool("Step limit reached. Correction could not be applied.")
@@ -631,7 +766,7 @@ class Dialogue:
                         self._close_agent()
                         return
                     self.deadline = self.agent_deadline
-                    if agent.history or agent.more or agent.corrected:
+                    if agent.history or agent.more or agent.corrected or agent.resumed:
                         # A remembered single action does not authorize a new sequence.
                         self.pending_permission = None
                         self.proposal = decision.label
@@ -737,6 +872,8 @@ class Dialogue:
         self.repairing = self.repair_prompt = False
         self.attempts = ()
         self.pause_after_step = False
+        self.side_request = ""
+        self.pending_permission = None
         private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace", "project", "revision")
         if self.workflow and any(step.tool == "mcp" for step in self.workflow.steps):
             private = True
@@ -752,7 +889,7 @@ class Dialogue:
         if self.speaker and not private:
             self.speaker.say(message)
 
-    def _update_tool(self, key, control, now):
+    def _update_tool(self, key, control, now, media=None):
         session = self.session
         if (key in (88, 120) or not self._authorized(control, session)
                 or now >= self.deadline or (not self.running and now >= self.expiry)):
@@ -782,7 +919,7 @@ class Dialogue:
                 self.log.emit("tool_end", step=self.index + 1, verified=verified,
                               elapsed_ms=now-self.tool_started)
             message = result.message if type(result) is Outcome else str(result)
-            if self.agent and (self.agent.corrections or not (self.pause_after_step and verified and self.index + 1 < total)):
+            if self.agent:
                 self._agent_outcome(result, now)
                 return
             if verified and self.index+1 < total and self.workflow.steps[self.index].tool == "mcp":
@@ -793,12 +930,9 @@ class Dialogue:
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
                 return
-            if self.pause_after_step and verified and self.index + 1 < total:
-                # Only a verified prefix may be skipped. Never replay an uncertain step.
-                remaining = self.workflow.steps[self.index+1:]
-                self.saved_steps = (session, now+120000, Workflow(remaining, reviewed=self.workflow.reviewed, goal=self.workflow.goal))
-                self._finish_tool("Paused. Say resume task to continue.")
-                return
+            if self.pause_after_step and verified:
+                remaining = Workflow(self.workflow.steps[self.index+1:], reviewed=True, goal=self.workflow.goal)
+                return self._park(control, now, media, remaining, completed=not remaining.steps)
             if total == 1:
                 self._finish_tool(message)
             elif not verified:
@@ -875,44 +1009,46 @@ class Dialogue:
             last = self.last_task_status
             self.text = (f"{last[2]} of {last[3]} steps verified." if last and
                          last[0] == self.session and now < last[1] else "No recent task in this session.")
+            if self.task_stack:
+                self.text += f" Paused tasks: {len(self.task_stack)}."
             self.follow_session = self.session
             self.record_reply("local")
             if self.speaker:
                 self.speaker.say(self.text)
             return
-        if self.live_voice and intent in ("resume task", "continue task", "continue explaining", "resume explanation", "continue"):
-            tool = intent.endswith("task")
-            saved = self.saved_steps if tool else self.saved_answer
+        if self.live_voice and (intent in CLEAR or (intent == "stop" and self.task_stack)):
+            self.task_stack.clear()
+            self.interrupt()
+            control.release()
+            self._announce("All tasks stopped.")
+            return
+        if self.live_voice and intent in RESUME and (self.task_stack or intent.endswith("task")):
+            self._resume(control, now)
+            return
+        if self.live_voice and intent in ("continue explaining", "resume explanation", "continue"):
+            saved = self.saved_answer
             if saved and self._authorized(control, self.session) and saved[0] == self.session and now < saved[1]:
-                if tool:
-                    self.saved_steps = None
-                    self._stage(saved[2], now)
+                self.saved_answer = None
+                self.history = saved[2]
+                if saved[3]:
+                    # Restart only the original answer request. Never re-route through tools.
+                    if self.cloud and not self.review_questions and not requires_disclosure_review(saved[3]):
+                        self._ask(saved[3], now, automatic=True)
+                    else:
+                        self.text = "Please ask the question again for review."
                     return
                 else:
-                    self.saved_answer = None
-                    self.history = saved[2]
-                    if saved[3]:
-                        # Restart only the original answer request. Never re-route through tools.
-                        if self.cloud and not self.review_questions and not requires_disclosure_review(saved[3]):
-                            self._ask(saved[3], now, automatic=True)
-                        else:
-                            self.text = "Please ask the question again for review."
-                        return
-                    else:
-                        self.last_answer = (self.session, saved[1], saved[4])
-                        if saved[5] and self.speaker:
-                            self.text = saved[4]
-                            self.follow_session = self.session
-                            if self.speaker.start_stream():
-                                self.speaker.append_stream(saved[5])
-                                self.speaker.end_stream()
-                                return
-                            self.text = saved[5]
+                    self.last_answer = (self.session, saved[1], saved[4])
+                    if saved[5] and self.speaker:
+                        self.text = saved[4]
+                        self.follow_session = self.session
+                        if self.speaker.start_stream():
+                            self.speaker.append_stream(saved[5])
+                            self.speaker.end_stream()
                             return
-                        text = "continue explaining"
-            elif tool:
-                self.text = "No paused task in this session."
-                return
+                        self.text = saved[5]
+                        return
+                    text = "continue explaining"
         command = interpret(text)
         local = command in {"center", "calibrate", "head mode", "hand mode",
                             "release", "scroll up", "scroll down", "stop scrolling"}
@@ -1094,18 +1230,19 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
-        for field in ("saved_answer", "saved_steps"):
-            saved = getattr(self, field)
-            if saved and (saved[0] != self._session(control) or now >= saved[1]):
-                setattr(self, field, None)
+        if self.saved_answer and (self.saved_answer[0] != self._session(control) or now >= self.saved_answer[1]):
+            self.saved_answer = None
+        if self.task_stack and self.task_stack[-1].session != self._session(control):
+            self.task_stack.clear()
+            self.text = "Paused tasks expired after session change."
         if self.last_answer and (self.last_answer[0] != self._session(control) or now >= self.last_answer[1]):
             self.last_answer = None
             self.history = ()
         if self.agent and (self.future or self.agent_result is not None or
-                           (self.agent.corrections and not self.running)):
-            return self._poll_agent(key, control, now)
+                           ((self.agent.corrections or self.agent.pausing) and not self.running)):
+            return self._poll_agent(key, control, now, media)
         if self.task or self.running:
-            return self._update_tool(key, control, now)
+            return self._update_tool(key, control, now, media)
         cancel = key in (88, 120)
         if cancel:
             self.cut_reply = None
@@ -1469,6 +1606,7 @@ def run(args, link=None):
                                                   active=bool(dialogue.running or args.follow_until > clock()))
                     runner.watch.configure(scope, active=bool(dialogue.running or dialogue.future or
                                                              args.follow_until > clock()))
+                args.tasks_paused = bool(dialogue.task_stack)
                 args.interrupt_target = dialogue.interruption_target(control)
                 if dialogue.ambient_ready:
                     args.ambient_enabled.set()

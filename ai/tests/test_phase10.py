@@ -184,16 +184,16 @@ def test_pause_at_verified_boundary_and_recheck_permission(monkeypatch, verified
     if verified:
         assert d.workflow.steps == plan.steps[1:] and d.proposal
     else:
-        assert not d.task and not d.saved_steps
+        assert not d.task and not d.task_stack
     d.runner.submit.assert_not_called()
 
 
 def test_expired_context_never_restores(monkeypatch):
     d, c = session(monkeypatch)
-    d.saved_steps = (d.session, 1450, Mock())
+    d.task_stack.append(glide.PausedTask((0, 'head'), 1450, 1000, workflow=Mock()))
     d.saved_answer = ((0, "head"), 7000, (), "Why?", "")
     d.update(-1, c)
-    assert d.saved_steps is d.saved_answer is None
+    assert not d.task_stack and d.saved_answer is None
 
 
 @pytest.mark.parametrize("phrase,expected", [

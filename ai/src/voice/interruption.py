@@ -6,6 +6,8 @@ from .languages import canonical
 from .vocabulary import correct
 from .questions import FOLLOW, ordinary_question
 
+RESUME = {"resume", "continue", "resume task", "continue task", "go back to what you were doing"}
+CLEAR = {"cancel all", "stop everything"}
 REDIRECT = re.compile(r"(?:(?:hey )?glide )?(?:please )?(?:open|launch) "
                       r"(calculator|notepad|chrome|edge|firefox|file explorer|vs code)")
 STOP = re.compile(r"(?:(?:hey )?glide )?(?:(?:actually|please) )?(?:stop(?: talking| speaking| that| now| it| this| stop(?: stop)?)?|cancel(?: that| this| it| the task)?|abort|wait|never mind|nevermind)")
@@ -24,6 +26,8 @@ class Interruption:
     pointer: str = ""
     status: bool = False
     correction: str = ""
+    side: str = ""
+    clear: bool = False
 
 
 def correction(raw):
@@ -66,6 +70,26 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         return None
     if echo(text, spoken) or echo(result.transcript_raw, spoken):
         return None
+    if live:
+        body = re.sub(r"^(?:(?:hey )?glide[, ]+)?(?:please )?", "", raw.strip(), flags=re.I)
+        if body.casefold() in CLEAR:
+            return Interruption(target, start, end, clear=True)
+        if target[0] in ("tool", "agent") or (target[0] == "request" and hasattr(target[1], "pausing")):
+            if body.casefold() in {"pause", "pause task", "pause the task", "hold on", "wait"}:
+                return Interruption(target, start, end, pause=True)
+            side = re.fullmatch(r"(?:hold on[, ]+|pause[, ]+and +)(.+)", body, re.I)
+            if side and result.transcript_raw.isprintable():
+                edit = correction(side[1])
+                if edit:
+                    return Interruption(target, start, end, correction=edit)
+                if side[1].casefold() in CLEAR:
+                    return Interruption(target, start, end, clear=True)
+                if STOP.fullmatch(side[1].casefold()):
+                    return Interruption(target, start, end)
+                from .handsfree import addressed
+                if addressed(side[1]):
+                    return Interruption(target, start, end, pause=True, side=side[1])
+                return None
     if STOP.fullmatch(text):
         return Interruption(target, start, end)
     if live and target[0] in ("tool", "request", "agent") and result.transcript_raw.isprintable():
@@ -79,8 +103,6 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         command = interpret(re.sub(r"^(?:hey )?glide ", "", text))
         if command in ("click", "double click", "right click", "hold", "release", "scroll up", "scroll down", "stop scrolling") and not echo(command, spoken):
             return Interruption(target, start, end, pointer=command)
-    if live and target[0] == "tool" and re.fullmatch(r"(?:glide )?pause (?:the )?task", text):
-        return Interruption(target, start, end, pause=True)
     if live and target[0] in ("speech", "request", "stream"):
         redirect = re.sub(r"^(?:glide )?wait (?:first )?(?=open |launch )", "glide ", text)
         match = REDIRECT.fullmatch(correct(redirect).casefold())

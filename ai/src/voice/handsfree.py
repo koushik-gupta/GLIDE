@@ -154,7 +154,7 @@ class TurnFilter:
         self.last_end = -1
         self.reason = ""
 
-    def accept(self, result, start, end, followup=False, *, second=None, head=False):
+    def accept(self, result, start, end, followup=False, *, second=None, head=False, paused=False):
         self.reason = "duration_or_overlap"
         m = result.metrics
         # A short "hi" may span only three 32 ms blocks. Never lower the
@@ -183,6 +183,11 @@ class TurnFilter:
             return None
         else:
             text = addressed(result.transcript_raw, followup, head=head)
+        if paused and second is None:
+            from .interruption import CLEAR, RESUME
+            phrase = re.sub(r"^(?:hey )?glide[, ]+", "", canonical(result.transcript_raw).casefold())
+            if phrase in RESUME | CLEAR | {"stop"}:
+                text = phrase
         if not text or (end-start < 128 and not small_talk(text)):
             self.reason = "not_addressed" if not text else "too_short"
             return None
