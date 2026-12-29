@@ -18,13 +18,12 @@ import numpy as np
 
 # Bootstrap ai/src for the documented direct launcher as well as pytest.
 from head_desktop import ROOT, close_session, stop_engine
-from agent_requests import RequestPool
+from concurrent.futures import ThreadPoolExecutor
 from agent_policy import APPS, FOLDERS, Plan, Refused, normalize_request
 from agent_windows import Outcome
 from agent_workflow import Workflow, classify, propose
 from glide_assistant import routing, route
 from agent_runner import Runner
-from agent_screen import WorkspaceWatch
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
 from voice.interruption import CLEAR, RESUME
@@ -402,6 +401,11 @@ class Dialogue:
                 self.interrupt()
                 control.release()
                 self.text = "Autonomous task stopped."
+            return True
+        if self.autonomous_seconds:
+            # A final spoken response has no live agent. Never route its interruption
+            # to a legacy planner or pointer shortcut.
+            self.interrupt()
             return True
         if action.clear:
             self.task_stack.clear()
@@ -1173,7 +1177,7 @@ class Dialogue:
                     (info["bridge_active"] or info.get("assistant_active") is True))
 
         self.desktop_session = DesktopSession(goal, self.limit, self.autonomous_seconds, authorized,
-                                              self.review_questions)
+                                              lambda: control.client.release_all(timeout=.35))
         self.expiry = clock() + self.autonomous_seconds * 1000
         self.text = self.desktop_session.progress
         self.future = self.pool.submit(self.desktop_session.run)
@@ -1417,7 +1421,8 @@ class Dialogue:
         if self.desktop_session:
             task = self.desktop_session
             if (key in (88, 120) or now >= self.expiry or not self._authorized(control, self.session)
-                    or self.mic_paused or self.voice_offline or not control.assistant_active):
+                    or self.mic_paused or self.voice_offline or not control.assistant_active
+                    or not control.client.connected):
                 self.interrupt()
                 control.release()
                 self.text = "Autonomous task stopped."
@@ -1429,6 +1434,10 @@ class Dialogue:
                     self.speaker.say(self.text)
             else:
                 self.activity = self.text = ("Paused · say resume or stop" if task.paused else task.progress)
+            return
+        if self.autonomous_seconds:
+            if self.waiting and (key in (88, 120) or now >= self.capture_deadline):
+                self.interrupt()
             return
         if self.timing and (self.draft or self.proposal) and key in (89, 121, 88, 120):
             self.timing.decision(now)
@@ -1662,8 +1671,6 @@ def run(args, link=None):
             provider_id = routing().provider
             provider = PROVIDERS[provider_id][0]
             cloud = True
-            if not getattr(args, "review_questions", False) and not getattr(args, "autonomous", False):
-                print(f"GLIDE: Ordinary chat and planning requests go to {provider} automatically. Use --review-questions for manual review.")
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
@@ -1698,8 +1705,7 @@ def run(args, link=None):
         if (info["bridge_active"] and not args.hands_free) or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
         events, stop = Queue(maxsize=64), Event()
-        pool = RequestPool(max_workers=2)
-        pool.provider = provider_id
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="native-agent")
         stack.callback(pool.shutdown, wait=False, cancel_futures=True)
         media = Media()
         stack.callback(media.close)
@@ -1708,25 +1714,12 @@ def run(args, link=None):
                         and feedback != "silent" else None)
         if args.speaker:
             stack.callback(args.speaker.close)
-        runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
-        stack.callback(runner.close)
-        if getattr(args, "rust_uia", False) and not getattr(args, "autonomous", False):
-            from glide_native import Desktop
-            runner.desktop = Desktop()
-        runner.log = log
-        if runner.browser:
-            runner.browser.background = not getattr(args, "foreground_browser", False)
-            runner.browser.log = log
-        if args.question and not getattr(args, "autonomous", False):
-            runner.start_discovery()
-        if args.hands_free and getattr(args, "watch_workspace", False):
-            runner.watch = WorkspaceWatch(log=log)
-            if runner.desktop:
-                from glide_native import ControlWatch
-                runner.controls = ControlWatch()
-        dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
+        # Desktop and browser ownership is exclusive to the native worker.
+        dialogue = Dialogue(args.question, pool, args.speaker, cloud=cloud,
                             stopping=link.stop if link else stop)
-        dialogue.autonomous_seconds = args.autonomous_timeout if getattr(args, "autonomous", False) else 0
+        if args.assistant:
+            dialogue.autonomous_seconds = args.autonomous_timeout
+            dialogue.limit = routing().steps
         dialogue.provider = provider
         dialogue.log = log
         dialogue.live_voice = args.live_voice
@@ -1738,7 +1731,7 @@ def run(args, link=None):
         dialogue.review_questions = getattr(args, "review_questions", False)
         dialogue.hands_free = args.hands_free
         if args.hands_free:
-            dialogue.text = dialogue.welcome = "Listening locally · Speak a request or press A."
+            dialogue.text = dialogue.welcome = f"Hey GLIDE · {provider} can receive screen text and images"
         worker = Thread(target=listen, args=(args, stop, events), daemon=True)
         worker.start()
         stack.callback(worker.join, timeout=1)
@@ -1800,15 +1793,6 @@ def run(args, link=None):
                 dialogue.ambient_ready = bool(not dialogue.mic_paused and control.assistant_active and not (
                     dialogue.agent or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
                     or dialogue.running or dialogue.future or offline))
-                if runner.watch:
-                    scope = dialogue._session(control) if ready and control.assistant_active and not offline else None
-                    if scope != runner.workspace_session:
-                        runner.workspace_session, runner.workspace = scope, None
-                    if runner.controls:
-                        runner.controls.configure(scope if not dialogue.mic_paused else None,
-                                                  active=bool(dialogue.running or args.follow_until > clock()))
-                    runner.watch.configure(scope, active=bool(dialogue.running or dialogue.future or
-                                                             args.follow_until > clock()))
                 args.tasks_paused = bool(dialogue.task_stack)
                 args.interrupt_target = dialogue.interruption_target(control)
                 if dialogue.ambient_ready:
@@ -2005,13 +1989,13 @@ if __name__ == "__main__":
     parser.add_argument("--barge-in", action="store_true", help="Listen for stops and spoken clarifications while busy (headset recommended)")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
     parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for navigation with --browser")
-    parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
+    parser.add_argument("--browser", action="store_true", help="Compatibility flag. Browser actions use native accessibility")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
     parser.add_argument("--autonomous", action="store_true",
-                        help="Opt in to foreground desktop actions and screen sharing with OpenAI")
+                        help="Alias for --assistant")
     parser.add_argument("--autonomous-timeout", type=int, default=120, help="Task deadline in seconds (10–300)")
-    parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when a model is configured")
-    parser.add_argument("--review-questions", action="store_true", help="Require Y before sharing any request with the model")
+    parser.add_argument("--assistant", action="store_true", help="Run hands-free Rust agent (can share screen text and images with the configured provider)")
+    parser.add_argument("--review-questions", action="store_true", help="Legacy review mode (incompatible with native execution)")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
     parser.add_argument("--liquid", action="store_true",
                         help="Refract pixels behind the panel locally. Excludes GLIDE from screen recordings.")
@@ -2030,24 +2014,20 @@ if __name__ == "__main__":
         if args.native:
             args.assistant = args.rust_uia = args.live_captions = args.avoid_cursor = True
             args.voice_backend = "rust"
-        if args.autonomous:
-            from agent_autonomous import configuration
+        if args.assistant or args.autonomous:
             from glide_native import EXE
-            if args.wake_word or args.classic_voice or not EXE.is_file():
-                parser.error("--autonomous needs live voice and a rebuilt native runtime")
+            if args.wake_word or args.classic_voice or args.review_questions:
+                parser.error("Native hands-free execution is incompatible with legacy wake, classic and review modes")
+            if not EXE.is_file():
+                parser.error("Build the native agent with python tools/build_native.py")
             if not 10 <= args.autonomous_timeout <= 300:
                 parser.error("Choose an autonomous timeout of 10 to 300 seconds")
-            try:
-                configuration()
-            except (Refused, AssistantError) as exc:
-                parser.error(str(exc))
-            args.assistant = args.no_conversation_log = True
-            args.live_captions = args.watch_workspace = False
-            print("Autonomous mode: foreground screen text and images go to OpenAI after approval.")
-        if args.rust_uia:
-            from glide_native import EXE
-            if not args.assistant or not EXE.is_file():
-                parser.error("--rust-uia requires --assistant and python tools/build_native.py")
+            args.autonomous = args.assistant = args.no_conversation_log = True
+            args.watch_workspace = False
+            print("Hands-free agent: screen text and images may go to the configured model. "
+                  "Say Hey GLIDE with your goal. Say stop or press Ctrl+Shift+Q to halt.")
+        elif args.rust_uia:
+            parser.error("--rust-uia requires --assistant")
         languages.configure(args, parser, args.assistant and not (args.classic_voice or args.wake_word))
         if (args.headset or args.live_captions) and (not args.assistant or args.classic_voice or args.wake_word):
             parser.error("--headset and --live-captions require live hands-free --assistant")

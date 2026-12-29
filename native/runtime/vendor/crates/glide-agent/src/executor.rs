@@ -54,8 +54,6 @@ pub struct ExecutedAction {
 
 #[derive(Clone)]
 pub struct ToolExecutor {
-    /// Exclusive foreground adapter. Never fall through to local, shell or clipboard tools.
-    pub desktop: Option<fn(Value) -> Result<Value>>,
     pub uia: UiaEngine,
     pub cursor: Option<CursorAnimator>,
     pub apps: AppCatalog,
@@ -149,7 +147,6 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
-            desktop: None,
             uia,
             cursor,
             apps,
@@ -178,21 +175,8 @@ impl ToolExecutor {
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
+        anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|h| h.is_cancelled() || h.is_paused()), "Input interrupted");
         let started = Instant::now();
-        if let Some(exchange) = self.desktop {
-            let hub = cancel_hub.ok_or_else(|| anyhow!("missing steering"))?;
-            anyhow::ensure!(!hub.is_cancelled() && !hub.is_paused(), "stopped");
-            let receipt = exchange(serde_json::json!({"op":"action", "tool":tool, "args":args,
-                "revision":hub.intent_generation()}))?;
-            let elapsed = started.elapsed().as_millis() as u64;
-            return Ok(ExecutedAction {
-                tool: tool.into(), summary: String::new(), output: String::new(),
-                duration_ms: elapsed, dispatched_at_offset_ms: 0, observation_ms: elapsed,
-                observed_effect: receipt["changed"] == true, cv_checked: true, uia_full_snapshots: 0,
-                image_meta: None, scroll_panel_rect: None, scroll_point: None, new_snapshot: None,
-                attached_image: None, aborted_by_user: receipt["stale"] == true,
-            });
-        }
         let mut attached_image: Option<ChatImage> = None;
         let mut image_meta: Option<ExecutedImageMeta> = None;
         let mut need_dom_refresh = false;

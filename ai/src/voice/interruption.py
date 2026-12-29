@@ -85,6 +85,25 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         return None
     raw = canonical(result.transcript_raw) if live else result.transcript_raw
     text = " ".join(raw.lower().replace(",", " ").split()).rstrip(".!?")
+    if live and target[0] == "autonomous":
+        # Preserve correction cues for the native agenda. Do not run the Python planner's
+        # command vocabulary, negation filters or goal rewriting over an active task.
+        from .languages import NAME
+        phrase = result.transcript_raw.strip()
+        named = NAME.match(phrase)
+        body = phrase[named.end():] if named else phrase
+        command = " ".join(body.casefold().replace(",", " ").split()).rstrip(".!?")
+        if not command or not body.isprintable() or echo(command, spoken):
+            return None
+        if command in CLEAR or STOP.fullmatch(command) and command != "wait":
+            return Interruption(target, start, end)
+        if command in RESUME:
+            return Interruption(target, start, end, proceed=True)
+        if command in {"pause", "pause task", "pause the task", "hold on", "wait"}:
+            return Interruption(target, start, end, pause=True)
+        if named or PREFIX.match(command) or correction(body):
+            return Interruption(target, start, end, correction=body)
+        return None
     if not text or len(text) > 180 or re.search(r'[.!?;"“”]', text):
         return None
     if echo(text, spoken) or echo(result.transcript_raw, spoken):
@@ -93,9 +112,8 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         body = re.sub(r"^(?:(?:hey )?glide[, ]+)?(?:please )?", "", raw.strip(), flags=re.I)
         if body.casefold() in CLEAR:
             return Interruption(target, start, end, clear=True)
-        if target[0] in ("tool", "agent", "autonomous") or (target[0] == "request" and hasattr(target[1], "pausing")):
-            if body.casefold() in RESUME and (target[0] == "autonomous" or
-                    (target[0] == "agent" and getattr(target[1], "clarifying", False))):
+        if target[0] in ("tool", "agent") or (target[0] == "request" and hasattr(target[1], "pausing")):
+            if body.casefold() in RESUME and target[0] == "agent" and getattr(target[1], "clarifying", False):
                 return Interruption(target, start, end, proceed=True)
             if body.casefold() in {"pause", "pause task", "pause the task", "hold on", "wait"}:
                 return Interruption(target, start, end, pause=True)
@@ -114,7 +132,7 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
                 return None
     if STOP.fullmatch(text):
         return Interruption(target, start, end)
-    if live and target[0] in ("tool", "request", "agent", "autonomous") and result.transcript_raw.isprintable():
+    if live and target[0] in ("tool", "request", "agent") and result.transcript_raw.isprintable():
         edit = correction(raw)
         if edit:
             return Interruption(target, start, end, correction=edit)

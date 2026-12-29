@@ -10,56 +10,19 @@ sys.path.insert(0, str(ROOT / "ai" / "src"))
 from glide_native import EXE, Worker, voice_installed
 
 
-def check_planner():
-    worker = Worker("planner")
-    try:
-        row = {"seq": 1, "op": "open_app", "app": "notepad"}
-        chunks = ['{"seq":1,"op":"open_', 'app","app":"notepad"}\n']
-        if (worker.call({"chunk":chunks[0]}) != {"rows":[]}
-                or worker.call({"chunk":chunks[1]}) != {"rows":[row]}
-                or worker.call({"finish":True}) != {"rows":[]}):
-            raise RuntimeError("Unexpected planner output")
-    finally:
-        worker.close()
-
-
-def check_execution():
-    from agent_execution import Execution
-    from agent_policy import Plan
-    from agent_windows import Outcome
-    from agent_workflow import Workflow
-    # Exercise the protocol only. No tool is invoked.
-    workflow = Workflow((Plan("open", "notepad"), Plan("open", "calculator")))
-    task = Execution(workflow, (1, "check"), 0)
-    try:
-        for step in workflow.steps:
-            task.dispatch(step, lambda: True)
-            task.result(step, Outcome("simulated", True), lambda: True)
-        if task.index != len(workflow.steps) or not task.closed:
-            raise RuntimeError("Incomplete execution acknowledgement")
-    finally:
-        task.close()
-
-
 def check_agent():
-    from agent_autonomy import Agent, End
-    from agent_policy import Plan
-    from agent_windows import Outcome
-    from agent_workflow import Workflow
-    from types import SimpleNamespace
-    # No runner or provider is allowed to execute during this protocol check.
-    workflow = Workflow((Plan("open", "notepad"), Plan("open", "calculator")))
-    agent = Agent("Prepare Notepad and Calculator", SimpleNamespace(closed=False), 2, 0, local=workflow)
+    import json
+    from glide_native import spawn
+    proc = spawn("autonomous")
     try:
-        proposal = agent.advance()
-        for index in range(2):
-            if not isinstance(proposal, Workflow) or proposal.steps != workflow.steps[index:]:
-                raise RuntimeError("Agent lost its pending task")
-            proposal = agent.advance(Outcome("simulated", True))
-        if not isinstance(proposal, End) or not proposal.success or agent.verified != 2:
-            raise RuntimeError("Agent did not finish the simulated task")
+        out, _ = proc.communicate(b'{"op":"check"}\n', timeout=15)
+        if proc.returncode or [json.loads(line) for line in out.splitlines()] != [
+                {"ready": 2}, {"stopped": True}]:
+            raise RuntimeError("Unexpected native steering result")
     finally:
-        agent.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def check_desktop():
@@ -110,7 +73,7 @@ def main():
     args = parser.parse_args()
     if not EXE.is_file():
         parser.error("Build the native Windows helper first.")
-    tests = [("planner", check_planner), ("execution", check_execution), ("agent", check_agent), ("UIA", check_desktop),
+    tests = [("agent", check_agent), ("UIA", check_desktop),
              ("voice pack", lambda: check_voice(args.model, args.vulkan))]
     if args.mic:
         tests.append(("microphone and mute", check_mic))
