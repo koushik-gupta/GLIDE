@@ -209,8 +209,10 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
         if step.target == "heading":
             hits = [h for h in summary.split(" · ")[1:] if step.query.casefold() in h.casefold()]
             return Outcome("Matching visible headings · " + " · ".join(hits) if hits
-                           else "No match among the visible headings sampled.", True)
-        return Outcome("Page headings · " + summary, True)
+                           else "No match among the visible headings sampled.", bool(hits),
+                           observation="matched" if hits else "empty")
+        return Outcome("Page headings · " + summary, bool(summary.strip()),
+                       observation="observed" if summary.strip() else "empty")
     if step.target == "highlight":
         reply = ask("highlight")
         if not reply.get("video"):
@@ -234,7 +236,8 @@ def automate(step, valid, request, *, background=False, progress=None, log=None)
             if reply.get("ok") is not True:
                 raise Refused(STALE)
             return Outcome("Searched in the existing YouTube tab." if reply.get("reused") else
-                           "Opened YouTube search in a new tab.", True)
+                           "Opened YouTube search in a new tab.", True,
+                           observation="tab_reused" if reply.get("reused") else "tab_opened")
         if step.target in ("youtube2", "youtube3"):
             fields["rank"] = int(step.target[-1])
         if step.target not in ("youtube", "youtube2", "youtube3") or ask(op, **fields).get("ok") is not True:

@@ -195,6 +195,13 @@ class Plan:
         self.validate()
 
     @property
+    def observation_only(self):
+        """Only operations with no desktop effect may replace an empty observation."""
+        self.validate()
+        return (self.tool == "mcp" or self.tool == "uia" and self.target in ("controls", "tabs", "find", "changes")
+                or self.tool == "web" and self.target in ("heading", "outline"))
+
+    @property
     def automatic(self):
         """Only known low-impact operations may bypass the local prompt."""
         self.validate()

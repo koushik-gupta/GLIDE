@@ -69,6 +69,7 @@ class Dialogue:
         self.runner = runner
         self.cloud = cloud
         self.provider = "Groq"
+        self.agent = self.agent_result = None
         self.native_plan = None
         self.review_questions = False
         self.answer_only = False
@@ -398,6 +399,7 @@ class Dialogue:
         return True
 
     def cancel_request(self):
+        self._close_agent()
         if self.stream:
             if self.speaker and self.stream.playing:
                 self.speaker.cancel.set()
@@ -495,6 +497,108 @@ class Dialogue:
         self.text = (self.proposal + " — Y to confirm or X to cancel."
                      if self.proposal else "Working...")
 
+    def _close_agent(self):
+        if self.agent:
+            self.agent.close()
+            self.agent = None
+        self.agent_result = None
+
+    def _start_agent(self, text, now, local=None):
+        from agent_autonomy import Agent
+        self.native_plan = None
+        self.answer_only = False
+        self.agent = Agent(text, self.runner, self.limit, self.retry_limit, local=local)
+        self.agent_deadline = now + 120000
+        self._advance_agent(now)
+
+    def _advance_agent(self, now, result=None):
+        self.agent_result = None
+        self.task = None
+        self.proposal = ""
+        self.planning = True
+        self.sent_at = now
+        self.expiry = min(self.agent_deadline, now + 28000)
+        self.activity = self.text = ("Reviewing the last step" if result is not None
+                                     else "Discovering available tools")
+        self.future = self.pool.submit(self.agent.advance, result)
+
+    def _agent_outcome(self, result, now):
+        agent = self.agent
+        self.last_task_status = (self.session, now+120000,
+            agent.verified + int(type(result) is Outcome and result.verified is True),
+            agent.verified + len(agent.pending))
+        if (agent.local is None and type(result) is Outcome and
+                ((result.verified and (agent.more or len(agent.pending) > 1))
+                 or (not result.verified and agent.retries and
+                     (result.missing_window or result.observation in ("empty", "unavailable"))))
+                and (self.review_questions or requires_disclosure_review(agent.goal))):
+            self.agent_result = result
+            self.task = self.workflow.steps[self.index]
+            self.expiry = min(self.agent_deadline, now + 15000)
+            self.proposal = f"Share the request and step status again with {self.provider}?"
+            self.text = self.proposal + " Y continues. X stops."
+            self.activity = ""
+            return
+        self._advance_agent(now, result)
+
+    def _poll_agent(self, key, control, now):
+        from agent_autonomy import End
+        agent = self.agent
+        if (key in (88, 120) or now >= self.expiry or now >= self.agent_deadline
+                or not self._authorized(control, self.session)):
+            self.interrupt()
+            self.text = "Agent stopped. No further steps will start."
+            return self.text
+        if self.agent_result is not None:
+            if key in (89, 121):
+                self._advance_agent(now, self.agent_result)
+            return
+        if not self.future.done():
+            return
+        future, self.future = self.future, None
+        self.planning = False
+        self.activity = ""
+        try:
+            decision = future.result()
+            if type(decision) is End:
+                count = agent.verified
+                prefix = (("1 step verified. " if count == 1 else f"{count} steps verified. ") if count else "")
+                self._finish_tool(prefix + decision.message)
+            elif type(decision) is Reply and not decision.action and not agent.history:
+                self._close_agent()
+                self.text = decision.text
+                self.follow_session = self.session
+                self.record_reply("cloud", private=True)
+                if self.speaker:
+                    self.speaker.say(self.text)
+            elif type(decision) is Workflow and (decision.reviewed is True or agent.local is not None):
+                if agent.unchanged:
+                    if decision.steps != self.workflow.steps[self.index+1:]:
+                        raise Refused("Pending task changed.")
+                    self.index += 1
+                    self.task = decision.steps[0]
+                    self.expiry = min(self.agent_deadline, now + 1500)
+                    self.activity = self.text = f"{agent.verified} verified. Continuing approved plan."
+                else:
+                    self._stage(decision, now)
+                    if not self.session:
+                        self._close_agent()
+                        return
+                    self.deadline = self.agent_deadline
+                    if agent.history or agent.more:
+                        # A remembered single action does not authorize a new sequence.
+                        self.pending_permission = None
+                        self.proposal = decision.label
+                        if agent.more:
+                            self.proposal += "\nMore planning will follow this observation."
+                        self.text = self.proposal + "\nY approves these steps. X stops."
+                        self.expiry = min(self.deadline, now + 15000)
+            else:
+                raise Refused("Invalid agent response.")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (AssistantError, Refused)) else "Agent interrupted."
+            self._finish_tool(f"{agent.verified} steps verified. {reason}")
+
     def _begin_repair(self, now):
         import agent_dynamic
         self.repair_prompt = False
@@ -582,6 +686,8 @@ class Dialogue:
     def _finish_tool(self, message):
         if isinstance(self.runner, Runner):
             self.runner.end_execution()
+        private_agent = self.agent is not None
+        self._close_agent()
         self.repairing = self.repair_prompt = False
         self.attempts = ()
         self.pause_after_step = False
@@ -595,6 +701,7 @@ class Dialogue:
         self.session = self.workflow = self.task = None
         self.activity = self.proposal = ""
         self.text = message
+        private = private or private_agent
         self.record_reply("tool", private)
         if self.speaker and not private:
             self.speaker.say(message)
@@ -629,6 +736,9 @@ class Dialogue:
                 self.log.emit("tool_end", step=self.index + 1, verified=verified,
                               elapsed_ms=now-self.tool_started)
             message = result.message if type(result) is Outcome else str(result)
+            if self.agent and not (self.pause_after_step and verified and self.index + 1 < total):
+                self._agent_outcome(result, now)
+                return
             if verified and self.index+1 < total and self.workflow.steps[self.index].tool == "mcp":
                 self.local_results.append(message[:200])
             self.last_task_status = (session, now+120000, self.index+int(verified), total)
@@ -842,7 +952,10 @@ class Dialogue:
                     self.speaker.say(self.text)
                 return
             if isinstance(task, Workflow):
-                self._stage(task, clock())
+                if native and len(task.steps) > 1:
+                    self._start_agent(text, clock(), local=task)
+                else:
+                    self._stage(task, clock())
                 return
             if task == "planner":
                 if not self.session:
@@ -895,16 +1008,15 @@ class Dialogue:
         self.text = f"Asking {self.provider}..."
         self.activity = "Planning steps"
         self.native_plan = None
+        if isinstance(self.runner, Runner) and self.runner.desktop and self.session:
+            self._start_agent(text, now)
+            return
         if getattr(self, "dynamic_request", False):
             import agent_dynamic
             self.activity = "Discovering available tools"
             self.future = self.pool.submit(agent_dynamic.plan, text, self.limit, self.runner)
             return
-        if isinstance(self.runner, Runner) and self.runner.desktop:
-            from agent_workflow import NativePlan
-            self.native_plan = NativePlan()
-        planner = self.native_plan.propose if self.native_plan else propose
-        self.future = self.pool.submit(planner, text, self.limit)
+        self.future = self.pool.submit(propose, text, self.limit)
 
     def _ask(self, question, now, *, automatic=False):
         self.answer_only = automatic
@@ -938,6 +1050,8 @@ class Dialogue:
         if self.last_answer and (self.last_answer[0] != self._session(control) or now >= self.last_answer[1]):
             self.last_answer = None
             self.history = ()
+        if self.agent and (self.future or self.agent_result is not None):
+            return self._poll_agent(key, control, now)
         if self.task or self.running:
             return self._update_tool(key, control, now)
         cancel = key in (88, 120)

@@ -157,7 +157,8 @@ class Desktop:
                 safe = [v for v in safe if step.query.casefold() in v.casefold()]
             if step.target == "controls" and self.sampling:
                 return observed, frozenset(safe), hash(window[2])
-            return Outcome(" · ".join(dict.fromkeys(safe))[:900] or "No matching public labels.", bool(safe))
+            return Outcome(" · ".join(dict.fromkeys(safe))[:900] or "No matching public labels.",
+                           bool(safe), observation="observed" if safe else ("empty" if not labels else ""))
         if result.get("verified") is True:
             return Outcome("Verified " + step.label, True)
         return Outcome("Target unavailable, ambiguous or unverified. Check the foreground window.")

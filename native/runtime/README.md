@@ -20,40 +20,51 @@ Rebuild the helper after updating GLIDE. If the pack is already installed, run t
 ~~~
 
 - Omit `--browser` if the relay is unavailable. UIA tab inspection is independent. “Click the first video” still uses GLIDE's connected browser extension and a current result set.
-- The `--native` preset enables assistant mode, Rust voice, UI Automation, streamed app planning, live captions and cursor avoidance. Replace it with `--assistant --rust-uia` for Python voice or `--assistant` for the original backends. Use `--portaudio` or an explicit `--device` index to keep Rust recognition with the Python microphone path.
+- The `--native` preset enables assistant mode, Rust voice, UI Automation, autonomous task planning, live captions and cursor avoidance. Replace it with `--assistant --rust-uia` for Python voice or `--assistant` for the original backends. Use `--portaudio` or an explicit `--device` index to keep Rust recognition with the Python microphone path.
 - For Moonshine, build with `--install-voice moonshine` and add `--rust-model moonshine` at launch and preview. CPU is the baseline. Try `--rust-vulkan` separately. Use Python for forced Hindi or Bengali.
 - The installer verifies upstream download sizes and hashes. Allow about 372 MB for Cohere or 333 MB for Moonshine including runtime files, plus Rust build dependencies. Models live under `%LOCALAPPDATA%\GLIDE\voice-0.6`. No new API key is required.
 
 ## Local installation check
 
-Run `python tools/check_native.py` from the configured environment. This checks the parser with a split message, simulates a two-step task through the execution worker, matches the foreground window and sends silence to the selected recognizer. It makes no desktop changes or network requests. Add `--mic` to explicitly open the default microphone, discard samples, mute and reopen. Add `--model moonshine` or `--vulkan` to match your launch settings. A successful check does not establish recognition accuracy or latency.
+Run `python tools/check_native.py` from the configured environment. This checks the parser with a split message, simulates a two-step task through both the agent and execution workers, matches the foreground window and sends silence to the selected recognizer. It makes no desktop changes or network requests. Add `--mic` to explicitly open the default microphone, discard samples, mute and reopen. Add `--model moonshine` or `--vulkan` to match your launch settings. A successful check does not establish recognition accuracy or latency.
 
 ## Native task execution
 
 Rebuild with `python tools/build_native.py` after pulling this update. Run `python tools/check_native.py` before opening GLIDE. A helper that lacks the execution protocol will stop native tasks before dispatch. The existing `--native` and `--rust-uia` modes use the new worker automatically. Python-only mode keeps its existing execution path.
 
+### Autonomous tasks
+
+Native model-planned requests and recognized multi-step workflows enter `AgentHarness::run_task`. The hosted backend uses GLIDE’s provider gateway and approved tool runner. The standalone executor has no fallback path from this backend. Direct pointer commands and single local shortcuts keep their existing low-latency routes.
+
 ```mermaid
 flowchart TD
-    A[Voice or typed request] --> B[Local routing or dynamic planner]
-    B --> C[Validate complete workflow and review permissions]
-    C --> D[Rust execution gate]
-    D --> E[GLIDE tool runner]
-    E --> F[Verify outcome locally]
-    F -->|Verified| G[Record effect and advance]
-    G -->|Steps remain| D
-    G -->|Finished| H[Report result]
-    F -->|Empty read or absent focus target| I[Review bounded replacement]
-    I --> D
-    F -->|Uncertain or cancelled| J[Stop without replay]
+    A["Voice or typed goal"] --> B["Rust agent and task record"]
+    B --> C["Local plan or configured reasoning model"]
+    C --> D["Validate capability IDs and arguments"]
+    D --> E{"Approval needed?"}
+    E -->|Yes| F["Review proposed steps"]
+    F -->|Approve| G["Execution gate and tool runner"]
+    E -->|No| G
+    G --> H["Check local outcome"]
+    H -->|Verified| I{"Work remains?"}
+    I -->|Yes| C
+    I -->|No| J["Show verified results"]
+    H -->|Recoverable| C
+    H -->|Uncertain| K["Stop without replay"]
+    F -->|Cancel| K
 ```
 
-The dynamic planner receives the available app and read tools, plus browser and UI Automation descriptions when their adapters are configured. Connection, foreground identity and permission checks still apply at execution. A UI control change needs its own request. Browser operations must be the last step. A verified launch means GLIDE found the window. It does not prove that a page loaded.
+For example, say “Prepare Chrome and Notepad.” Inspect the proposed steps. Press Y to approve or X to stop. Once GLIDE verifies the first window, the planner can keep the approved remainder, offer a revision, or stop. A changed plan needs fresh approval. The planner may explicitly request a further turn after an observation. Each newly proposed sequence is reviewed before dispatch. A local sequence such as “Open Notepad and Calculator” needs no model call.
 
-The task worker receives the session epoch, ordered step hashes, operation names and status codes. It runs locally and receives no raw transcripts, screen content or tool results. A mismatch, lost acknowledgement or session change stops the task. The parent handles policy and binds each approved step to its actual arguments. The Rust worker tracks order and verification. It cannot run arbitrary commands. Cancellation cannot reverse an action already delivered to an application.
+The agent process receives the goal locally. The provider receives the original request, currently available capabilities, request-derived arguments and outcome codes such as an empty read or a reused tab. Raw window titles, tool replies, screenshots and file contents are excluded from those turns. With `--review-questions`, each additional model request waits for approval. Results are shown locally. A model answer cannot mark an action verified.
+
+The separate execution worker checks the session epoch, ordered step hashes, operation names and status codes. A mismatched receipt, cancellation or session change stops the sequence. An empty read can be replaced with another reviewed read. An absent window can lead to a proposal to launch that application. An uncertain launch, click or control change stops the task. Cancellation cannot undo actions already delivered to applications.
+
+The overall deadline is two minutes. `GLIDE_MAX_AGENT_STEPS` sets the verified step limit from 1 to 10 and `GLIDE_MAX_RETRIES` sets the replacement limit from 0 to 2. Browser actions must end their proposed sequence. Mutating a UI control needs a standalone request. A verified launch confirms a window appeared, without establishing that a page loaded.
 
 During UI Automation verification, focus and foreground events can wake a waiting check early. A timed check covers missed events. Read-only snapshots leave the original element bindings intact. The observer runs only for the current action and sends no UI text to the planner.
 
-For development, run `cargo test --locked --manifest-path native/runtime/Cargo.toml` and `python -m pytest ai/tests/test_agent_execution.py`. The pipe tests need a built helper and simulate desktop and browser effects. Validate real Windows behavior separately with the examples below.
+For development, run `cargo test --locked --manifest-path native/runtime/Cargo.toml` and `python -m pytest ai/tests/test_agent_execution.py ai/tests/test_agent_autonomy.py`. The pipe tests need a built helper and simulate desktop and browser effects. Validate real Windows behavior separately with the examples below.
 
 ## Workflows to try
 

@@ -35,7 +35,7 @@ def capabilities(text, runner, valid):
     return menu
 
 
-def plan(text, limit, runner, *, recovery=None):
+def plan(text, limit, runner, *, recovery=None, turn=None):
     token = agent_requests.current.get()
     def valid():
         return not runner.closed and not (token and token.cancelled)
@@ -63,10 +63,35 @@ def plan(text, limit, runner, *, recovery=None):
                        "already fixed. Choose ONE different read that satisfies the same requirement. "
                        "Do not broaden the scope beyond what was requested. If impossible return "
                        '{"steps":[]}. Prior attempts with outcome codes only: ' + json.dumps(recovery))
+        if turn is not None:
+            system += (
+                " This is an ongoing task. Plan only the remaining work, never repeat attempts. "
+                'Return {"keep":true} to keep the pending plan after a verified step, or '
+                '{"steps":[...],"more":false} to replace it. Set more=true only if you must '
+                "observe the last result before planning another explicitly requested action. "
+                'If blocked return {"stop":true}. An answer is allowed only before any actions. '
+                "For an empty or unavailable read, replace only that read with a different "
+                "read. For a missing window, offer to open that same application. Keep the "
+                "other pending steps intact in either case, or stop. "
+                "Never infer private content. Status codes and request-derived arguments follow. "
+                + json.dumps(turn.context(), ensure_ascii=False))
         raw = ask(text, system=system, tier="reasoning", response_format={"type":"json_object"})
         data = json.loads(raw, object_pairs_hook=agent_mcp.unique)
         if not valid() or type(data) is not dict:
             raise ValueError()
+        if turn is not None:
+            if set(data) == {"stop"} and data["stop"] is True:
+                return None
+            if set(data) == {"keep"} and data["keep"] is True:
+                return turn.keep(menu)
+            if "more" in data:
+                turn.more = data.pop("more")
+                if type(turn.more) is not bool or "steps" not in data:
+                    raise ValueError()
+            else:
+                turn.more = False
+            if turn.history and "answer" in data:
+                raise ValueError()
         if not recovery and set(data) == {"answer"} and type(data["answer"]) is str and 0 < len(data["answer"]) <= 4000:
             return Reply(data["answer"])
         if set(data) != {"steps"} or type(data["steps"]) is not list or not 1 <= len(data["steps"]) <= limit:
@@ -93,6 +118,8 @@ def plan(text, limit, runner, *, recovery=None):
             steps.append(step)
         return Workflow(tuple(steps), reviewed=True, goal=text).check(limit)
     except (KeyError, TypeError, ValueError, RecursionError):
+        if turn is not None:
+            raise AssistantError("Invalid next plan. Stopped before another action.") from None
         if recovery:
             raise AssistantError("No safe alternative read available.") from None
         raise AssistantError("Could not validate the complete task. Nothing was dispatched.") from None

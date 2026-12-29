@@ -143,6 +143,9 @@ pub struct AgentRunOutcome {
 
 #[derive(Clone)]
 pub struct AgentHarness {
+    /// A host can supply a policy-bound planning and dispatch loop. Never fall
+    /// through to the standalone desktop backend when that loop fails.
+    pub hosted: Option<fn(&AgentHarness, &mut TaskRecord, usize) -> Result<(bool, String, usize)>>,
     pub providers: ProviderEngine,
     pub executor: ToolExecutor,
     pub traces: TraceStore,
@@ -165,6 +168,7 @@ impl AgentHarness {
         hub: SteeringHub,
     ) -> Self {
         Self {
+            hosted: None,
             providers,
             executor,
             traces,
@@ -412,6 +416,47 @@ impl AgentHarness {
                 format!("Started ({} · {})", cfg.provider.short_name(), cfg.model), format!("Goal: {}", input.text))
         };
         self.traces.push_event(&run_id, event);
+
+        if let Some(drive) = self.hosted {
+            // Use the same run, attempt, cancellation, live status and teardown as
+            // standalone runs. The host owns observations, disclosure and dispatch.
+            let mut record = TaskRecord::from_utterance(&input);
+            record.id = run_id.clone();
+            let result = match controller::decide(&input, None, Some(&self.executor.apps)) {
+                ControllerDecision::Stop => {
+                    self.hub.request_cancel();
+                    Ok((false, "cancelled".to_owned(), 0))
+                }
+                ControllerDecision::Hold { .. } | ControllerDecision::WaitForSpeech { .. }
+                | ControllerDecision::RequireAuthorization { .. } => {
+                    record.record_verification(VerificationState::Blocked, "");
+                    Ok((false, "blocked".to_owned(), 0))
+                }
+                _ => drive(self, &mut record, cfg.max_steps),
+            };
+            let total_ms = started.elapsed().as_millis() as u64;
+            let (success, summary, turns) = result.as_ref().cloned().unwrap_or_else(|_|
+                (false, "Host disconnected or returned invalid evidence.".to_owned(), 0));
+            let outcome = if self.hub.is_cancelled() { AttemptOutcome::Cancelled }
+                else if success { AttemptOutcome::Completed } else { AttemptOutcome::Blocked };
+            self.traces.finish_attempt(&run_id, attempt_id, outcome, total_ms, Some(summary.clone()));
+            self.traces.update_metrics(&run_id, |m| {
+                m.verification_state = record.verification_state;
+                m.model_calls = turns;
+            });
+            self.traces.finish_run(&run_id, success, &summary);
+            result?;
+            let steps_taken = record.completed_effects.len();
+            let history = vec![SessionTurn { goal: input.text.clone(), summary: summary.clone() }];
+            return Ok(AgentRunOutcome {
+                latest_input: input, run_id, used_provider: turns > 0,
+                provider_turns_in_session: turns, model_signature: cfg.model.clone(),
+                model_label: cfg.model, history, total_history_turns: 1, compacted: None,
+                recent_actions: record.completed_effects.iter().map(|e| e.tool.clone()).collect(),
+                success, summary, steps_taken, cancel_epoch: self.hub.cancel_epoch(),
+                pending_tasks: Vec::new(), task_record: Some(record), total_ms,
+            });
+        }
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!

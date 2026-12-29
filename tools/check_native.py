@@ -41,6 +41,27 @@ def check_execution():
         task.close()
 
 
+def check_agent():
+    from agent_autonomy import Agent, End
+    from agent_policy import Plan
+    from agent_windows import Outcome
+    from agent_workflow import Workflow
+    from types import SimpleNamespace
+    # No runner or provider is allowed to execute during this protocol check.
+    workflow = Workflow((Plan("open", "notepad"), Plan("open", "calculator")))
+    agent = Agent("Prepare Notepad and Calculator", SimpleNamespace(closed=False), 2, 0, local=workflow)
+    try:
+        proposal = agent.advance()
+        for index in range(2):
+            if not isinstance(proposal, Workflow) or proposal.steps != workflow.steps[index:]:
+                raise RuntimeError("Agent lost its pending task")
+            proposal = agent.advance(Outcome("simulated", True))
+        if not isinstance(proposal, End) or not proposal.success or agent.verified != 2:
+            raise RuntimeError("Agent did not finish the simulated task")
+    finally:
+        agent.close()
+
+
 def check_desktop():
     from glide_native import foreground
     worker = Worker("desktop")
@@ -89,7 +110,7 @@ def main():
     args = parser.parse_args()
     if not EXE.is_file():
         parser.error("Build the native Windows helper first.")
-    tests = [("planner", check_planner), ("execution", check_execution), ("UIA", check_desktop),
+    tests = [("planner", check_planner), ("execution", check_execution), ("agent", check_agent), ("UIA", check_desktop),
              ("voice pack", lambda: check_voice(args.model, args.vulkan))]
     if args.mic:
         tests.append(("microphone and mute", check_mic))

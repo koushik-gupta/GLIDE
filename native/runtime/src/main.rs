@@ -1,4 +1,5 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
+mod agent;
 mod desktop;
 mod execution;
 #[allow(dead_code)]
@@ -146,6 +147,9 @@ async fn main() -> Result<()> {
             send(json!({"ids":ids,"site":site}))?;
         }
         return Ok(());
+    }
+    if args.get(1).is_some_and(|x| x == "agent") {
+        return agent::run().await;
     }
     if args.get(1).is_some_and(|x| x == "execution") {
         return execution::run();
