@@ -179,3 +179,44 @@ def test_full_local_debug_timeline(live, pipe, tmp_path):
     result = next(e for e in events if e["event"] == "native_result")
     assert result["elapsed_ms"] == 123 and result["summary"] == "Read the tab" + "." * 8000
     assert events[-1]["dropped"] == 0
+
+
+@pytest.mark.parametrize("text", [
+    "Okay, explain machine learning.", "Give me a real-life example of machine learning.",
+    "Do you know anything about machine learning?", "Please open Notepad.", "Open Notepad.",
+    "Continue explaining.",
+])
+def test_native_followup_preserves_whole_request_only_inside_window(text):
+    from types import SimpleNamespace
+    from voice.handsfree import TurnFilter
+    result = SimpleNamespace(native=True, metrics=None, transcript_raw=text, t_stt_complete_monotonic_ms=1100)
+    assert TurnFilter().accept(result, 0, 1000, autonomous=True) is None
+    turn = TurnFilter().accept(result, 0, 1000, autonomous=True, followup=True)
+    assert turn and turn.text == text and not turn.command
+    for phrase in ("I told him to open Notepad yesterday.", "click", "yes", "don't send it"):
+        result.transcript_raw = phrase
+        assert TurnFilter().accept(result, 0, 1000, autonomous=True, followup=True) is None
+
+
+def test_native_followup_starts_after_playback_and_clears_on_disconnect(live, pipe):
+    from types import SimpleNamespace
+    _, _, replies, spawn = pipe
+    spawn.return_value.poll.return_value = None
+    d = live.d
+    d.autonomous_seconds, d.ambient_ready = 60, True
+    now = glide.clock()
+    args = SimpleNamespace(follow_until=0)
+    replies.put(b'{"op":"end","success":true,"session":true,"summary":"Ready"}')
+    assert d.ambient(Turn("how are you?", now-700, now, ""), live.c, None, now)
+    assert d.future.result(timeout=4) == "Ready"
+    d.speaker = Mock()
+    d.update(-1, live.c)
+    d.refresh_followup(args, live.c, now+20000)
+    assert args.follow_until == 0
+    d.speaker.muted.return_value = False
+    d.refresh_followup(args, live.c, now+21000)
+    assert args.follow_until == now+33000
+    live.c.epoch += 1
+    d.refresh_followup(args, live.c, now+22000)
+    assert args.follow_until == 0
+    spawn.return_value.poll.return_value = 0

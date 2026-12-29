@@ -72,6 +72,9 @@ class DesktopSession:
                 fallback.start()
         self.release()
 
+    def available(self):
+        return self.reuse_until > monotonic() and self.proc.poll() is None
+
     def close_idle(self):
         # Closing the pipe shuts down the idle Rust session without starting a new turn.
         if self.reuse_until and self.proc:
@@ -102,8 +105,7 @@ class DesktopSession:
             exclude = os.getenv("GLIDE_PRIVATE", "")
             self.scope = (cfg, hash(key), exclude, self.seconds, self.limit, bool(self.log))
             prev, self.previous = self.previous, None
-            reuse = (prev is not None and prev.reuse_until > monotonic() and self.scope == prev.scope
-                     and prev.proc.poll() is None)
+            reuse = prev is not None and prev.available() and self.scope == prev.scope
             if prev and not reuse:
                 prev.close_idle()
             self._record("native_start", goal=self.goal, provider=cfg.provider, model=cfg.reasoning,

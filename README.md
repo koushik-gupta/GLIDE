@@ -89,7 +89,7 @@ The `--native` preset uses Rust recognition. The `--assistant` launcher uses Pyt
 
 ## Try it
 
-Close private content before starting. A configured provider may receive screen text, images, user requests and tool outcomes. Try “Hey GLIDE, show me the search field” in a disposable window. Say “pause”, “resume”, or “actually…” followed by a correction while a task is running. Say “stop” to halt further input. Previously dispatched actions cannot be undone by stopping.
+Close private content before starting. A configured provider may receive screen text, images, user requests and tool outcomes. Start with “Hey GLIDE, explain machine learning.” After a successful reply finishes, you have 12 seconds to start a direct follow-up such as “Give me an example” or “Open Notepad” without repeating the wake phrase. After a pause longer than that, a failed task or a session change, say “Hey GLIDE” again. GPT-OSS receives text and accessibility data only. Choose a vision-capable model for tasks that require screenshots. Say “pause”, “resume”, or “actually…” followed by a correction while a task is running. Say “stop” to halt further input. Previously dispatched actions cannot be undone by stopping.
 
 Set `GLIDE_MAX_AGENT_STEPS` to 1–10 planning rounds (default 10) and `--autonomous-timeout` to 10–300 seconds (default 120). Pauses count toward the deadline.
 

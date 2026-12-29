@@ -167,7 +167,9 @@ class TurnFilter:
             # Preserve the entire instruction, including negated constraints.
             raw = result.transcript_raw.strip()
             prefix = NAME.match(raw)
-            if not prefix or second is not None:
+            # Reuse the existing addressee check only during a live reply window.
+            # Its normalized output must never replace the user's actual instructions.
+            if second is not None or (not prefix and not (followup and addressed(raw, True))):
                 self.reason = "not_addressed"
                 return None
             if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
@@ -177,7 +179,7 @@ class TurnFilter:
                     -.72 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .4):
                 self.reason = "confidence"
                 return None
-            text = raw[prefix.end():].strip()
+            text = raw[prefix.end():].strip() if prefix else raw
         elif getattr(result, "native", False):
             if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
                 self.reason = "late"

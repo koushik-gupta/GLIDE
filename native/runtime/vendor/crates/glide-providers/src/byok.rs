@@ -277,6 +277,13 @@ impl WarmByokClient {
         }
         if req.images.is_empty() {
             messages.push(json!({ "role": "user", "content": req.prompt }));
+        } else if req.model.rsplit('/').next().is_some_and(|id| id.starts_with("gpt-oss-")) {
+            // GPT-OSS accepts a text string only, including on warm follow-up turns.
+            // Retain the accessibility context and make the missing visual evidence explicit.
+            messages.push(json!({ "role": "user", "content": format!(
+                "No screenshot is available to this text-only model. Use the supplied text and accessibility data. Do not guess visual targets.\n\n{}",
+                req.prompt
+            ) }));
         } else {
             let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
             for img in &req.images {
@@ -1135,6 +1142,42 @@ mod tests {
         assert!(reqs[1].contains("First turn"));
         assert!(reqs[1].contains("step1"));
         assert!(reqs[1].contains("Second turn"));
+    }
+
+    #[tokio::test]
+    async fn text_only_followup_keeps_history_and_omits_image_parts() {
+        let response = r#"{"choices":[{"message":{"content":"Ready"}}]}"#.to_string();
+        let (base, server) = spawn_mock_http(vec![("application/json", response); 3]).await;
+        let cfg = ByokConfig {
+            openai_api_key: "test".into(),
+            openai_base_url: base,
+            ..Default::default()
+        };
+        let client = WarmByokClient::new();
+        let mut req = TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: "Hello".into(),
+            images: vec![],
+            model: "openai/gpt-oss-120b".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session: true,
+        };
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        req.new_session = false;
+        req.prompt = "Explain this".into();
+        req.images.push(ChatImage { mime_type: "image/jpeg".into(), base64_data: "XYZ".into() });
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        req.model = "vision-model".into();
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        let requests = server.await.unwrap();
+        let body: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], "Hello");
+        assert_eq!(messages[2]["content"], "Ready");
+        assert!(messages[3]["content"].as_str().unwrap().contains("Explain this"));
+        assert!(!requests[1].contains("base64,XYZ"));
+        assert!(requests[2].contains("base64,XYZ"));
     }
 
     #[tokio::test]

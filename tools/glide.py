@@ -267,6 +267,14 @@ class Dialogue:
         return False
 
     def refresh_followup(self, args, control, now):
+        # Native follow-ups belong only to the successful, still-live worker.
+        if self.autonomous_seconds and (
+                not self.native_idle or self.native_idle[0] != self._session(control)
+                or not self.native_idle[1].available() or not control.assistant_active
+                or self.mic_paused or self.voice_offline or not control.client.connected):
+            args.follow_until = 0
+            self.follow_session = None
+            return
         # Start the conversation window when the user can actually respond.
         if not self.follow_session:
             return
@@ -1455,6 +1463,7 @@ class Dialogue:
                     self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
                 if task.reuse_until:
                     self.native_idle = (self.session, task)
+                    self.follow_session = self.session
                 self.session = self.future = self.desktop_session = None
                 self.activity = ""
                 if self.speaker:
@@ -1908,7 +1917,7 @@ def run(args, link=None):
                                  stale=data[0].start < max(control.armed_since, control.voice_since),
                                  command=data[0].command)
                     if handled:
-                        args.follow_until = clock() + 12000
+                        args.follow_until = 0 if dialogue.autonomous_seconds else clock() + 12000
                         key = -1
                         event += 1
                 elif kind == "wake":
