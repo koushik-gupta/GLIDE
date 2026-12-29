@@ -29,6 +29,7 @@ def named(target, text):
 class Workflow:
     steps: tuple
     reviewed: bool = False
+    goal: str = ""
 
     def check(self, limit):
         if not 1 <= len(self.steps) <= min(10, limit):
@@ -55,7 +56,7 @@ class Workflow:
         if replacement in self.steps:
             return None
         updated = self.steps[:index] + (replacement,) + self.steps[index+1:]
-        return Workflow(updated, reviewed=True).check(limit)
+        return Workflow(updated, reviewed=True, goal=self.goal).check(limit)
 
     @property
     def approval(self):

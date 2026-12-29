@@ -32,12 +32,17 @@ def capabilities(text, runner, valid):
     return menu
 
 
-def plan(text, limit, runner):
+def plan(text, limit, runner, *, recovery=None):
     token = agent_requests.current.get()
     def valid():
         return not runner.closed and not (token and token.cancelled)
     try:
         menu = capabilities(text, runner, valid)
+        if recovery:
+            # Recovery can replace only the failed observation, never the actions around it.
+            menu = [entry for entry in menu if entry[2] is None]
+            if not menu:
+                raise Refused("No read capabilities available.")
         if not valid():
             raise Refused("Cancelled.")
         options = [{"id": i, "name": name, "required": fields}
@@ -49,11 +54,16 @@ def plan(text, limit, runner):
                   'or unsupported tasks return {"answer":"..."} with no actions or claims of '
                   "execution. Never omit part of a task. Maximum steps " + str(limit) +
                   ". Available tools " + json.dumps(options, ensure_ascii=False))
+        if recovery:
+            system += (" Replace only the LAST failed read in the history. The surrounding plan is "
+                       "already fixed. Choose ONE different read that satisfies the same requirement. "
+                       "Do not broaden the scope beyond what was requested. If impossible return "
+                       '{"steps":[]}. Prior attempts with outcome codes only: ' + json.dumps(recovery))
         raw = ask(text, system=system, tier="reasoning", response_format={"type":"json_object"})
         data = json.loads(raw, object_pairs_hook=agent_mcp.unique)
         if not valid() or type(data) is not dict:
             raise ValueError()
-        if set(data) == {"answer"} and type(data["answer"]) is str and 0 < len(data["answer"]) <= 4000:
+        if not recovery and set(data) == {"answer"} and type(data["answer"]) is str and 0 < len(data["answer"]) <= 4000:
             return Reply(data["answer"])
         if set(data) != {"steps"} or type(data["steps"]) is not list or not 1 <= len(data["steps"]) <= limit:
             raise ValueError()
@@ -77,8 +87,10 @@ def plan(text, limit, runner):
                 step = (app_plan(op, target, catalog) if TOOLS[op] is APPS else
                         Plan(op, target, **args))
             steps.append(step)
-        return Workflow(tuple(steps), reviewed=True).check(limit)
+        return Workflow(tuple(steps), reviewed=True, goal=text).check(limit)
     except (KeyError, TypeError, ValueError, RecursionError):
+        if recovery:
+            raise AssistantError("No safe alternative read available.") from None
         raise AssistantError("Could not validate the complete task. Nothing was dispatched.") from None
 
 
@@ -97,10 +109,49 @@ def display(value, depth=0):
     return ""
 
 
+def repair(workflow, index, attempts, runner, limit):
+    # Serialize only names and request-derived arguments, never local return values.
+    history = [{"tool": step.target, "arguments": json.loads(step.query), "status": status}
+               for step, status in attempts]
+    candidate = plan(workflow.goal, 1, runner, recovery=history)
+    replacement, = candidate.steps
+    if replacement.tool != "mcp" or any(replacement == step for step, _ in attempts):
+        raise Refused("No different read available.")
+    revised = workflow.steps[:index] + (replacement,) + workflow.steps[index+1:]
+    return Workflow(revised, reviewed=True, goal=workflow.goal).check(limit)
+
+
+def has_evidence(value, depth=0):
+    # Counts and booleans may be metadata alongside the actual collection.
+    if depth > 4 or value is None:
+        return False
+    if isinstance(value, dict):
+        fields = list(value.values())
+        collections = [v for v in fields if isinstance(v, (list, dict))]
+        return any(has_evidence(v, depth+1) for v in (collections or fields))
+    if isinstance(value, list):
+        return any(has_evidence(v, depth+1) for v in value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return type(value) in (int, float, bool)
+
+
 def execute(step, session, valid):
     step.validate()
-    data = session.call(step.target, json.loads(step.query), valid)
+    try:
+        data = session.call(step.target, json.loads(step.query), valid)
+    except ValueError:
+        return Outcome("Local read rejected or invalid.")
+    except OSError:
+        if not valid():
+            return Outcome("Read cancelled.")
+        return Outcome("Local read unavailable.", observation="unavailable")
+    if not valid():
+        return Outcome("Read cancelled.")
+    label = step.target.replace("_", " ")
+    if not has_evidence(data):
+        return Outcome(label + " · No public results.", observation="empty")
     summary = display(data)[:900]
-    if not valid() or excluded(summary):
-        return Outcome("Local result unavailable.")
-    return Outcome(step.target.replace("_"," ") + " · " + (summary or "No public results."), True)
+    if not summary or excluded(summary):
+        return Outcome("Local result hidden.")
+    return Outcome(label + " · " + summary, True, observation="observed")

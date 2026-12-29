@@ -146,6 +146,7 @@ class Outcome:
     message: str
     verified: bool = False
     missing_window: bool = False
+    observation: str = ""
 
 
 def execute(plan, valid):

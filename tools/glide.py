@@ -77,6 +77,9 @@ class Dialogue:
         self.limit = config.steps if config else 10
         self.retry_limit = config.retries if config else 0
         self.recoveries = 0
+        self.repairing = False
+        self.repair_prompt = False
+        self.attempts = ()
         self.workflow = None
         self.index = 0
         self.deadline = 0
@@ -406,6 +409,9 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
+        self.repairing = self.repair_prompt = False
+        self.attempts = ()
+        self.local_results = []
         self.saved_answer = self.saved_steps = self.completed_stream = None
         self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
@@ -469,6 +475,8 @@ class Dialogue:
                 self.text = str(exc) if isinstance(exc, Refused) else "Window unavailable."
                 return
         self.local_results = []
+        self.attempts = ()
+        self.repairing = self.repair_prompt = False
         self.workflow = workflow.check(self.limit)
         self.recoveries = 0
         self.index = 0
@@ -484,6 +492,72 @@ class Dialogue:
         self.expiry = now + (15000 if self.proposal else 1500)
         self.text = (self.proposal + " — Y to confirm or X to cancel."
                      if self.proposal else "Working...")
+
+    def _begin_repair(self, now):
+        import agent_dynamic
+        self.repair_prompt = False
+        self.proposal = ""
+        self.repairing = self.planning = True
+        self.recoveries += 1
+        self.expiry = min(self.deadline, now + 22000)
+        self.activity = self.text = f"Finding an alternative for step {self.index+1}"
+        self.future = self.pool.submit(agent_dynamic.repair, self.workflow, self.index,
+                                       self.attempts, self.runner, self.limit)
+        if self.log:
+            self.log.emit("repair_start", step=self.index+1, attempt=self.recoveries)
+
+    def _recover_read(self, result, now):
+        if (not self.workflow.goal or not self.cloud or self.recoveries >= self.retry_limit
+                or self.pause_after_step or now + 1500 >= self.deadline
+                or self.workflow.steps[self.index].tool != "mcp"
+                or result.observation not in ("empty", "unavailable")):
+            return False
+        self.activity = ""
+        self.task = self.workflow.steps[self.index]
+        self.attempts += ((self.task, result.observation),)
+        self.pending_permission = None
+        if self.review_questions or requires_disclosure_review(self.workflow.goal):
+            self.repair_prompt = True
+            self.expiry = min(self.deadline, now + 15000)
+            self.proposal = f"Retry planning with {self.provider}?"
+            self.text = (result.message + " " + self.proposal +
+                         " Y shares the original request and read status again. X stops.")
+        else:
+            self._begin_repair(now)
+        return True
+
+    def _poll_repair(self, now):
+        if not self.future.done():
+            return
+        future, self.future = self.future, None
+        self.repairing = self.planning = False
+        self.activity = ""
+        try:
+            revised = future.result()
+            if (type(revised) is not Workflow or not revised.reviewed
+                    or revised.goal != self.workflow.goal
+                    or revised.steps[:self.index] != self.workflow.steps[:self.index]
+                    or revised.steps[self.index+1:] != self.workflow.steps[self.index+1:]
+                    or revised.steps[self.index].tool != "mcp"):
+                raise Refused("Invalid replacement.")
+            self.workflow = revised.check(self.limit)
+        except Exception:  # A failed or cancelled planning worker cannot authorize dispatch.
+            self.task = None
+            self._finish_tool(f"Step {self.index+1} had no safe alternative. {self.index} steps verified.")
+            return
+        self.task = revised.steps[self.index]
+        permission = agent_discovery.grant(Workflow((self.task,), reviewed=True))
+        trusted = (permission and permission.is_file()
+                   and all(step.tool == "mcp" for step in revised.steps[self.index+1:]))
+        self.pending_permission = None
+        self.expiry = min(self.deadline, now + (1500 if trusted else 15000))
+        if not trusted:
+            self.proposal = f"Replace {self.attempts[-1][0].label} with {self.task.label}?"
+            self.text = self.proposal + " Y approves once. X stops."
+        else:
+            self.text = "Using a previously approved alternative."
+        if self.log:
+            self.log.emit("repair_ready", step=self.index+1, trusted=bool(trusted))
 
     def _offer_recovery(self, now):
         if self.recoveries >= self.retry_limit:
@@ -504,6 +578,8 @@ class Dialogue:
         return True
 
     def _finish_tool(self, message):
+        self.repairing = self.repair_prompt = False
+        self.attempts = ()
         self.pause_after_step = False
         private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace", "project", "revision")
         if self.workflow and any(step.tool == "mcp" for step in self.workflow.steps):
@@ -530,6 +606,12 @@ class Dialogue:
             if completed:
                 self.text += f" {completed} earlier steps verified."
             return self.text
+        if self.repairing:
+            return self._poll_repair(now)
+        if self.repair_prompt:
+            if key in (89, 121):
+                self._begin_repair(now)
+            return
         total = len(self.workflow.steps)
         if self.running:
             if isinstance(self.runner, Runner) and self.runner.progress:
@@ -546,13 +628,15 @@ class Dialogue:
             if verified and self.index+1 < total and self.workflow.steps[self.index].tool == "mcp":
                 self.local_results.append(message[:200])
             self.last_task_status = (session, now+120000, self.index+int(verified), total)
+            if not verified and type(result) is Outcome and self._recover_read(result, now):
+                return
             if (not verified and type(result) is Outcome and result.missing_window is True
                     and self._offer_recovery(now)):
                 return
             if self.pause_after_step and verified and self.index + 1 < total:
                 # Only a verified prefix may be skipped. Never replay an uncertain step.
                 remaining = self.workflow.steps[self.index+1:]
-                self.saved_steps = (session, now+120000, Workflow(remaining, reviewed=self.workflow.reviewed))
+                self.saved_steps = (session, now+120000, Workflow(remaining, reviewed=self.workflow.reviewed, goal=self.workflow.goal))
                 self._finish_tool("Paused. Say resume task to continue.")
                 return
             if total == 1:
