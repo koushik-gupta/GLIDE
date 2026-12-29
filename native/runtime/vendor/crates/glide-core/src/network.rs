@@ -175,6 +175,13 @@ pub fn diagnose_provider_error(
         );
     }
 
+    if ["no longer available", "is not found for api version"].iter().any(|e| low.contains(e)) {
+        return (
+            FailureDiagnosis::InvalidModel,
+            format!("{provider_name} no longer offers {model_label}. Choose another model in Settings."),
+        );
+    }
+
     if [
         "model not found",
         "unknown model",
@@ -240,6 +247,12 @@ pub fn diagnose_provider_error(
                     "{model_label} timed out (internet is healthy at {rtt_ms}ms). Retry or switch models in Settings."
                 ),
             ),
+            NetworkStatus::Healthy { .. } if low.contains("503") => (
+                FailureDiagnosis::TransportError,
+                format!(
+                    "{provider_name} is overloaded right now. Retry in a moment or choose another model in Settings."
+                ),
+            ),
             NetworkStatus::Healthy { rtt_ms } => (
                 FailureDiagnosis::TransportError,
                 format!(
@@ -258,6 +271,16 @@ pub fn diagnose_provider_error(
         };
     }
 
+    // "HTTP 403 Forbidden: reason": the provider's own words say what to fix.
+    let reason = raw.split_once("HTTP ").and_then(|(_, r)| r.split_once(": ")).map(|(_, r)| r.trim());
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        let short: String = reason.chars().take(200).collect();
+        return (
+            FailureDiagnosis::InvalidModel,
+            format!("{model_label} unavailable. {provider_name} says: {short}"),
+        );
+    }
+
     (
         FailureDiagnosis::InvalidModel,
         format!("{model_label} unavailable. Choose a working model in Settings."),
@@ -266,7 +289,9 @@ pub fn diagnose_provider_error(
 
 pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
-    let label = if [
+    let label = if lower.contains("daily limit") {
+        "daily limit reached"
+    } else if [
         "quota reached",
         "quota exceeded",
         "quota exhausted",
@@ -644,6 +669,32 @@ mod tests {
         );
         assert_eq!(kind, FailureDiagnosis::AuthRequired);
         assert!(msg.contains("Settings"), "{msg}");
+
+        // A retired model and other refusals say what the provider answered
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 404 Not Found: This model models/gemini-2.5-flash is no longer available to new users.",
+            "2.5 flash",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::InvalidModel);
+        assert_eq!(msg, "Gemini no longer offers 2.5 flash. Choose another model in Settings.");
+        let (_, msg) = diagnose_provider_error(
+            "HTTP 403 Forbidden: Your project has been denied access.",
+            "Gemini Helium",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(msg, "Gemini Helium unavailable. Gemini says: Your project has been denied access.");
+
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 503 Service Unavailable: UNAVAILABLE: This model is currently experiencing high demand.",
+            "Gemini Helium",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::TransportError);
+        assert!(msg.starts_with("Gemini is overloaded right now."), "{msg}");
 
         // Gateway 503 with custom wording still diagnoses as transport/offline
         let (kind, _) = diagnose_provider_error(

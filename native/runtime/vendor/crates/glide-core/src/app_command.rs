@@ -1,4 +1,4 @@
-//! Spoken or typed commands that control GLIDE itself, in English and Indonesian.
+//! Spoken or typed commands that control GLIDE itself, in English, Indonesian and Romanian.
 //!
 //! Only an utterance made up entirely of known commands and polite filler matches, so "stop
 //! listening to music" and "hide the notch and open YouTube" still go to the model.
@@ -82,6 +82,18 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
         &["glide", "glide", "your window", "your settings", "the app window", "glide settings"], "");
     add(OpenWindow, &["buka", "tampilkan"],
         &["glide", "glide", "aplikasi glide", "jendela glide", "jendela aplikasi", "pengaturan glide"], "");
+
+    // Romanian, without diacritics. "notch-ul" arrives here as "notch ul".
+    let notch_ro: Vec<String> = ["notch", "noch", "nutch"].iter()
+        .flat_map(|n| ["", "ul", " ul", " ul asta"].map(|s| format!("{n}{s}"))).collect();
+    let notch_ro: Vec<&str> = notch_ro.iter().map(String::as_str).collect();
+    add(StopListening, &["nu mai", "nu ma mai"], &["asculta"], "");
+    add(StopListening, &["opreste", "opreste te din"], &["ascultarea", "ascultat"], "");
+    add(StopListening, &["opreste", "inchide", "dezactiveaza"], &["microfonul", "microfon", "modul vocal"], "");
+    add(HideNotch, &["ascunde", "inchide"], &notch_ro, "");
+    add(ShowNotch, &["arata", "arata mi", "afiseaza"], &notch_ro, "");
+    add(OpenWindow, &["deschide", "arata"],
+        &["glide", "glide", "aplicatia glide", "fereastra glide", "setarile glide"], "");
     out
 });
 
@@ -93,12 +105,14 @@ const LEADING: &[&str] = &[
     "oke", "eh", "tolong", "ayo", "coba", "dan", "lalu", "terus", "kemudian", "sekalian", "sekarang",
     "bisa", "bisakah", "kamu", "bisa kamu", "bisakah kamu", "kamu bisa", "saya mau kamu", "aku mau kamu",
     "minta aplikasinya", "suruh aplikasinya", "minta aplikasi", "suruh aplikasi",
+    "te rog", "va rog", "poti sa", "hai", "si", "apoi", "acum",
 ];
 const TRAILING: &[&str] = &[
     "please", "now", "right now", "for now", "for me", "for a while", "for a bit", "anymore",
     "any more", "again", "too", "as well", "thanks", "thank you", "ok", "okay", "oke",
     "dong", "deh", "ya", "dulu", "sekarang", "lagi", "sebentar", "saja", "aja", "juga", "tolong",
     "makasih", "terima kasih",
+    "te rog", "va rog", "acum", "un pic", "putin", "din nou", "mersi", "multumesc",
 ];
 
 struct Scan {
@@ -118,7 +132,7 @@ fn longest<'a>(text: &str, entries: impl Iterator<Item = &'a str>) -> Option<usi
 }
 
 fn scan(raw: &str) -> Scan {
-    let text = raw.to_lowercase().replace(['\'', '’'], "");
+    let text = crate::romanian::fold(raw).replace(['\'', '’'], "");
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut rest = words.join(" ");
     let mut commands = Vec::new();
@@ -199,6 +213,12 @@ mod tests {
             ("Berhenti dengerin dan sembunyikan note", vec![StopListening, HideNotch]),
             ("Munculkan notnya lagi.", vec![ShowNotch]),
             ("Buka jendela aplikasi.", vec![OpenWindow]),
+            ("Nu mai asculta.", vec![StopListening]),
+            ("Te rog oprește microfonul", vec![StopListening]),
+            ("Ascunde notch-ul, te rog.", vec![HideNotch]),
+            ("Nu mai asculta și ascunde notch-ul", vec![StopListening, HideNotch]),
+            ("Arată notch-ul din nou", vec![ShowNotch]),
+            ("Deschide GLIDE", vec![OpenWindow]),
         ] {
             assert_eq!(parse(text), Some(want), "{text}");
             assert!(may_become(text), "{text}");
@@ -225,6 +245,10 @@ mod tests {
             "Stop listening and hide the notes",
             "Hide the taskbar",
             "Tutup note",
+            "Nu mai asculta muzica",
+            "Oprește",
+            "Ascunde bara de activități",
+            "Ascunde notch-ul și deschide YouTube",
             "Open settings",
             "Hide the notch and open YouTube",
             "Stop listening and",
@@ -239,7 +263,8 @@ mod tests {
             assert!(may_become(text), "{text}");
         }
         for text in ["", "Open YouTube", "Open calculator", "Close the tab", "Scroll down", "Show me the weather",
-            "Stop listening to music", "Hide the notch and open YouTube", "Buka YouTube", "Can you find"] {
+            "Stop listening to music", "Hide the notch and open YouTube", "Buka YouTube", "Can you find",
+            "Deschide YouTube", "Oprește muzica", "Arată-mi vremea"] {
             assert!(!may_become(text), "{text}");
         }
     }

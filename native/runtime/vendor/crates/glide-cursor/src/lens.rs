@@ -13,6 +13,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "lens/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "lens/linux.rs"]
+mod platform;
 
 use platform::{resolve_root_hwnd_at, window_rect_of};
 

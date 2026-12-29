@@ -121,6 +121,9 @@ fn run_overlay_loop(
     let mut motion: Option<Motion> = None;
     let mut visible = false;
     let mut next_frame = Instant::now();
+    // Retain the agent's own position across fades, independently of the OS cursor.
+    #[cfg(target_os = "linux")]
+    let mut position = None;
     let mut pending = None;
     'worker: loop {
         pump_messages();
@@ -137,8 +140,10 @@ fn run_overlay_loop(
                         CursorCmd::GlideTo { x, y, duration_ms, label, ripple } => {
                             let now = Instant::now();
                             let to = (x as f32, y as f32);
-                            let from = motion.as_ref().map(|m| m.sample(now).0)
-                                .unwrap_or((to.0 - 76., to.1 + 40.));
+                            let from = motion.as_ref().map(|m| m.sample(now).0);
+                            #[cfg(target_os = "linux")]
+                            let from = from.or(position);
+                            let from = from.unwrap_or((to.0 - 76., to.1 + 40.));
                             motion = Some(Motion { start: now, from, to,
                                 duration: duration_ms.clamp(85, 340) as f32,
                                 label, ripple, tracking: false });
@@ -156,6 +161,10 @@ fn run_overlay_loop(
         if let Some(m) = &mut motion {
             if now < next_frame { continue; }
             let (pos, pulse, alpha) = m.sample(now);
+            #[cfg(target_os = "linux")]
+            {
+                position = Some(pos);
+            }
             if let Some(target) = pending.take() {
                 m.from = pos;
                 m.to = target;

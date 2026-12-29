@@ -11,6 +11,9 @@ pub struct PlannedStep {
 
 #[derive(Debug, Clone)]
 pub enum AgentDecision {
+    /// Ambient speech. No assistant message, action, or history entry.
+    #[cfg(target_os = "linux")]
+    Ignore,
     Steps {
         thought: Option<String>,
         steps: Vec<PlannedStep>,
@@ -178,6 +181,8 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
 
 fn is_placeholder_decision(dec: &AgentDecision) -> bool {
     match dec {
+        #[cfg(target_os = "linux")]
+        AgentDecision::Ignore => false,
         AgentDecision::Done { summary, .. } => matches!(summary.trim(), "" | "." | ".." | "..." | "…" | "<verified summary>"),
         AgentDecision::Steps { steps, .. } => steps.is_empty(),
     }
@@ -204,6 +209,10 @@ fn is_quiet(value: &Value) -> bool {
 
 fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
     let obj = val.as_object()?;
+    #[cfg(target_os = "linux")]
+    if obj.len() == 1 && obj.get("ignore").and_then(Value::as_bool) == Some(true) {
+        return Some(AgentDecision::Ignore);
+    }
     let thought = obj
         .get("thought")
         .or_else(|| obj.get("plan"))
@@ -450,4 +459,11 @@ mod tests {
         assert!(matches!(extract_decision(r#"{"steps":[],"done":"Hi"}"#), Ok(AgentDecision::Done { .. })));
         assert!(extract_decision(r#"{"steps":[{"args":{}}]}"#).is_err());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ignored_speech_has_no_reply_payload() {
+    assert!(matches!(extract_decision(r#"{"ignore":true}"#), Ok(AgentDecision::Ignore)));
+    assert!(extract_decision(r#"{"ignore":false}"#).is_err());
 }

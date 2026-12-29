@@ -531,6 +531,19 @@ impl UiSnapshot {
             {
                 return Some(n);
             }
+            // Windows 11 File Explorer exposes filenames inside `edit "Name" val="TargetFolder"`
+            // cells rather than `node.name` — resolve exact filename matches cleanly!
+            if self.window.process_name.eq_ignore_ascii_case("explorer.exe") {
+                if let Some(n) = self.nodes.iter().find(|n| {
+                    n.role == "edit"
+                        && n.name.eq_ignore_ascii_case("Name")
+                        && n.value
+                            .as_deref()
+                            .is_some_and(|v| v.trim().to_ascii_lowercase() == q)
+                }) {
+                    return Some(n);
+                }
+            }
             // A stale ID means the window changed, and "1" is part of many names. Guessing in
             // either case can click something in the wrong app.
             if id.is_some_and(|id| !id.trim().is_empty()) || q.chars().count() < 3 {
@@ -659,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_renders_browser_tabs_and_hides_own_glide_window() {
+    fn prompt_renders_browser_tabs_and_hides_own_bua_dive_window() {
         let snap = UiSnapshot {
             window: WindowInfo {
                 hwnd: 10,
@@ -822,5 +835,57 @@ mod tests {
         let blocked = excluded.to_compact_prompt(20);
         assert!(blocked.contains("EXCLUDED PRIVACY APP"));
         assert!(!blocked.contains("Confirm Save"));
+    }
+
+    #[test]
+    fn find_node_resolves_explorer_name_cell_values_without_touching_browser_edits() {
+        let explorer = UiSnapshot {
+            window: WindowInfo {
+                hwnd: 10,
+                title: "glide-drag-demo - File Explorer".into(),
+                process_name: "explorer.exe".into(),
+                ..Default::default()
+            },
+            nodes: vec![
+                UiNode {
+                    id: "e41".into(),
+                    role: "edit".into(),
+                    name: "Name".into(),
+                    value: Some("TargetFolder".into()),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: "e46".into(),
+                    role: "edit".into(),
+                    name: "Name".into(),
+                    value: Some("alpha.txt".into()),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(explorer.find_node(None, Some("TargetFolder")).map(|n| n.id.as_str()), Some("e41"));
+        assert_eq!(explorer.find_node(None, Some("alpha.txt")).map(|n| n.id.as_str()), Some("e46"));
+
+        let browser = UiSnapshot {
+            window: WindowInfo {
+                hwnd: 20,
+                title: "Search - Dia".into(),
+                process_name: "Dia.exe".into(),
+                ..Default::default()
+            },
+            nodes: vec![UiNode {
+                id: "e5".into(),
+                role: "edit".into(),
+                name: "Search".into(),
+                value: Some("TargetFolder".into()),
+                is_enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(browser.find_node(None, Some("TargetFolder")).is_none());
     }
 }

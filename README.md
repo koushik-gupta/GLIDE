@@ -85,7 +85,7 @@ $engine = ".\build-windows\bin\Release\gestureflow_core.exe"
 & $py tools/glide.py --enable-cursor --native --liquid --engine $engine
 ~~~
 
-The `--native` preset uses Rust recognition. The `--assistant` launcher uses Python recognition by default. Both use the same Rust agent. `--autonomous` remains an alias. A compatible vision model is required for tasks involving screenshots.
+The `--native` preset uses Rust recognition. The `--assistant` launcher uses Python recognition by default. Both use the same v5 Rust agent with live accessibility updates and streaming tool execution. A successful task can supply context to a follow-up for up to 110 seconds. Say “stop” to end the session. See [native setup](native/runtime/README.md) for optional local vision and stdio MCP. `--autonomous` remains an alias. A compatible vision model is required for tasks involving screenshots.
 
 ## Try it
 

@@ -112,3 +112,36 @@ def test_only_addressed_whole_goals_reach_autonomous_mode(instruction, native):
     result.transcript_raw = "Hey Glide, " + instruction
     turn = TurnFilter().accept(result, 0, 1000, autonomous=True)
     assert turn.text == instruction and not turn.command
+
+
+def test_follow_up_reuses_only_a_successful_live_native_session(live, pipe):
+    _, packets, replies, spawn = pipe
+    proc = spawn.return_value
+    proc.poll.return_value = None
+    d = live.d
+    d.autonomous_seconds, d.ambient_ready = 60, True
+
+    for goal in ("Compare these items", "Show the cheaper one"):
+        now = glide.clock()
+        replies.put(b'{"op":"end","success":true,"session":true,"summary":"Done"}')
+        assert d.ambient(Turn(goal, now-700, now, ""), live.c, None, now)
+        assert d.future.result(timeout=4) == "Done"
+        d.update(-1, live.c)
+        assert d.native_idle and not d.desktop_session
+
+    spawn.assert_called_once()
+    assert packets[-1] == {"op": "goal", "goal": "Show the cheaper one"}
+    proc.poll.return_value = 0
+    live.c.epoch += 1
+    d.update(-1, live.c)
+    proc.stdin.close.assert_called_once()
+    assert not d.native_idle
+
+
+def test_failed_goal_cannot_retain_session(pipe):
+    _, _, replies, spawn = pipe
+    replies.put(b'{"op":"end","success":false,"session":true}')
+    session = DesktopSession("goal", 2, 30, lambda: True, Mock())
+    session.run()
+    assert not session.reuse_until
+    spawn.return_value.stdin.close.assert_called_once()

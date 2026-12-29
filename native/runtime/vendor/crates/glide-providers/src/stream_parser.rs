@@ -13,6 +13,19 @@ pub struct StreamedAction {
     pub is_consequential: bool,
 }
 
+impl StreamedAction {
+    /// Syntax only. The caller must separately authorize gameplay and recheck
+    /// the live foreground window, intent and cancellation for every press.
+    pub fn is_game_direction(&self) -> bool {
+        self.step.tool == "hotkey"
+            && self.step.args.as_object().is_some_and(|args| {
+                args.len() == 1 && args.get("keys").and_then(Value::as_str).is_some_and(|key| {
+                    ["left", "right", "up"].iter().any(|k| key.eq_ignore_ascii_case(k))
+                })
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamParseEvent {
     Thought(String),
@@ -36,6 +49,7 @@ enum StreamMode {
 /// Enforces bounded buffer size, tool allowlist, required-arg validation, monotonic sequence
 /// numbers, and rejects conflicting sequences or trailing prose after a terminal action.
 pub struct StreamingActionParser {
+    cli_step: Option<ObjectScan>,
     buffer: String,
     mode: StreamMode,
     scan_pos: usize,
@@ -56,6 +70,7 @@ impl Default for StreamingActionParser {
 impl StreamingActionParser {
     pub fn new() -> Self {
         Self {
+            cli_step: None,
             buffer: String::new(),
             mode: StreamMode::Undecided,
             scan_pos: 0,
@@ -66,6 +81,12 @@ impl StreamingActionParser {
             thought_emitted: false,
             failed: false,
         }
+    }
+
+    /// CLI early execution accepts only a top-level steps array. Other replies
+    /// are still handled by the normal buffered decision parser.
+    pub fn steps_first() -> Self {
+        Self { cli_step: Some(ObjectScan::default()), thought_emitted: true, ..Self::new() }
     }
 
     pub fn has_failed(&self) -> bool {
@@ -90,14 +111,31 @@ impl StreamingActionParser {
             }
             return Vec::new();
         }
-        if self.buffer.len() + chunk.len() > MAX_STREAM_RECORD_BYTES * 4 {
+        if self.buffer.len() - self.scan_pos + chunk.len() > MAX_STREAM_RECORD_BYTES * 4 {
             self.failed = true;
             return vec![StreamParseEvent::Rejected {
                 reason: "stream buffer exceeded safety size limit".into(),
             }];
         }
         self.buffer.push_str(chunk);
-        self.drain_available(false)
+        let out = self.drain_available(false);
+        self.compact_consumed();
+        out
+    }
+
+    /// Drop the consumed prefix so the size cap bounds in-flight bytes,
+    /// not the cumulative stream. Thought extraction reads from the buffer
+    /// start, so only compact once it has been emitted (or in JsonLines
+    /// mode, where no envelope thought is pending).
+    fn compact_consumed(&mut self) {
+        if self.scan_pos == 0 {
+            return;
+        }
+        if !self.thought_emitted && self.mode != StreamMode::JsonLines {
+            return;
+        }
+        self.buffer.drain(..self.scan_pos);
+        self.scan_pos = 0;
     }
 
     /// Flushes any final buffered line/object when the provider stream finishes cleanly.
@@ -133,6 +171,18 @@ impl StreamingActionParser {
 
     fn detect_mode(&mut self) {
         if !matches!(self.mode, StreamMode::Undecided) {
+            return;
+        }
+        if self.cli_step.is_some() {
+            // Never scan prose, a quoted example or a thought for tool names.
+            let Some(rest) = self.buffer.trim_start().strip_prefix('{')
+                .and_then(|s| s.trim_start().strip_prefix("\"steps\""))
+                .and_then(|s| s.trim_start().strip_prefix(':'))
+                .and_then(|s| s.trim_start().strip_prefix('['))
+            else { return };
+            self.scan_pos = self.buffer.len() - rest.len();
+            self.in_steps_array = true;
+            self.mode = StreamMode::EnvelopeSteps;
             return;
         }
         let rest = &self.buffer[self.scan_pos..];
@@ -277,13 +327,24 @@ impl StreamingActionParser {
         loop {
             let rest = &self.buffer[self.scan_pos..];
             let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n', ',']);
-            self.scan_pos += rest.len() - trimmed.len();
-            let rest = &self.buffer[self.scan_pos..];
+            if self.cli_step.is_some() {
+                if trimmed.is_empty() || trimmed.starts_with(']') {
+                    return;
+                }
+                let separators = &rest[..rest.len() - trimmed.len()];
+                if separators.matches(',').count() != usize::from(self.last_seq != 0) {
+                    self.failed = true;
+                    return;
+                }
+            }
+            // Keep the separator until the whole step is available.
+            let start = self.scan_pos + rest.len() - trimmed.len();
+            let rest = &self.buffer[start..];
             if rest.is_empty() {
                 break;
             }
             if rest.starts_with(']') {
-                self.scan_pos += 1;
+                self.scan_pos = start + 1;
                 break;
             }
             if !rest.starts_with('{') {
@@ -293,7 +354,19 @@ impl StreamingActionParser {
                 });
                 break;
             }
-            let Some(end) = find_complete_json_object(rest) else {
+            // CLI deltas often split even a single key over several chunks.
+            // Scan only new bytes, and emit the object before the next comma.
+            let end = match self.cli_step.as_mut() {
+                Some(scan) => scan.advance(rest),
+                None => find_complete_json_object(rest),
+            };
+            let Some(end) = end else {
+                if self.cli_step.is_some() && rest.len() > MAX_STREAM_RECORD_BYTES {
+                    self.failed = true;
+                    out.push(StreamParseEvent::Rejected {
+                        reason: "streamed step exceeded max record size".into(),
+                    });
+                }
                 // Incomplete step still streaming; buffer until its closing '}' arrives!
                 break;
             };
@@ -305,7 +378,7 @@ impl StreamingActionParser {
                 });
                 break;
             }
-            self.scan_pos += end + 1;
+            self.scan_pos = start + end + 1;
             self.parse_record(&slice, out);
             if self.failed || self.terminal_seen {
                 break;
@@ -331,6 +404,25 @@ impl StreamingActionParser {
             });
             return;
         };
+        if let Some(scan) = &mut self.cli_step {
+            // serde_json::Value keeps the last duplicate field. Do not act on
+            // an ambiguous tool or key. Only args may contain an object here.
+            let fields = std::mem::take(scan).fields;
+            let args = obj.get("args").and_then(Value::as_object);
+            // A plain screenshot needs no arguments. The buffered parser also
+            // defaults an omitted arguments field to an empty object.
+            let plain_shot = val["tool"] == "screenshot" && !obj.contains_key("args");
+            if !val["tool"].is_string()
+                || (args.is_none() && !plain_shot)
+                || fields != obj.len() + args.map_or(0, Map::len)
+                || obj.keys().any(|k| !matches!(k.as_str(), "tool" | "args" | "seq"))
+                || obj.get("seq").is_some_and(|v| v.as_u64() != Some(self.next_implicit_seq))
+            {
+                self.failed = true;
+                out.push(StreamParseEvent::Rejected { reason: "Expected the next complete tool step".into() });
+                return;
+            }
+        }
 
         // Optional thought/plan-only JSONL header record (e.g. `{"thought":"..."}`)
         let has_action_key = obj.contains_key("op")
@@ -613,46 +705,66 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// Whole labels of controls that send, publish, buy or delete.
+const CONSEQUENTIAL_LABELS: &[&str] = &[
+    "send", "post", "publish", "comment", "submit order", "buy now", "place order", "place your order",
+    "pay", "delete", "delete permanently", "remove",
+    // Polish
+    "wyślij", "opublikuj", "skomentuj", "kup", "kupuję i płacę", "zamawiam", "złóż zamówienie", "zapłać",
+    "usuń", "skasuj",
+    // Romanian, without diacritics
+    "trimite", "trimiteti", "expediaza", "publica", "publicati", "posteaza", "postati", "comenteaza", "distribuie acum",
+    "cumpara", "cumparati", "plateste", "platiti", "comanda", "comanda acum", "trimite comanda", "plaseaza comanda",
+    "plasati comanda", "finalizeaza comanda", "finalizati comanda", "confirma comanda", "confirma plata",
+    "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati",
+];
+
+/// The same for labels that go on: "Send message", "Kup teraz".
+const CONSEQUENTIAL_PREFIXES: &[&str] = &[
+    "send ", "delete ", "buy ", "pay ",
+    // Polish
+    "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ",
+    // Romanian, without diacritics
+    "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
+    "sterge ", "stergeti ", "elimina ", "eliminati ",
+];
+
+/// Whether a control with this label sends, publishes, buys or deletes something.
+pub fn is_consequential_label(label: &str) -> bool {
+    // Romanian labels appear with and without diacritics. Other languages keep theirs.
+    let low = glide_core::romanian::fold(label);
+    // "Delete…" and "🗑 Delete"
+    let low = low.trim_matches(|c: char| !c.is_alphanumeric());
+    // These reorder shapes in drawing apps.
+    if ["send to back", "send backward", "trimite in spate", "trimite mai in spate", "trimite in plan"]
+        .iter()
+        .any(|p| low.starts_with(p))
+    {
+        return false;
+    }
+    CONSEQUENTIAL_LABELS.contains(&low) || CONSEQUENTIAL_PREFIXES.iter().any(|p| low.starts_with(p))
+}
+
+/// Whether Enter in a text box with this label sends a message or comment.
+pub fn is_message_field(label: &str) -> bool {
+    let low = glide_core::romanian::fold(label);
+    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun"]
+        .iter().any(|w| low.contains(w))
+        && !["search", "szukaj", "cauta"].iter().any(|w| low.contains(w))
+}
+
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
 /// requires explicit authorization and NEVER auto-retries them!
 pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     match tool {
-        "click" => {
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            matches!(
-                name.as_str(),
-                "send"
-                    | "post"
-                    | "publish"
-                    | "comment"
-                    | "submit order"
-                    | "buy now"
-                    | "place order"
-                    | "pay"
-                    | "delete"
-                    | "delete permanently"
-                    | "remove"
-            ) || name.starts_with("send ")
-                || name.starts_with("delete ")
-                || name.starts_with("buy ")
-        }
+        "click" => args.get("name").and_then(|v| v.as_str()).is_some_and(is_consequential_label),
         "type_text" => {
             // Pressing Enter inside a message/comment composer transmits immediately
             let enter = args
                 .get("press_enter")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            enter && (name.contains("message") || name.contains("comment") || name.contains("reply"))
+            enter && args.get("name").and_then(|v| v.as_str()).is_some_and(is_message_field)
         }
         "hotkey" => {
             let keys = args
@@ -669,40 +781,44 @@ pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     }
 }
 
-fn find_complete_json_object(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if esc {
-            esc = false;
-            continue;
+#[derive(Default)]
+struct ObjectScan {
+    offset: usize,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    fields: usize,
+}
+
+impl ObjectScan {
+    fn advance(&mut self, s: &str) -> Option<usize> {
+        if !s.starts_with('{') {
+            return None;
         }
-        if in_str {
-            if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+        for &byte in &s.as_bytes()[self.offset..] {
+            self.offset += 1;
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                _ if self.quoted => {}
+                b':' if self.depth <= 2 => self.fields += 1,
+                b'{' => self.depth += 1,
+                b'}' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return Some(self.offset - 1);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        None
     }
-    None
+}
+
+fn find_complete_json_object(s: &str) -> Option<usize> {
+    ObjectScan::default().advance(s)
 }
 
 fn extract_thought_field(raw: &str) -> Option<String> {
@@ -719,6 +835,106 @@ fn extract_thought_field(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_repeated_keys_and_frame_keep_their_order_at_every_split() {
+        let steps = [
+            r#"{"tool":"hotkey","args":{"keys":"left"}}"#,
+            r#"{"tool":"hotkey","args":{"keys":"left"}}"#,
+            r#"{"args":{"keys":"Up"},"seq":3,"tool":"hotkey"}"#,
+            r#"{"tool":"hotkey","args":{"keys":"right"}}"#,
+            r#"{"tool":"screenshot"}"#,
+        ];
+        let prefix = r#"{"steps":["#;
+        let batch = format!("{}{}]}}", prefix, steps.join(","));
+        for split in 0..=batch.len() {
+            let mut parser = StreamingActionParser::steps_first();
+            let mut events = parser.push_chunk(&batch[..split]);
+            let mut limit = prefix.len();
+            let completed = steps.iter().take_while(|step| {
+                limit += step.len() + 1;
+                limit - 1 <= split
+            }).count();
+            assert_eq!(events.len(), completed, "delayed or premature dispatch at byte {split}");
+            events.extend(parser.push_chunk(&batch[split..]));
+            assert!(parser.finish().is_empty());
+            assert!(!parser.has_failed());
+            assert_eq!(events.len(), steps.len());
+            for (i, event) in events.iter().enumerate() {
+                let StreamParseEvent::Action(action) = event else { panic!("{event:?}") };
+                assert_eq!(action.seq, i as u64 + 1);
+                assert_eq!(action.is_game_direction(), i < 4);
+                if i < 4 {
+                    assert_eq!(action.step.args["keys"], ["left", "left", "Up", "right"][i]);
+                } else {
+                    assert_eq!(action.step.tool, "screenshot");
+                    assert_eq!(action.step.args, serde_json::json!({}));
+                }
+                assert!(!is_reversible_early_stream_tool(&action.step.tool, &action.step.args));
+            }
+        }
+    }
+
+    #[test]
+    fn cli_directions_exclude_shortcuts_drop_typing_holds_and_target_overrides() {
+        for args in [
+            r#"{"keys":"down"}"#, r#"{"keys":"space"}"#, r#"{"keys":"enter"}"#,
+            r#"{"keys":"z"}"#, r#"{"keys":"alt+left"}"#, r#"{"keys":"left,right"}"#,
+            r#"{"keys":"right","x":1,"y":2}"#, r#"{"keys":"up","repeat":3}"#,
+            r#"{"combo":"up"}"#, r#"{"keys":["left"]}"#,
+        ] {
+            let mut parser = StreamingActionParser::steps_first();
+            let wire = format!(r#"{{"steps":[{{"tool":"hotkey","args":{args}}}]}}"#);
+            assert!(!parser.push_chunk(&wire).iter().any(|e| {
+                matches!(e, StreamParseEvent::Action(action) if action.is_game_direction())
+            }), "{args}");
+        }
+    }
+
+    #[test]
+    fn cli_fragmented_nested_values_do_not_hide_or_invent_directions() {
+        let batch = r#"{"steps":[{"tool":"screenshot","args":{"region":[1,2,3,4],"note":"a \"}: { \\","extra":{"n":1}}},{"tool":"hotkey","args":{"keys":"left"}}]}"#;
+        let mut parser = StreamingActionParser::steps_first();
+        let records = batch.chars().flat_map(|ch| parser.push_chunk(&ch.to_string())).collect::<Vec<_>>();
+        assert!(matches!(records.as_slice(), [StreamParseEvent::Action(frame), StreamParseEvent::Action(key)]
+            if frame.step.tool == "screenshot" && !frame.is_game_direction() && key.is_game_direction()));
+    }
+
+    #[test]
+    fn cli_dispatches_only_complete_steps_across_arbitrary_chunk_boundaries() {
+        let mut parser = StreamingActionParser::steps_first();
+        let json = r#" { "steps" : [ {"tool":"list_apps","args":{}}, {"tool":"list_windows","args":{}} ] }"#;
+        let mut seen = Vec::new();
+        for (i, ch) in json.char_indices() {
+            for event in parser.push_chunk(&ch.to_string()) {
+                let StreamParseEvent::Action(action) = event else { panic!("{event:?}") };
+                assert!(json[..=i].ends_with("}}"));
+                seen.push(action.seq);
+            }
+        }
+        assert_eq!(seen, [1, 2]);
+        assert!(!parser.has_failed());
+    }
+
+    #[test]
+    fn cli_never_dispatches_from_a_thought_example_or_sparse_plan() {
+        for response in [
+            r#"{"thought":"plan","steps":[{"tool":"list_apps","args":{}}]}"#,
+            r#"Example: {"steps":[{"tool":"list_apps","args":{}}]}"#,
+            r#"{"nested":{"steps":[{"tool":"list_apps","args":{}}]}}"#,
+            r#"{"steps":[{"seq":2,"tool":"list_apps","args":{}}]}"#,
+            r#"{"steps":[,{"tool":"list_apps","args":{}}]}"#,
+            r#"{"steps":[{"tool":"list_apps","thought":"example","args":{}}]}"#,
+            r#"{"steps":[{"tool":"screenshot","tool":"hotkey","args":{"keys":"left"}}]}"#,
+            r#"{"steps":[{"tool":"hotkey","args":{"keys":"enter","keys":"left"}}]}"#,
+            r#"{"steps":[{"tool":"hotkey","args":{"keys":"left"},"args":{"keys":"up"}}]}"#,
+            r#"{"steps":[{"tool":"list_apps","args":{}"#,
+        ] {
+            let mut parser = StreamingActionParser::steps_first();
+            let records = parser.push_chunk(response);
+            assert!(!records.iter().any(|e| matches!(e, StreamParseEvent::Action(_))));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -811,6 +1027,39 @@ mod tests {
     }
 
     #[test]
+    fn labels_are_matched_in_any_case_and_with_decoration() {
+        for label in ["Send", "Delete…", "🗑 Delete", "Pay $12.99", "WYŚLIJ", "Usuń konto", "Kup teraz"] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in ["", "Cancel", "Sender", "Send to back", "Kupony", "Payment methods"] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn romanian_labels_need_authorization_with_and_without_diacritics() {
+        for label in [
+            "Trimite", "TRIMITE", "Trimiteți", "Trimite mesajul", "Șterge", "Şterge", "Sterge", "Ștergeți definitiv",
+            "🗑 Șterge", "Elimină din coș", "Plătește", "Plateste 120 lei", "Cumpără acum", "Finalizează comanda",
+            "Publică", "Postează", "Comandă",
+        ] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in [
+            "Anulează", "Trimise", "Mesaje trimise", "Trimite în spate", "Plăți", "Publicații", "Comenzile mele", "Coș",
+            "Răspunde", "Salvează",
+        ] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+        for label in ["Scrie un mesaj", "Adaugă un comentariu…", "Răspunde-i Anei"] {
+            assert!(is_message_field(label), "{label}");
+        }
+        for label in ["Caută în mesaje", "Căutați mesaje", "Titlu"] {
+            assert!(!is_message_field(label), "{label}");
+        }
+    }
+
+    #[test]
     fn mac_send_and_delete_shortcuts_need_authorization() {
         for keys in ["cmd+enter", "Cmd+Return", "cmd+option+delete", "ctrl+enter"] {
             assert!(is_consequential_step("hotkey", &serde_json::json!({"keys": keys})), "{keys}");
@@ -859,5 +1108,31 @@ mod tests {
         assert!(p.has_failed());
         // Already-validated seq 1 is still accounted for via last_seq() so caller discards ONLY unexecuted steps!
         assert_eq!(p.last_seq(), 1);
+    }
+
+    #[test]
+    fn long_stream_of_small_records_is_not_rejected_by_cumulative_size() {
+        // Regression: the 256 KiB cap used to bound total stream bytes
+        // because the consumed prefix was never drained, so many small
+        // valid records were rejected mid-stream.
+        let mut p = StreamingActionParser::new();
+        let filler = "x".repeat(1024);
+        let mut actions = 0usize;
+        for seq in 1..=400u64 {
+            let line = format!(
+                "{{\"seq\":{seq},\"op\":\"type_text\",\"text\":\"{filler}\"}}\n"
+            );
+            for event in p.push_chunk(&line) {
+                assert!(
+                    !matches!(event, StreamParseEvent::Rejected { .. }),
+                    "rejected at seq {seq}"
+                );
+                if matches!(event, StreamParseEvent::Action(_)) {
+                    actions += 1;
+                }
+            }
+        }
+        assert_eq!(actions, 400);
+        assert!(!p.has_failed());
     }
 }

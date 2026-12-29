@@ -9,6 +9,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "clipboard/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "clipboard/linux.rs"]
+mod platform;
 
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
@@ -20,7 +23,7 @@ pub enum ClipboardContent {
 /// Reads current Windows clipboard text (truncated cleanly to `max_chars`), or reports if the
 /// clipboard currently holds an image.
 pub fn clipboard_read(max_chars: usize) -> Result<ClipboardContent> {
-    let mut cb = Clipboard::new().context("failed to open the clipboard")?;
+    let mut cb = clipboard()?;
     match cb.get_text() {
         Ok(text) => {
             let cap = max_chars.clamp(64, 32_000);
@@ -50,7 +53,7 @@ pub fn clipboard_read(max_chars: usize) -> Result<ClipboardContent> {
 
 /// Copies UTF-8 text to the Windows clipboard in <2ms.
 pub fn clipboard_write_text(text: &str) -> Result<()> {
-    let mut cb = Clipboard::new().context("failed to open the clipboard")?;
+    let mut cb = clipboard()?;
     cb.set_text(text.to_string())
         .context("failed to write text to the clipboard")
 }
@@ -68,7 +71,7 @@ pub fn clipboard_write_image_rgba(width: usize, height: usize, rgba: Vec<u8>) ->
             expected
         ));
     }
-    let mut cb = Clipboard::new().context("failed to open the clipboard")?;
+    let mut cb = clipboard()?;
     cb.set_image(ImageData {
         width,
         height,
@@ -143,4 +146,19 @@ fn resolve_user_file_path(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(t)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clipboard() -> Result<Clipboard> {
+    Clipboard::new().context("failed to open the clipboard")
+}
+
+// X11 selections disappear when their last owner drops.
+#[cfg(target_os = "linux")]
+fn clipboard() -> Result<Clipboard> {
+    static OWNER: std::sync::OnceLock<Clipboard> = std::sync::OnceLock::new();
+    if OWNER.get().is_none() {
+        let _ = OWNER.set(Clipboard::new()?);
+    }
+    Clipboard::new().context("failed to open the clipboard")
 }

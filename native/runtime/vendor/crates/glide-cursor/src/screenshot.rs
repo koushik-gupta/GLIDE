@@ -10,6 +10,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "screenshot/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "screenshot/linux.rs"]
+mod platform;
 
 pub(crate) use platform::{capture_scaled_bgra, foreground_hwnd, primary_screen, window_rect};
 #[cfg(target_os = "macos")]
@@ -114,6 +117,10 @@ pub struct SnippetResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotResult {
+    /// Ephemeral, unannotated pixels for comparing successive input batches.
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub progress_frame: Option<crate::LumaFrame>,
     pub mime_type: String,
     pub base64_data: String,
     pub resolution: String,
@@ -124,6 +131,24 @@ pub struct ScreenshotResult {
     pub orig_width: i32,
     pub orig_height: i32,
     pub size_bytes: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn progress_frame(
+    bgra: &[u8], width: u32, height: u32, hwnd: Option<isize>, bounds: (i32, i32, i32, i32),
+) -> crate::LumaFrame {
+    use crate::cv_watch::{CV_H, CV_W};
+    let (w, h) = (width as usize, height as usize);
+    let mut luma = Vec::with_capacity(CV_W * CV_H);
+    for row in 0..CV_H {
+        let y = (2 * row + 1) * h / (2 * CV_H);
+        for col in 0..CV_W {
+            let x = (2 * col + 1) * w / (2 * CV_W);
+            let p = &bgra[4 * (y * w + x)..];
+            luma.push(((77 * p[2] as u32 + 150 * p[1] as u32 + 29 * p[0] as u32) >> 8) as u8);
+        }
+    }
+    crate::LumaFrame::from_luma(hwnd.unwrap_or(0), bounds, luma)
 }
 
 fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -140,6 +165,16 @@ fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32
 }
 
 fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32, i32) {
+    // On Linux both foreground_hwnd() and window_rect() enumerate the entire
+    // accessibility tree's top-level windows. Bind identity and bounds to one
+    // live observation so a focus change cannot mix two different windows.
+    #[cfg(target_os = "linux")]
+    if scope == ScreenshotScope::Window {
+        let win = glide_uia::foreground_window();
+        let bounds = win.as_ref().map(|w| w.rect).filter(|r| !r.is_empty())
+            .map(|r| (r.left, r.top, r.width(), r.height())).unwrap_or_else(primary_screen);
+        return (win.map(|w| w.hwnd), bounds.0, bounds.1, bounds.2, bounds.3);
+    }
     let fg = foreground_hwnd();
     let (target, (left, top, width, height)) = match scope {
         ScreenshotScope::Window => match fg.and_then(|h| Some((h, window_rect(h)?))) {
@@ -151,6 +186,10 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
             (None, (left, top, width.max(1), height.max(1)))
         }
     };
+    // Linux captures by screen coordinates, but progress comparisons also need
+    // the foreground identity for explicit crops and entire displays.
+    #[cfg(target_os = "linux")]
+    let target = target.or(fg);
     (target, left, top, width, height)
 }
 
@@ -171,6 +210,14 @@ pub fn capture_raw_bgra_frame(
     resolution: ScreenResolution,
     scope: ScreenshotScope,
 ) -> Result<RawBgraFrame> {
+    // A raw Linux crop has no progress identity or HWND-based capture.
+    // Avoid re-enumerating all AT-SPI windows after the game's focus check.
+    #[cfg(target_os = "linux")]
+    let (target_hwnd, left, top, width, height) = match scope {
+        ScreenshotScope::Region { left, top, width, height } => (None, left, top, width, height),
+        _ => resolve_scope_bounds(scope),
+    };
+    #[cfg(not(target_os = "linux"))]
     let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
     if width <= 0 || height <= 0 {
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
@@ -304,6 +351,8 @@ pub fn capture_screenshot_with_som(
 
     Ok((
         ScreenshotResult {
+            #[cfg(target_os = "linux")]
+            progress_frame: Some(progress_frame(&bgra, out_w, out_h, target_hwnd, (left, top, width, height))),
             mime_type: "image/jpeg".to_string(),
             base64_data,
             resolution: resolution.label().to_string(),
@@ -518,4 +567,17 @@ impl ScreenshotResult {
         let sy = |v: u32| self.orig_top + v as i32 * self.orig_height / h as i32;
         Some([sx(min_x + 2), sy(min_y + 2), sx(max_x.saturating_sub(2)), sy(max_y.saturating_sub(2))])
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{DESKTOP, display_at};
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_without(
+    _title: Option<&str>,
+    (x, y, w, h): (i32, i32, i32, i32),
+    ow: i32,
+    oh: i32,
+) -> Result<Vec<u8>> {
+    capture_scaled_bgra(None, x, y, w, h, ow, oh)
 }

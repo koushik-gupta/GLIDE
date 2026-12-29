@@ -332,6 +332,8 @@ mod tests {
         assert_eq!(anns.len(), 2);
 
         let mut shot = ScreenshotResult {
+            #[cfg(target_os = "linux")]
+            progress_frame: None,
             mime_type: "image/jpeg".into(),
             base64_data: base64::engine::general_purpose::STANDARD.encode(&raw_jpeg),
             resolution: "240p".into(),

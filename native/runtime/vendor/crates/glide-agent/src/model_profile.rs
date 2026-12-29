@@ -27,7 +27,7 @@ pub struct ModelPromptProfile {
 impl ModelPromptProfile {
     pub fn for_model(provider: &ProviderKind, model: &str, effort: ReasoningEffort) -> Self {
         let m = model.trim().to_ascii_lowercase();
-        let is_low = effort == ReasoningEffort::Low;
+        let is_low = matches!(effort, ReasoningEffort::None | ReasoningEffort::Low);
 
         if m.contains("luna") || (matches!(provider, ProviderKind::Codex | ProviderKind::OpenAiByok) && is_low && (m.contains("mini") || m.contains("nano") || m.contains("gpt-6"))) {
             return Self {
@@ -87,6 +87,17 @@ impl ModelPromptProfile {
     }
 }
 
+/// Long requests, and those about tables, summaries or comparisons, need a plan. Short commands don't.
+pub fn complex_task(goal: &str) -> bool {
+    const LONG: usize = 15;
+    const KINDS: &[&str] = &[
+        "spreadsheet", "summary", "summarize", "compare", "analyze", "analyse", "presentation", "organize",
+    ];
+    let goal = goal.to_lowercase();
+    goal.split_whitespace().count() >= LONG
+        || goal.split(|c: char| !c.is_alphanumeric()).any(|word| KINDS.contains(&word))
+}
+
 /// Tracks consecutive stuck turns (`stale_target`, parse error, or repeated no-progress action)
 /// and triggers **exactly one** recovery turn on `stuck_escalation_model` before returning
 /// immediately to the cheap default model (DIVE3 §3.4).
@@ -120,6 +131,11 @@ impl EscalationTracker {
             return true;
         }
         false
+    }
+
+    /// Gives the next turn to the stronger model, because the task itself is complex.
+    pub fn arm(&mut self) {
+        self.escalate_next = true;
     }
 
     /// Record real forward progress, resetting the stuck streak immediately.
@@ -162,6 +178,34 @@ mod tests {
             assert!(full.starts_with(base), "cache prefix must stay byte-identical");
             assert!(prof.addendum.len() < 700, "addendum must stay compact");
         }
+    }
+
+    #[test]
+    fn only_demanding_requests_are_complex() {
+        for goal in [
+            "Compare the prices on these two pages",
+            "Find last month's electricity bill in Downloads, rename it with today's date and move it to Documents",
+            "Summarize this page",
+        ] {
+            assert!(complex_task(goal), "{goal}");
+        }
+        for goal in [
+            "Open YouTube and look for a guitar tutorial",
+            "Open the comparison",
+            "Reply to Ana that I'm on my way",
+            "",
+        ] {
+            assert!(!complex_task(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn a_complex_task_gets_one_strong_turn() {
+        let (base, strong) = ("gemini-3.5-flash-lite", "gemini-helium");
+        let mut tracker = EscalationTracker::new(2);
+        tracker.arm();
+        assert_eq!(tracker.select_turn_model(base, strong), (strong, true));
+        assert_eq!(tracker.select_turn_model(base, strong), (base, false));
     }
 
     #[test]

@@ -3,13 +3,16 @@ import json
 import os
 from subprocess import TimeoutExpired
 from threading import Event, Lock, Timer
+from time import monotonic
 
 import glide_assistant
 import glide_native
 
 
 class DesktopSession:
-    def __init__(self, goal, limit, seconds, authorized, release):
+    def __init__(self, goal, limit, seconds, authorized, release, previous=None):
+        self.previous = previous
+        self.reuse_until = 0
         self.goal, self.limit, self.seconds = goal, limit, seconds
         self.authorized, self.release = authorized, release
         self.stop, self.lock = Event(), Lock()
@@ -60,6 +63,20 @@ class DesktopSession:
                 fallback.start()
         self.release()
 
+    def close_idle(self):
+        # Closing the pipe shuts down the idle Rust session without starting a new turn.
+        if self.reuse_until and self.proc:
+            self.reuse_until = 0
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            self.proc.stdout.close()
+            if self.proc.poll() is None:
+                fallback = Timer(2, self.proc.kill)
+                fallback.daemon = True
+                fallback.start()
+
     def run(self):
         proc = None
         watchdog = None
@@ -71,19 +88,28 @@ class DesktopSession:
                 key, cfg = "", glide_assistant.routing()
             if self.stop.is_set() or not self.authorized():
                 return "Task stopped."
-            proc = self.proc = glide_native.spawn("autonomous")
+            exclude = os.getenv("GLIDE_PRIVATE", "")
+            self.scope = (cfg, hash(key), exclude, self.seconds, self.limit)
+            prev, self.previous = self.previous, None
+            reuse = (prev is not None and prev.reuse_until > monotonic() and self.scope == prev.scope
+                     and prev.proc.poll() is None)
+            if prev and not reuse:
+                prev.close_idle()
+            proc = self.proc = prev.proc if reuse else glide_native.spawn("autonomous")
             # Last resort if startup or native teardown hangs. Normal stop is cooperative.
             watchdog = Timer(self.seconds + 2, proc.kill)
             watchdog.daemon = True
             watchdog.start()
-            if json.loads(proc.stdout.readline(512)) != {"ready": 2}:
+            if not reuse and json.loads(proc.stdout.readline(512)) != {"ready": 2}:
                 return "Rebuild the native runtime."
             with self.lock:
                 if self.stop.is_set() or not self.authorized():
                     return "Task stopped."
-                self._send(proc.stdin, dict(op="run", goal=self.goal, limit=self.limit, seconds=self.seconds,
-                                            provider=cfg.provider, key=key, model=cfg.reasoning,
-                                            exclude=os.getenv("GLIDE_PRIVATE", "")))
+                if reuse:
+                    self._send(proc.stdin, dict(op="goal", goal=self.goal))
+                else:
+                    self._send(proc.stdin, dict(op="run", goal=self.goal, limit=self.limit, seconds=self.seconds,
+                                                provider=cfg.provider, key=key, model=cfg.reasoning, exclude=exclude))
                 self.pipe = proc.stdin
                 for packet in self.pending:
                     self._send(self.pipe, packet)
@@ -94,6 +120,8 @@ class DesktopSession:
                     self.cancel()
                     break
                 if packet["op"] == "end":
+                    if packet.get("session") is True and packet.get("success") is True:
+                        self.reuse_until = monotonic() + 110
                     return packet.get("summary") or ("Done." if packet.get("success") else "Task stopped.")
                 if packet["op"] != "status":
                     raise ValueError("Bad native event")
@@ -105,7 +133,9 @@ class DesktopSession:
             with self.lock:
                 self.pipe = None
             try:
-                if proc:
+                if self.previous:
+                    self.previous.close_idle()
+                if proc and (not self.reuse_until or self.stop.is_set()):
                     try:
                         proc.stdin.close()
                     except OSError:

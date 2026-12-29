@@ -616,7 +616,9 @@ impl WarmAcpClient {
                         "sessionId": session_id,
                         "prompt": content_blocks
                     }),
-                    if req.effort == ReasoningEffort::Low && req.images.is_empty() {
+                    if matches!(req.effort, ReasoningEffort::None | ReasoningEffort::Low)
+                        && req.images.is_empty()
+                    {
                         Duration::from_secs(22)
                     } else {
                         Duration::from_secs(45)
@@ -691,13 +693,19 @@ impl WarmAcpClient {
         let base_family = strip_effort_suffix(model);
         let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
 
-        // Build candidate combined modelId when the caller passed a clean base model like "gemini-helium"
+        // Build candidate combined modelId when the caller passed a clean base model like "gemini-helium".
+        // Antigravity variants only exist for low/medium/high/xhigh, so None maps to -low for the model ID.
         let has_explicit_suffix = infer_effort_from_model(model).is_some();
+        let model_effort_str = if inferred_effort == ReasoningEffort::None {
+            "low"
+        } else {
+            inferred_effort.as_str()
+        };
         let combined_id = if !has_explicit_suffix
             && matches!(self.kind, ProviderKind::Antigravity)
             && !base_family.contains("orchestrator")
         {
-            format!("{}-{}", base_family, inferred_effort.as_str())
+            format!("{}-{}", base_family, model_effort_str)
         } else {
             model.to_string()
         };
@@ -794,24 +802,44 @@ impl WarmAcpClient {
                             .and_then(|c| c.as_str())
                             .unwrap_or("")
                             .to_string();
-                        Some((id.to_string(), cur))
+                        let values: Vec<String> = opt
+                            .get("options")
+                            .and_then(|v| v.as_array())
+                            .map(|opts| {
+                                opts.iter()
+                                    .filter_map(|o| o.get("value").and_then(|v| v.as_str()))
+                                    .map(|s| s.to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some((id.to_string(), cur, values))
                     } else {
                         None
                     }
                 })
             });
-        let (effort_id, current_effort_val, should_set_effort) = match effort_opt {
-            Some((id, cur)) => (id, cur, true),
+        let (effort_id, current_effort_val, effort_values, should_set_effort) = match effort_opt {
+            Some((id, cur, vals)) => (id, cur, vals, true),
             None => (
                 "thought_level".to_string(),
                 String::new(),
+                Vec::new(),
                 !matches!(self.kind, ProviderKind::OpenCode),
             ),
+        };
+        let target_effort_val = if inferred_effort == ReasoningEffort::None {
+            effort_values
+                .iter()
+                .find(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off"))
+                .map(|s| s.as_str())
+                .unwrap_or("low")
+        } else {
+            inferred_effort.as_str()
         };
 
         if should_set_effort
             && !base_family.contains("orchestrator")
-            && !current_effort_val.eq_ignore_ascii_case(inferred_effort.as_str())
+            && !current_effort_val.eq_ignore_ascii_case(target_effort_val)
         {
             let _ = self
                 .request(
@@ -819,7 +847,7 @@ impl WarmAcpClient {
                     json!({
                         "sessionId": session_id,
                         "configId": effort_id,
-                        "value": inferred_effort.as_str()
+                        "value": target_effort_val
                     }),
                     Duration::from_secs(5),
                 )

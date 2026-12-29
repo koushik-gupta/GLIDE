@@ -85,14 +85,22 @@ impl SessionPreparer {
             snap
         };
 
-        let ready_fut = providers.ensure_ready(
-            &cfg.provider,
-            cfg.api(),
-            &cfg.model,
-            cfg.reasoning_effort,
-            ttl,
-            validate_reply,
-        );
+        let ready_fut = async {
+            if cfg.saves_model_requests() {
+                return Ok((0, false));
+            }
+            providers
+                .ensure_ready(
+                    &cfg.provider,
+                    cfg.api(),
+                    &cfg.model,
+                    cfg.reasoning_effort,
+                    cfg.codex_fast_enabled(),
+                    ttl,
+                    validate_reply,
+                )
+                .await
+        };
 
         let net_fut = async {
             if cfg.network_health_monitoring {

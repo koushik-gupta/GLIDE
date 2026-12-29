@@ -1,11 +1,12 @@
-//! One private pipe per goal. Planning, observation and dispatch stay in AgentHarness.
+//! One private pipe per live session. Planning, observation and dispatch stay in AgentHarness.
 use super::{receive, send};
 use anyhow::{Context, Result, ensure};
 use glide_agent::{AgentHarness, ToolExecutor};
 use glide_core::{AppConfig, ProviderKind, SteerEvent, SteeringHub, TraceStore};
-use glide_cursor::{AppCatalog, emergency_release_all_inputs};
+use glide_cursor::{AppCatalog, CursorAnimator, DiveLensStore, emergency_release_all_inputs};
 use glide_providers::ProviderEngine;
-use glide_uia::UiaEngine;
+use glide_uia::{UiaEngine, UiaEventWatcher};
+use glide_voice::ContextSpeechCorrector;
 use serde_json::{Value, json};
 use std::{io, thread, time::Duration};
 
@@ -58,10 +59,13 @@ fn settings(q: &Value) -> Result<AppConfig> {
         model: q["model"].as_str().context("model")?.to_owned(),
         max_steps: limit as usize,
         confirm_dialog_enabled: false,
-        streaming_execution: false,
-        animate_cursor: false,
-        dom_event_steering: false,
-        network_health_monitoring: false,
+        local_reflex_enabled: glide_providers::discover_local_reflex().is_ready(),
+        onejev_enabled: glide_providers::discover_onejev().is_ready(),
+        network_health_monitoring: matches!(
+            q["provider"].as_str(),
+            Some("openai" | "groq" | "gemini")
+        ),
+
         ..AppConfig::default()
     };
     cfg.byok.openai_base_url = match q["provider"].as_str() {
@@ -117,11 +121,37 @@ pub async fn run() -> Result<()> {
     );
     let cfg = settings(&q)?;
     let mut events = hub.subscribe();
+    let (goals, mut incoming) = tokio::sync::mpsc::channel(1);
+    let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepting = idle.clone();
     let reader = hub.clone();
+    let corrector = ContextSpeechCorrector::new();
+    let live_corrector = corrector.clone();
     // Blocking stdin must never occupy the Tokio thread. EOF is a hard stop.
     thread::spawn(move || {
         let mut input = io::stdin().lock();
-        while let Ok(Some(packet)) = receive(&mut input) {
+        while let Ok(Some(mut packet)) = receive(&mut input) {
+            if packet["op"] == "goal" {
+                if !accepting.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    break;
+                }
+                let Some(text) = packet["goal"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    break;
+                };
+                let id = reader.bump_intent_generation() + 1;
+                if goals.try_send((text.to_string(), id)).is_err() {
+                    break;
+                }
+                continue;
+            }
+            if accepting.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            if packet["op"] == "correct" {
+                if let Some(text) = packet["text"].as_str() {
+                    packet["text"] = json!(live_corrector.correct(text).corrected);
+                }
+            }
             if control(&reader, &packet).is_err() || reader.is_cancelled() {
                 break;
             }
@@ -129,56 +159,129 @@ pub async fn run() -> Result<()> {
         stop(&reader);
     });
 
-    let agent = AgentHarness::new(
+    let uia = UiaEngine::start()?.with_exclusions(cfg.excluded_apps.clone());
+    let apps = AppCatalog::new_indexed();
+    corrector.set_installed_apps(apps.search(None, 200).into_iter().map(|a| a.name).collect());
+    let cursor = CursorAnimator::start(hub.clone(), cfg.human_override_enabled).ok();
+    let watcher = UiaEventWatcher::start(
+        uia.clone(),
+        hub.clone(),
+        cfg.dom_debounce_ms,
+        tokio::runtime::Handle::current(),
+    )
+    .ok();
+    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps);
+    if let Some(ref w) = watcher {
+        executor = executor.with_uia_signal(w.change_signal());
+    }
+    let mut agent = AgentHarness::new(
         ProviderEngine::new(),
-        ToolExecutor::new(UiaEngine::start()?, None, AppCatalog::new_indexed()),
+        executor,
         TraceStore::new(),
         hub.clone(),
-    );
-    let window = agent.executor.uia.foreground_window_info().await?;
-    ensure!(
-        !cfg.is_app_excluded(&window.process_name, &window.title),
-        "excluded"
-    );
-    ensure!(!hub.is_cancelled(), "cancelled");
-    let initial = SteerEvent::voice_final(goal, goal.split_whitespace().count())
-        .in_session(1)
-        .in_utterance(1);
-    let task = agent.run_with_events(initial, cfg, None, None, &mut events);
-    tokio::pin!(task);
-    // Recheck pause on every wake, including a model completion racing the IPC reader.
-    let guarded = std::future::poll_fn(|cx| {
-        if hub.is_paused() || hub.is_cancelled() {
-            std::task::Poll::Pending
-        } else {
-            task.as_mut().poll(cx)
-        }
-    });
-    tokio::pin!(guarded);
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    let timeout = tokio::time::sleep(Duration::from_secs(seconds));
-    tokio::pin!(timeout);
+    )
+    .with_lens_store(DiveLensStore::new())
+    .with_context_sync(move |title, labels| corrector.set_visible_labels(title, labels));
+    if let Some(ref w) = watcher {
+        agent = agent.with_dom_watch_flag(w.active_flag());
+        agent
+            .observer
+            .spawn_event_refresher(uia.clone(), w.change_signal());
+    }
+    // Like the upstream runner, preserve the previous native outcome, never a Python plan.
+    let mut active_session = None;
+    let result = async {
+    let (mut goal, mut utterance) = (goal.to_owned(), 1);
     loop {
+        let window = agent.executor.uia.foreground_window_info().await?;
+        ensure!(
+            !cfg.is_app_excluded(&window.process_name, &window.title),
+            "excluded"
+        );
+        ensure!(!hub.is_cancelled(), "cancelled");
+        let initial = SteerEvent::voice_final(&goal, goal.split_whitespace().count())
+            .in_session(1)
+            .in_utterance(utterance);
+        if super::voice_route::skip(
+            &initial,
+            &hub,
+            cfg.onejev_enabled,
+            glide_providers::jev::is_aside(&goal),
+        )
+        .await
+        {
+            return send(
+                json!({"op":"end","success":false,"summary":"Ignored background speech."}),
+            );
+        }
+        let outcome = {
+            let task = agent.run_with_events(
+                initial,
+                cfg.clone(),
+                None,
+                active_session.as_ref(),
+                &mut events,
+            );
+            tokio::pin!(task);
+            // Recheck pause on every wake, including a model completion racing the IPC reader.
+            let guarded = std::future::poll_fn(|cx| {
+                if hub.is_paused() || hub.is_cancelled() {
+                    std::task::Poll::Pending
+                } else {
+                    task.as_mut().poll(cx)
+                }
+            });
+            tokio::pin!(guarded);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let timeout = tokio::time::sleep(Duration::from_secs(seconds));
+            tokio::pin!(timeout);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = hub.cancelled() => return Ok(()),
+                    _ = &mut timeout => { stop(&hub); return send(json!({"op":"end","success":false})); },
+                    _ = tick.tick() => {
+                        let status = agent.status();
+                        send(json!({"op":"status","step":status.step,
+                            "activity":format!("{:?}",status.activity),"paused":hub.is_paused()}))?;
+                    }
+                    result = &mut guarded, if !hub.is_paused() => {
+                        break result?;
+                    }
+                }
+            }
+        };
+        emergency_release_all_inputs();
+        let reusable = outcome.success && !hub.is_cancelled() && !hub.is_paused();
+        events = hub.subscribe();
+        idle.store(reusable, std::sync::atomic::Ordering::Release);
+        send(
+            json!({"op":"end","success":outcome.success && !hub.is_cancelled(),
+        "steps":outcome.steps_taken,"ms":outcome.total_ms,"session":reusable,
+        "summary":outcome.summary.chars().take(512).collect::<String>()}),
+        )?;
+        if !reusable {
+            break;
+        }
+        active_session = Some(outcome);
         tokio::select! {
             biased;
             _ = hub.cancelled() => break,
-            _ = &mut timeout => break,
-            _ = tick.tick() => {
-                let status = agent.status();
-                send(json!({"op":"status","step":status.step,
-                    "activity":format!("{:?}",status.activity),"paused":hub.is_paused()}))?;
-            }
-            result = &mut guarded, if !hub.is_paused() => {
-                let outcome = result?;
-                emergency_release_all_inputs();
-                return send(json!({"op":"end","success":outcome.success && !hub.is_cancelled(),
-                    "steps":outcome.steps_taken,"ms":outcome.total_ms,
-                    "summary":outcome.summary.chars().take(512).collect::<String>()}));
-            }
+            next = incoming.recv() => match next {
+                Some(next) => (goal, utterance) = next,
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_secs(120)) => break,
         }
     }
-    stop(&hub);
-    send(json!({"op":"end","success":false}))
+    Ok(())
+    }.await;
+    agent.shutdown_local_reflex().await;
+    glide_providers::jev::shutdown_local().await;
+    if let Some(cursor) = &agent.executor.cursor {
+        cursor.shutdown();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -217,5 +320,7 @@ mod tests {
         assert_eq!(cfg.api().openai_api_key, "local");
         assert!(cfg.is_app_excluded("Hidden.exe", ""));
         assert!(!cfg.confirm_dialog_enabled);
+        assert!(cfg.streaming_execution && cfg.dom_event_steering);
+        assert!(!cfg.network_health_monitoring);
     }
 }

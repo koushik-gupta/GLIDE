@@ -83,6 +83,51 @@ pub enum CandidateIntent {
     Toggle,
 }
 
+/// Only complete, reversible navigation commands may use a shorter end pause.
+/// In particular, keep the full pause for free text, window moves and shortcuts.
+pub fn short_navigation_request(text: &str) -> bool {
+    match crate::local::launch_with_catalog_state(text, true, None) {
+        Some(("scroll", _)) => true,
+        Some(("window_control", args)) => matches!(args["action"].as_str(),
+            Some("workspace" | "previous_workspace" | "next_workspace" | "launcher")),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn early_navigation_request(text: &str) -> bool {
+    crate::local::absolute_workspace(text).is_some()
+        || matches!(crate::local::launch_with_catalog_state(text, false, None),
+            Some(("open_url", args)) if matches!(args["url"].as_str(),
+                Some("https://www.youtube.com/" | "https://github.com/")))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn early_sites_must_resolve_to_an_allowlisted_home_page() {
+    for head in ["open youtube", "launch github"] {
+        assert!(early_navigation_request(head), "{head}");
+        let event = SteerEvent::voice_partial(head, head, 2).with_signal(SteerSignal::DirectLocal);
+        let action = crate::local::early_launch(&event, None).unwrap();
+        assert_eq!(action.tool, "open_url");
+        assert!(action.has_trailing_clause);
+    }
+    for text in ["Open Docs", "Open YouTube Music", "Open example.com", "Open the first link",
+        "Send a message", "Delete all", "I told him to open YouTube"]
+    {
+        assert!(!early_navigation_request(text), "{text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn short_pauses_are_limited_to_complete_navigation() {
+    assert!(short_navigation_request("Scroll down."));
+    for text in ["Scroll", "I told him to scroll down", "Scroll down and click send", "Close tab", "Type hello"] {
+        assert!(!short_navigation_request(text), "{text}");
+    }
+}
+
 /// Evaluates the current utterance + live UIA snapshot deterministically in <0.2ms.
 pub fn decide(
     input: &SteerEvent,

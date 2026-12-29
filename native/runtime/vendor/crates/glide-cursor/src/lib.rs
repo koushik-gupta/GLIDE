@@ -1,6 +1,6 @@
 pub mod annotate;
 pub mod apps;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 mod caption;
 pub mod clipboard;
 pub mod cv_watch;
@@ -9,9 +9,9 @@ pub mod lens;
 pub mod overlay;
 #[cfg(windows)]
 mod panel;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod panel;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 mod placement;
 pub mod screenshot;
 pub mod som;
@@ -19,7 +19,7 @@ pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use clipboard::{
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,

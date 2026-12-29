@@ -228,7 +228,10 @@ fn run(rx: mpsc::Receiver<Message>) {
             continue;
         }
         // The user may switch windows or scroll while reading.
-        if (opacity == 1. || s.unsettled) && s.checked.elapsed() >= RECHECK {
+        if !cfg!(target_os = "linux")
+            && (opacity == 1. || s.unsettled)
+            && s.checked.elapsed() >= RECHECK
+        {
             if s.check() {
                 hide(&mut visible);
                 opacity = 0.;

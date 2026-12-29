@@ -2,6 +2,15 @@
 
 The Windows assistant uses a single native desktop and browser agent. Python owns speech integration, tracking and the floating interface.
 
+The v5 runtime uses native UI Automation notifications, a recent observation buffer, streaming tool execution and voice steering. A successful turn can pass its outcome to the next request for up to 110 seconds within the same tracking session and provider configuration. Stop or disconnect clears that handoff. Each new goal has its own execution limits.
+
+## Optional components
+
+After building, run these commands separately from the repository root as needed.
+
+- `native\runtime\target\release\glide-native.exe install-vision` downloads the optional local model packs. Local inference needs `llama-server` on PATH. Installing these packs does not disable the configured cloud planner.
+- `native\runtime\target\release\glide-native.exe mcp` starts a separate stdio MCP server for a trusted local client. It uses its own confirmation policy and reads `GLIDE_PRIVATE`. The launcher does not open a network listener or start this server automatically.
+
 ## Setup
 
 Start with a working [GLIDE assistant](../../docs/27_LIVE_AGENT.md) including pywin32. Install stable Rust for x64 MSVC with rustup, Visual Studio C++ Build Tools and a Windows SDK. Close GLIDE. From the repository root in PowerShell run

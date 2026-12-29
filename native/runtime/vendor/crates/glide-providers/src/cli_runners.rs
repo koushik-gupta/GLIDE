@@ -1,7 +1,7 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
-use glide_core::{ByokConfig, ProviderKind};
+use glide_core::{ByokConfig, ProviderKind, ReasoningEffort};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Default)]
 pub struct CliTurnOptions {
+    pub isolated: bool,
     /// For session-capable CLIs like Grok (`--session-id` / `--resume`) and OpenCode (`--session`):
     /// `(session_id, is_resume)`.
     pub resume_session: Option<(String, bool)>,
@@ -80,6 +81,7 @@ pub async fn run_cli_turn_with_opts(
     let mut args: Vec<String> = Vec::new();
     match kind {
         ProviderKind::Codex => {
+            anyhow::ensure!(!opts.isolated, "CLI isolation requires Codex app-server");
             args.extend([
                 "exec".into(),
                 "--skip-git-repo-check".into(),
@@ -89,6 +91,7 @@ pub async fn run_cli_turn_with_opts(
                 "-c".into(),
                 format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
             ]);
+            append_codex_fast_args(&mut args, req.codex_fast);
             for p in &image_paths {
                 args.push("--image".into());
                 args.push(p.to_string_lossy().to_string());
@@ -100,6 +103,9 @@ pub async fn run_cli_turn_with_opts(
             args.push("-".into());
         }
         ProviderKind::Claude => {
+            if opts.isolated {
+                args.push("--safe-mode".into());
+            }
             args.extend([
                 "-p".into(),
                 "--tools".into(),
@@ -112,7 +118,7 @@ pub async fn run_cli_turn_with_opts(
                 "--verbose".into(),
                 "--include-partial-messages".into(),
                 "--effort".into(),
-                req.effort.as_str().into(),
+                crate::claude_stream::claude_effort_arg(req.effort).into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -153,11 +159,13 @@ pub async fn run_cli_turn_with_opts(
                 "--no-memory".into(),
                 "--no-plan".into(),
                 "--no-subagents".into(),
-                "--reasoning-effort".into(),
-                req.effort.as_str().into(),
                 "--prompt-file".into(),
                 prompt_file.to_string_lossy().to_string(),
             ]);
+            if req.effort != ReasoningEffort::None {
+                args.push("--reasoning-effort".into());
+                args.push(req.effort.as_str().into());
+            }
             if let Some((ref sid, resuming)) = opts.resume_session {
                 if resuming {
                     args.push("--resume".into());
@@ -175,11 +183,16 @@ pub async fn run_cli_turn_with_opts(
             }
         }
         ProviderKind::Pi => {
+            let thinking = if req.effort == ReasoningEffort::None {
+                "off"
+            } else {
+                req.effort.as_str()
+            };
             args.extend([
                 "--print".into(),
                 "--no-tools".into(),
                 "--thinking".into(),
-                req.effort.as_str().into(),
+                thinking.into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -193,7 +206,11 @@ pub async fn run_cli_turn_with_opts(
     let mut cmd = spawn_cli_command(&exe, &arg_refs);
     cmd.current_dir(&workdir)
         .env_clear()
-        .envs(account_env(kind, account)?)
+        .envs(account_env(kind, account)?);
+    if matches!(kind, ProviderKind::Claude) && req.effort == ReasoningEffort::None {
+        cmd.env("MAX_THINKING_TOKENS", "0");
+    }
+    cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -329,6 +346,7 @@ pub async fn run_byok_turn(
         .build()?;
 
     let raw_text = match kind {
+        ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &[]).await?.0,
         ProviderKind::OpenAiByok => {
             if byok.openai_api_key.trim().is_empty() {
                 return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
@@ -354,12 +372,15 @@ pub async fn run_byok_turn(
                 "temperature": 0.1
             });
             let key = byok.openai_api_key.trim();
-            let resp = http
+            let mut request = http
                 .post(format!("{}/chat/completions", base))
                 .bearer_auth(key)
-                .json(&body)
-                .send()
-                .await?;
+                .header("User-Agent", crate::byok::glide_user_agent())
+                .json(&body);
+            if crate::byok::is_opencode_gateway(base) {
+                request = request.header("x-opencode-session", format!("ses_{}", uuid::Uuid::new_v4().simple()));
+            }
+            let resp = request.send().await?;
             let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
             resp.pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
@@ -432,7 +453,7 @@ pub async fn run_byok_turn(
             let body = json!({
                 "system_instruction": { "parts": [{ "text": req.system_prompt }] },
                 "contents": [{ "role": "user", "parts": parts }],
-                "generationConfig": { "temperature": 0.1 }
+                "generationConfig": crate::byok::gemini_generation_config(&req.model, req.effort)
             });
             let url = format!(
                 "{}/v1beta/models/{}:generateContent",
@@ -497,6 +518,7 @@ pub async fn test_byok_connection(
             let resp = http
                 .get(format!("{}/models", base))
                 .bearer_auth(key)
+                .header("User-Agent", crate::byok::glide_user_agent())
                 .send()
                 .await
                 .with_context(|| format!("Failed to reach {}/models", base))?;
@@ -513,16 +535,19 @@ pub async fn test_byok_connection(
             // Some OpenAI-compatible gateways disable GET /models; fallback to a 1-token ping
             if status.as_u16() == 404 || status.as_u16() == 405 {
                 let ping_model = if model.trim().is_empty() { "gpt-4.1-mini" } else { model.trim() };
-                let r2 = http
+                let mut ping = http
                     .post(format!("{}/chat/completions", base))
                     .bearer_auth(key)
+                    .header("User-Agent", crate::byok::glide_user_agent())
                     .json(&json!({
                         "model": ping_model,
                         "max_tokens": 1,
                         "messages": [{ "role": "user", "content": "ok" }]
-                    }))
-                    .send()
-                    .await?;
+                    }));
+                if crate::byok::is_opencode_gateway(base) {
+                    ping = ping.header("x-opencode-session", format!("ses_{}", uuid::Uuid::new_v4().simple()));
+                }
+                let r2 = ping.send().await?;
                 if r2.status().is_success() {
                     return Ok(format!("Connected · {}ms ({})", started.elapsed().as_millis(), ping_model));
                 }
@@ -568,6 +593,10 @@ pub async fn test_byok_connection(
             let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
         }
+        ProviderKind::FreebuffByok => {
+            crate::freebuff::probe(byok, model).await?;
+            Ok(format!("Connected · {}ms", started.elapsed().as_millis()))
+        }
         ProviderKind::GeminiByok => {
             let key = byok.gemini_api_key.trim();
             if key.is_empty() {
@@ -590,6 +619,33 @@ pub async fn test_byok_connection(
             if status.is_success() {
                 let json: Value = resp.json().await.unwrap_or(Value::Null);
                 let count = json.get("models").and_then(|d| d.as_array()).map_or(0, |a| a.len());
+                // The list can include models that this key can't use, so ask the selected one.
+                let model = model.trim();
+                if !model.is_empty() {
+                    let asked = Instant::now();
+                    let resp = http
+                        .post(format!("{url}/{model}:generateContent"))
+                        // Busy models can take most of a minute.
+                        .timeout(Duration::from_secs(60))
+                        .header("x-goog-api-key", key)
+                        .json(&json!({
+                            "contents": [{ "role": "user", "parts": [{ "text": "Reply with OK." }] }],
+                            "generationConfig": crate::byok::gemini_generation_config(model, ReasoningEffort::Low)
+                        }))
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            if e.is_timeout() {
+                                anyhow!("The key works, but {model} gave no answer in 60 seconds. Try again later or pick another model.")
+                            } else {
+                                anyhow!("The key works, but {model} did not answer: {e:#}")
+                            }
+                        })?;
+                    crate::byok::ensure_success(resp, key)
+                        .await
+                        .with_context(|| format!("The key works, but {model} did not answer"))?;
+                    return Ok(format!("Connected · {model} answered in {}ms", asked.elapsed().as_millis()));
+                }
                 return Ok(format!(
                     "Connected · {}ms ({} models visible)",
                     started.elapsed().as_millis(),
@@ -600,6 +656,12 @@ pub async fn test_byok_connection(
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
         }
         _ => Err(anyhow!("API test is only for BYOK providers")),
+    }
+}
+
+fn append_codex_fast_args(args: &mut Vec<String>, fast: bool) {
+    if fast {
+        args.extend(["-c".into(), r#"service_tier="priority""#.into()]);
     }
 }
 
@@ -629,6 +691,15 @@ fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_fallback_only_sets_priority_when_requested() {
+        let mut args = vec!["exec".into()];
+        append_codex_fast_args(&mut args, false);
+        assert_eq!(args, ["exec"]);
+        append_codex_fast_args(&mut args, true);
+        assert_eq!(args, ["exec", "-c", r#"service_tier="priority""#]);
+    }
 
     #[test]
     fn opencode_run_reuses_session_flag_and_extracts_session_id() {

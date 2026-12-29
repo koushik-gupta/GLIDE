@@ -165,8 +165,10 @@ enum SttModelFamily {
     CohereTranscribe2,
     MoonshineStreaming,
     ParakeetNemotron,
+    ParakeetUltra,
     GigaAm,
     Qwen3Asr,
+    WhisperUrdu,
     Generic,
 }
 
@@ -178,24 +180,28 @@ impl SttModelFamily {
             // From 600 ms on it returns the start of the real word, and a full "Стоп".
             Self::GigaAm => 9_600,
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
-            Self::CohereTranscribe2 => 8_000,
+            Self::CohereTranscribe2 | Self::ParakeetUltra => 8_000,
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu => 16_000,
             _ => 0,
         }
     }
 
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
-        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr)
+        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
-    /// Cohere 2 detects its 14 languages when there is none.
+    /// Cohere 2 detects its 14 languages when there is none, and Parakeet Ultra always detects its 25.
     /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
-    fn language(self) -> Option<&'static CStr> {
+    fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
-            Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr => None,
+            Self::WhisperUrdu => Some(c"ur"),
+            Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
+            Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
+            | Self::Qwen3Asr => None,
             Self::ParakeetNemotron | Self::Generic => Some(c"en"),
         }
     }
@@ -214,8 +220,21 @@ impl SttModelFamily {
         }
     }
 
-    /// New samples to collect before the next partial. Qwen3 is the slowest model, so on a slower PC
-    /// it waits for 1.5x as much audio as the last decode took. Otherwise partials would fall behind.
+    /// How much of the silence after the last word to decode. While the app waits to see whether the
+    /// speaker goes on, Parakeet Ultra turns a correct "Derulează în sus." into "Derulea zansus.".
+    fn max_quiet_tail(self) -> usize {
+        match self {
+            Self::ParakeetUltra => 2_048, // 128 ms @ 16kHz
+            _ => usize::MAX,
+        }
+    }
+
+    fn uses_cohere_tail(self) -> bool {
+        cfg!(target_os = "linux") && self == Self::CohereTranscribe2
+    }
+
+    /// Cohere on Linux, Parakeet Ultra and Qwen3 wait for at least 1.5x as much new audio as the previous
+    /// decode took, so synchronous partials don't build up a backlog on slower CPUs.
     fn decode_cadence(self, window_len: usize, last_decode: Duration) -> usize {
         let base = if window_len <= 48_000 {
             6_720 // 420ms @ 16kHz
@@ -224,7 +243,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if self == Self::Qwen3Asr {
+        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -261,8 +280,12 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower == "whisper-small-q5_k_m" {
+        (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
+    } else if lower.contains("parakeet-ultra") {
+        (SttModelFamily::ParakeetUltra, "Parakeet Ultra".to_string())
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -295,19 +318,85 @@ struct MoonshineWindowedStream {
     preroll_pcm: Vec<f32>,
     voiced_samples: usize,
     quiet_samples: usize,
+    #[cfg(target_os = "linux")]
+    last_voiced_end: usize,
     last_decoded_len: usize,
     last_decode: Duration,
 }
 
 impl MoonshineWindowedStream {
+    // Let Cohere decode the last word during the existing VAD wait. Keep all
+    // samples until the utterance ends in case the speaker continues.
+    #[cfg(target_os = "linux")]
+    const COHERE_TAIL: usize = 5_120; // 320 ms at 16 kHz
+
     fn reset(&mut self) {
         self.committed.clear();
+        self.clear_window();
+    }
+
+    fn clear_window(&mut self) {
         self.active_text.clear();
         self.window_pcm.clear();
         self.preroll_pcm.clear();
         self.voiced_samples = 0;
         self.quiet_samples = 0;
         self.last_decoded_len = 0;
+        #[cfg(target_os = "linux")]
+        {
+            self.last_voiced_end = 0;
+            self.last_decode = Duration::ZERO;
+        }
+    }
+
+    fn append_frame(&mut self, samples: &[f32], voiced: bool) {
+        self.window_pcm.extend_from_slice(samples);
+        if voiced {
+            self.voiced_samples += samples.len();
+            // Even soft voiced audio invalidates an earlier tail decode. The
+            // RMS-based breath detector alone cannot establish that here.
+            #[cfg(target_os = "linux")]
+            { self.last_voiced_end = self.window_pcm.len(); }
+        }
+        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+        if !voiced || energy.sqrt() < 0.0020 {
+            self.quiet_samples += samples.len();
+        } else {
+            self.quiet_samples = 0;
+        }
+    }
+
+    /// Samples worth decoding: everything except silence at the end that only confuses the model.
+    fn speech_len(&self, family: SttModelFamily) -> usize {
+        self.window_pcm.len() - self.quiet_samples.saturating_sub(family.max_quiet_tail()).min(self.window_pcm.len())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn has_decoded_tail(&self, _: SttModelFamily) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_decoded_tail(&self, family: SttModelFamily) -> bool {
+        family == SttModelFamily::CohereTranscribe2
+            && self.last_decoded_len >= self.last_voiced_end + Self::COHERE_TAIL
+            && !self.active_text.is_empty()
+    }
+
+    fn partial_due(&self, family: SttModelFamily) -> bool {
+        let len = self.window_pcm.len();
+        if self.voiced_samples < 5_120 || len < family.first_decode_len() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if family == SttModelFamily::CohereTranscribe2 {
+            let tail_end = self.last_voiced_end + Self::COHERE_TAIL;
+            if len >= tail_end {
+                // Try once per pause. An empty result still gets a full decode at finalize.
+                return self.last_decoded_len < tail_end;
+            }
+        }
+        len.saturating_sub(self.last_decoded_len) >= family.decode_cadence(len, self.last_decode)
     }
 
     fn combined_text(&self) -> String {
@@ -342,6 +431,8 @@ pub struct TranscribeEngine {
     session: *mut c_void,
     version: String,
     model_family: SttModelFamily,
+    cohere_vietnamese: bool,
+    romanian_speech: bool,
     model_label: String,
     fn_status_string: FnStatusString,
     fn_run_params_init: FnRunParamsInit,
@@ -366,6 +457,18 @@ pub struct TranscribeEngine {
 unsafe impl Send for TranscribeEngine {}
 
 impl TranscribeEngine {
+    pub fn load_for_voice(cfg: &glide_core::VoiceConfig) -> Result<Self> {
+        let mut engine = Self::load(
+            Path::new(&cfg.transcribe_dll_path),
+            Path::new(&cfg.stt_model_path),
+            cfg.n_threads,
+            cfg.use_vulkan,
+        )?;
+        engine.cohere_vietnamese = cfg.cohere_vietnamese;
+        engine.romanian_speech = cfg.romanian_speech;
+        Ok(engine)
+    }
+
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
@@ -478,6 +581,8 @@ impl TranscribeEngine {
                 session,
                 version,
                 model_family,
+                cohere_vietnamese: false,
+                romanian_speech: false,
                 model_label,
                 fn_status_string,
                 fn_run_params_init,
@@ -509,9 +614,10 @@ impl TranscribeEngine {
     }
 
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
-    /// Indonesian word into a similar app name.
+    /// Indonesian or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
-        self.model_family != SttModelFamily::Qwen3Asr
+        !matches!(self.model_family,
+            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
     }
 
     fn uses_windowed_run(&self) -> bool {
@@ -533,7 +639,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language() {
+            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
@@ -552,7 +658,11 @@ impl TranscribeEngine {
             if ptr.is_null() {
                 return Ok(String::new());
             }
-            Ok(CStr::from_ptr(ptr).to_string_lossy().trim().to_string())
+            let text = CStr::from_ptr(ptr).to_string_lossy();
+            if self.romanian_speech && self.model_family == SttModelFamily::ParakeetUltra {
+                return Ok(glide_core::romanian::spelled(text.trim()));
+            }
+            Ok(text.trim().to_string())
         }
     }
 
@@ -568,7 +678,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language() {
+            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
 
@@ -595,8 +705,10 @@ impl TranscribeEngine {
                     }
                 }
                 SttModelFamily::CohereTranscribe2
+                | SttModelFamily::ParakeetUltra
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
+                | SttModelFamily::WhisperUrdu
                 | SttModelFamily::Generic => {}
             }
 
@@ -657,25 +769,18 @@ impl TranscribeEngine {
                 }
             }
 
-            self.moonshine_window.window_pcm.extend_from_slice(samples_16k);
-            let frame_rms = {
-                let e: f32 = samples_16k.iter().map(|s| s * s).sum::<f32>() / samples_16k.len() as f32;
-                e.sqrt()
-            };
-            if voiced {
-                self.moonshine_window.voiced_samples += samples_16k.len();
-            }
-            // Track natural clause/breath dips (either Silero unvoiced OR near-silence RMS)
-            // so mid-utterance commits land cleanly between phrases instead of slicing a word in half.
-            if !voiced || frame_rms < 0.0020 {
-                self.moonshine_window.quiet_samples += samples_16k.len();
-            } else {
-                self.moonshine_window.quiet_samples = 0;
-            }
+            self.moonshine_window.append_frame(samples_16k, voiced);
 
             let cur_len = self.moonshine_window.window_pcm.len();
             let voiced_len = self.moonshine_window.voiced_samples;
             let quiet_len = self.moonshine_window.quiet_samples;
+            #[cfg(target_os = "linux")]
+            let quiet_len = if self.model_family == SttModelFamily::CohereTranscribe2 {
+                // A quiet correction after a pause is still part of the window.
+                cur_len - self.moonshine_window.last_voiced_end
+            } else {
+                quiet_len
+            };
 
             // Commit cleanly on natural breath pauses:
             // - >=224ms dip after >=3.2s of audio, OR
@@ -684,28 +789,30 @@ impl TranscribeEngine {
             let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
                 || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
             let hard_commit = cur_len >= self.model_family.max_window_len();
+            // Padding alone can push a completed phrase past the clause threshold.
+            // Keep the entire window available for a correction without re-decoding it.
+            let cached_tail = self.moonshine_window.has_decoded_tail(self.model_family);
+            if !hard_commit && cached_tail {
+                return Ok(self.moonshine_window.combined_text());
+            }
             if pause_commit || hard_commit {
-                let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                let decoded = self.run_oneshot(&pcm)?;
+                let decoded = if cached_tail {
+                    std::mem::take(&mut self.moonshine_window.active_text)
+                } else {
+                    let len = self.moonshine_window.speech_len(self.model_family);
+                    let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
+                    self.run_oneshot(&pcm[..len])?
+                };
                 if !decoded.is_empty() {
                     self.moonshine_window.committed =
                         join_clauses(&self.moonshine_window.committed, &decoded);
                 }
-                self.moonshine_window.active_text.clear();
-                self.moonshine_window.preroll_pcm.clear();
-                self.moonshine_window.voiced_samples = 0;
-                self.moonshine_window.quiet_samples = 0;
-                self.moonshine_window.last_decoded_len = 0;
+                self.moonshine_window.clear_window();
                 return Ok(self.moonshine_window.committed.clone());
             }
 
-            // Incremental mid-clause partial decode: ultra-fast 420ms cadence during the first
-            // 3s of speech so 3-word mid-sentence actions trigger WHILE the user is still speaking,
-            // scaling to 700ms (3-5s) and 1000ms (>5s) to stay well faster than real-time on CPU.
-            let cadence = self.model_family.decode_cadence(cur_len, self.moonshine_window.last_decode);
-            let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
-            if voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence {
-                let pcm = self.moonshine_window.window_pcm.clone();
+            if self.moonshine_window.partial_due(self.model_family) {
+                let pcm = self.moonshine_window.window_pcm[..self.moonshine_window.speech_len(self.model_family)].to_vec();
                 let started = Instant::now();
                 let decoded = self.run_oneshot(&pcm)?;
                 self.moonshine_window.last_decode = started.elapsed();
@@ -733,6 +840,16 @@ impl TranscribeEngine {
         }
     }
 
+    /// A cadence partial may lag the user's last word. Only a decode that
+    /// includes the speech tail is suitable for a shorter endpoint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn decoded_through_pause(&self) -> bool {
+        let w = &self.moonshine_window;
+        self.model_family == SttModelFamily::CohereTranscribe2
+            && (w.has_decoded_tail(self.model_family)
+                || (w.window_pcm.is_empty() && !w.committed.is_empty()))
+    }
+
     pub fn finalize(&mut self) -> Result<String> {
         if !self.stream_active {
             return Ok(String::new());
@@ -741,9 +858,11 @@ impl TranscribeEngine {
             let cur_len = self.moonshine_window.window_pcm.len();
             if self.moonshine_window.voiced_samples >= 3_200
                 && cur_len > self.moonshine_window.last_decoded_len
+                && !self.moonshine_window.has_decoded_tail(self.model_family)
             {
+                let len = self.moonshine_window.speech_len(self.model_family);
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                if let Ok(decoded) = self.run_oneshot(&pcm) {
+                if let Ok(decoded) = self.run_oneshot(&pcm[..len]) {
                     self.moonshine_window.active_text = decoded;
                 }
             }
@@ -857,6 +976,8 @@ mod tests {
             ("cohere-transcribe-2.0-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2"),
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
             ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
+            ("parakeet-ultra-Q4_K_M.gguf", SttModelFamily::ParakeetUltra, "Parakeet Ultra"),
+            ("parakeet-tdt-0.6b-v3-Q4_K_M.gguf", SttModelFamily::ParakeetNemotron, "Parakeet Streaming"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
         ] {
             assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));
@@ -867,7 +988,7 @@ mod tests {
     fn qwen3_detects_the_language_and_decodes_short_windows() {
         let qwen = SttModelFamily::Qwen3Asr;
         assert!(qwen.is_windowed());
-        assert_eq!(qwen.language(), None, "a fixed language makes it translate");
+        assert_eq!(qwen.language(false), None, "a fixed language makes it translate");
         assert_eq!(qwen.first_decode_len(), 16_000);
         assert_eq!(qwen.max_window_len(), 128_000);
     }
@@ -882,29 +1003,118 @@ mod tests {
     }
 
     #[test]
+    fn urdu_model_transcribes_with_source_language_even_after_switching_from_vietnamese() {
+        let path = Path::new("whisper-small-Q5_K_M.gguf");
+        let (family, _) = detect_model_family_and_label(path);
+        assert!(family.is_windowed());
+        assert_eq!(family.language(false), Some(c"ur"));
+        assert_eq!(family.language(true), Some(c"ur"));
+        assert_eq!(family.first_decode_len(), 16_000);
+    }
+
+    #[test]
+    fn only_parakeet_ultra_leaves_out_the_silence_after_speech() {
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&[0.1; 16_000], true);
+        assert_eq!(window.speech_len(SttModelFamily::ParakeetUltra), 16_000);
+        window.append_frame(&[0.0; 1_024], false);
+        assert_eq!(window.speech_len(SttModelFamily::ParakeetUltra), 17_024);
+        window.append_frame(&[0.0; 12_000], false);
+        assert_eq!(window.speech_len(SttModelFamily::ParakeetUltra), 18_048);
+        assert_eq!(window.speech_len(SttModelFamily::CohereTranscribe2), 29_024);
+        // A pause inside a sentence stays.
+        window.append_frame(&[0.1; 512], true);
+        assert_eq!(window.speech_len(SttModelFamily::ParakeetUltra), 29_536);
+    }
+
+    #[test]
+    fn vietnamese_only_changes_cohere_source_language() {
+        assert_eq!(SttModelFamily::CohereTranscribe2.language(true), Some(c"vi"));
+        for family in [
+            SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm, SttModelFamily::ParakeetUltra,
+            SttModelFamily::Qwen3Asr, SttModelFamily::ParakeetNemotron, SttModelFamily::Generic,
+        ] {
+            assert_eq!(family.language(true), family.language(false));
+        }
+    }
+
+    #[test]
     fn the_other_models_keep_their_language_and_window() {
         for (family, windowed, language) in [
             (SttModelFamily::CohereTranscribe2, true, None),
             (SttModelFamily::MoonshineStreaming, true, None),
             (SttModelFamily::GigaAm, true, None),
+            (SttModelFamily::ParakeetUltra, true, None),
             (SttModelFamily::ParakeetNemotron, false, Some(c"en")),
             (SttModelFamily::Generic, false, Some(c"en")),
         ] {
-            assert_eq!((family.is_windowed(), family.language()), (windowed, language), "{family:?}");
+            assert_eq!((family.is_windowed(), family.language(false)), (windowed, language), "{family:?}");
             assert_eq!(family.max_window_len(), 192_000, "{family:?}");
         }
     }
 
     #[test]
-    fn only_qwen3_slows_its_partials_to_match_the_decoder() {
+    fn adaptive_cadence_applies_to_qwen3_parakeet_ultra_and_linux_cohere() {
         let (fast, slow) = (Duration::from_millis(100), Duration::from_secs(1));
-        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::MoonshineStreaming] {
+        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::CohereTranscribe2, SttModelFamily::MoonshineStreaming] {
             for (window, expected) in [(48_000, 6_720), (80_000, 11_200), (80_001, 16_000)] {
                 assert_eq!(family.decode_cadence(window, fast), expected, "{family:?}");
             }
         }
         assert_eq!(SttModelFamily::Qwen3Asr.decode_cadence(48_000, slow), 24_000);
+        assert_eq!(SttModelFamily::ParakeetUltra.decode_cadence(48_000, slow), 24_000);
+        let cohere = if cfg!(target_os = "linux") { 24_000 } else { 6_720 };
+        assert_eq!(SttModelFamily::CohereTranscribe2.decode_cadence(48_000, slow), cohere);
         assert_eq!(SttModelFamily::MoonshineStreaming.decode_cadence(48_000, slow), 6_720);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cohere_decodes_once_during_silence_and_keeps_audio_for_corrections() {
+        let family = SttModelFamily::CohereTranscribe2;
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 44_032], true);
+        window.last_decoded_len = window.window_pcm.len();
+        window.active_text = "workspace".into();
+        window.last_decode = Duration::from_secs(1);
+        window.append_frame(&[0.0; 4_608], false);
+        assert!(!window.partial_due(family));
+        assert!(!window.has_decoded_tail(family));
+        window.append_frame(&[0.0; 512], false);
+        assert!(window.partial_due(family));
+        window.last_decoded_len = window.window_pcm.len();
+        window.active_text = "workspace two".into();
+        window.append_frame(&[0.0; 4_096], false);
+        assert!(window.window_pcm.len() >= 51_200);
+        assert!(window.has_decoded_tail(family));
+        assert!(!window.partial_due(family));
+        assert!(!window.has_decoded_tail(SttModelFamily::MoonshineStreaming));
+
+        // Even a very soft voiced correction invalidates the previous result.
+        window.append_frame(&[0.0001; 512], true);
+        assert!(!window.has_decoded_tail(family));
+        assert_eq!(window.window_pcm.len(), 53_760);
+        window.append_frame(&[0.0; 5_120], false);
+        assert!(window.partial_due(family));
+        assert!(!window.has_decoded_tail(family));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cohere_never_reuses_an_empty_decode_or_delays_the_next_utterance() {
+        let family = SttModelFamily::CohereTranscribe2;
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&[0.1; 8_192], true);
+        window.append_frame(&[0.0; 5_120], false);
+        window.last_decoded_len = window.window_pcm.len();
+        window.last_decode = Duration::from_secs(1);
+        window.append_frame(&[0.0; 512], false);
+        assert!(!window.has_decoded_tail(family));
+        assert!(!window.partial_due(family));
+        window.reset();
+        window.append_frame(&[0.1; 8_192], true);
+        assert!(window.partial_due(family));
+        assert!(!window.has_decoded_tail(family));
     }
 
     #[test]

@@ -86,7 +86,7 @@ class Dialogue:
         self.hands_free = False
         self.timing = self.warmup = None
         self.autonomous_seconds = 0
-        self.desktop_session = None
+        self.desktop_session = self.native_idle = None
         self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
@@ -579,6 +579,9 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
+        if self.native_idle:
+            self.native_idle[1].close_idle()
+            self.native_idle = None
         if self.desktop_session:
             self.desktop_session.cancel()
             self.desktop_session = None
@@ -1176,8 +1179,15 @@ class Dialogue:
             return (info["bridge_epoch"] == session[0] and
                     (info["bridge_active"] or info.get("assistant_active") is True))
 
+        previous = None
+        if self.native_idle:
+            prior_session, previous = self.native_idle
+            self.native_idle = None
+            if prior_session != session:
+                previous.close_idle()
+                previous = None
         self.desktop_session = DesktopSession(goal, self.limit, self.autonomous_seconds, authorized,
-                                              lambda: control.client.release_all(timeout=.35))
+                                              lambda: control.client.release_all(timeout=.35), previous)
         self.expiry = clock() + self.autonomous_seconds * 1000
         self.text = self.desktop_session.progress
         self.future = self.pool.submit(self.desktop_session.run)
@@ -1428,6 +1438,8 @@ class Dialogue:
                 self.text = "Autonomous task stopped."
             elif self.future.done():
                 self.text = self.future.result()
+                if task.reuse_until:
+                    self.native_idle = (self.session, task)
                 self.session = self.future = self.desktop_session = None
                 self.activity = ""
                 if self.speaker:
@@ -1436,6 +1448,10 @@ class Dialogue:
                 self.activity = self.text = ("Paused · say resume or stop" if task.paused else task.progress)
             return
         if self.autonomous_seconds:
+            if self.native_idle and (self.native_idle[0] != self._session(control) or self.mic_paused
+                                     or self.voice_offline or not control.client.connected or key in (88, 120)):
+                self.native_idle[1].close_idle()
+                self.native_idle = None
             if self.waiting and (key in (88, 120) or now >= self.capture_deadline):
                 self.interrupt()
             return

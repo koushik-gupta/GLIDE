@@ -12,12 +12,47 @@ pub(crate) struct Paused {
     pub verify: bool,
     pub passes: usize,
     pub round: usize,
-    pub paused_at: std::time::Instant,
+    /// Original timestamp when this goal was first created (never reset on re-pause, preventing zombie loops!).
+    pub created_at: std::time::Instant,
 }
 
-/// True when a paused goal is only a short conversational fragment or complaint
-/// (e.g. `"Bro, it's literally there."`, `"No bro started."`, `"game."`, `"the first repo."`)
-/// that should never be resurrected after another task finishes.
+/// True when `close_cmd` explicitly closes/quits an app or site that `old_goal` was working inside
+/// (e.g. `"Okay, can you close paint now?"` MUST retire paused `"Uh, open paint and draw me a bicycle"`,
+/// and `"Can you close this remote desktop pop-up?"` MUST retire paused `"Open DR / Remote Desktop"`!).
+pub(crate) fn retires_closed_app(old_goal: &str, close_cmd: &str) -> bool {
+    let old = clean(old_goal);
+    let cmd = clean(close_cmd);
+    let is_close = ["close ", "quit ", "exit ", "shut ", "kill "]
+        .iter()
+        .any(|v| cmd.starts_with(v) || cmd.contains(&format!(" {v}")));
+    if !is_close {
+        return false;
+    }
+    const APPS: &[(&str, &[&str])] = &[
+        ("paint", &["paint", "mspaint", "draw", "sketch", "pen"]),
+        ("youtube", &["youtube", "studio", "video"]),
+        ("remote desktop", &["remote desktop", "mstsc", "dr"]),
+        ("notepad", &["notepad"]),
+        ("calculator", &["calculator", "calc"]),
+        ("blender", &["blender"]),
+        ("browser", &["browser", "dia", "chrome", "edge", "firefox", "brave"]),
+        ("linkedin", &["linkedin"]),
+        ("github", &["github"]),
+    ];
+    for (canonical, aliases) in APPS {
+        let cmd_hits = cmd.contains(canonical) || aliases.iter().any(|a| format!(" {cmd} ").contains(&format!(" {a} ")));
+        if cmd_hits {
+            let old_hits = old.contains(canonical) || aliases.iter().any(|a| format!(" {old} ").contains(&format!(" {a} ")));
+            if old_hits {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a paused goal is only a short conversational fragment, trivial 1-step open,
+/// or complaint that should never be resurrected after another task finishes.
 pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
     let low = clean(goal);
     let words: Vec<&str> = low.split_whitespace().collect();
@@ -34,6 +69,28 @@ pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
     {
         return true;
     }
+    // Trivial short navigation/click goals should never haunt the user as zombie paused tasks.
+    if [
+        "open a browser",
+        "open browser",
+        "open my browser",
+        "reopen a browser",
+        "open tab",
+        "click that open tab",
+        "first one",
+        "can you click it",
+        "click it",
+        "of github",
+        "open linkedin",
+        "open dr",
+        "open dia",
+        "open paint",
+    ]
+    .iter()
+    .any(|p| low == *p || low.ends_with(p))
+    {
+        return true;
+    }
     [
         "bro ",
         "bro,",
@@ -45,6 +102,8 @@ pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
         "hello",
         "hi",
         "hey",
+        "oh, that's",
+        "that's a very",
     ]
     .iter()
     .any(|p| low == p.trim() || low.starts_with(p) || low.contains(p))
@@ -61,9 +120,13 @@ pub(crate) fn clears_pending_on_replace(raw_text: &str) -> bool {
         "scrap it",
         "forget it",
         "forget that",
+        "forget everything",
         "never mind",
         "nevermind",
         "scratch that",
+        "scratch everything",
+        "scratch all",
+        "cancel everything",
         "okay now ",
         "okay, now ",
         "ok now ",
@@ -95,7 +158,8 @@ pub(crate) enum Change {
 pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
     let english = glide_core::russian::interpret(&raw)
-        .or_else(|| glide_core::arabic::interpret(&raw));
+        .or_else(|| glide_core::arabic::interpret(&raw))
+        .or_else(|| glide_core::romanian::interpret(&raw));
     let text = english.as_deref().unwrap_or(&raw);
     for marker in [
         " scratch that",
@@ -159,7 +223,10 @@ fn clean(s: &str) -> String {
 /// A VAD boundary after a determiner isn't a new task, even if the
 /// recognizer emitted a final transcript for the first half.
 pub(crate) fn unfinished_request(s: &str) -> bool {
-    if glide_core::russian::is_unfinished(s) || glide_core::arabic::is_unfinished(s) {
+    if glide_core::russian::is_unfinished(s)
+        || glide_core::arabic::is_unfinished(s)
+        || glide_core::romanian::is_unfinished(s)
+    {
         return true;
     }
     let text = clean(s);
@@ -228,6 +295,18 @@ pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
             | "отлично"
             | "круто"
             | "молодец"
+            | "mulțumesc"
+            | "multumesc"
+            | "mulțumesc mult"
+            | "multumesc mult"
+            | "mulțumesc frumos"
+            | "mersi"
+            | "mersi mult"
+            | "bravo"
+            | "super"
+            | "foarte bine"
+            | "excelent"
+            | "perfect, mulțumesc"
     )
 }
 
@@ -655,10 +734,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             "cool ",
             "cool, ",
             "cool. ",
+            "oh ",
+            "oh, ",
             "uh ",
             "um ",
             "so ",
             "well ",
+            "well, ",
             "no ",
             "no, ",
             "bro ",
@@ -721,6 +803,10 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         }
     }
     for phrase in [
+        "scratch everything",
+        "scratch all",
+        "forget everything",
+        "cancel everything",
         "scratch that",
         "scratch this",
         "cancel this",
@@ -744,7 +830,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
                 continue;
             }
             let rest = tail.trim_start_matches([' ', ',', '.']);
-            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).unwrap_or(rest).trim();
+            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).or_else(|| rest.strip_prefix("și ")).unwrap_or(rest).trim();
             let rest_clean = rest
                 .trim_start_matches("scratches ")
                 .trim_start_matches("scratch ")
@@ -1069,6 +1155,35 @@ mod tests {
     }
 
     #[test]
+    fn romanian_follow_ups_reach_the_right_task() {
+        let first = voice(1, "Desenează o casă");
+        for text in ["Și adaugă un coș", "Fă-o roșie", "Da", "Continuă", "Desenează o casă."] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["Deschide calculatorul", "Nu închide fereastra"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        for text in ["Oprește", "Oprește-te!", "Oprește tot", "Anulare"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["Anulează", "Las-o baltă", "Nu mai trebuie"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Anulează sarcina anterioară")), Some(Change::DropPrevious)));
+        for text in ["Mulțumesc!", "Mersi mult.", "Super"] {
+            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        assert!(!is_standalone_acknowledgment("Scrie un răspuns cu mulțumesc"));
+        for text in ["Anulează comanda de pe eMAG", "Nu te opri", "Oprește muzica"] {
+            assert!(!matches!(route(&first, &voice(2, text)),
+                Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Lasă asta, deschide Paint")) else { panic!() };
+        assert_eq!(ev.text, "deschide Paint");
+        assert!(route(&voice(1, "Desenează o"), &voice(2, "casă lângă lac")).is_none());
+    }
+
+    #[test]
     fn voice_pause_before_the_subject_does_not_push_a_task() {
         assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
         assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
@@ -1222,6 +1337,30 @@ mod tests {
         .in_session(9)
         .in_utterance(4);
         assert!(route(&active_after_rev, &next_part).is_none());
+    }
+
+    #[test]
+    fn close_app_and_scratch_everything_retire_paused_tasks() {
+        assert!(retires_closed_app(
+            "Uh, open paint and draw me uh, bicycle",
+            "Okay, can you close paint now?"
+        ));
+        assert!(retires_closed_app(
+            "Open DR",
+            "Can you close this remote desktop pop-up?"
+        ));
+        assert!(!retires_closed_app(
+            "Open GitHub notifications",
+            "Okay, can you close paint now?"
+        ));
+        assert!(is_ephemeral_paused_goal("Can you open a browser?"));
+        assert!(is_ephemeral_paused_goal("Open DR"));
+        assert!(clears_pending_on_replace("Oh, scratch everything. Go to notifications."));
+        let active = voice(1, "Switch account to GameSome");
+        let Some(Change::Replace(ev)) = route(&active, &voice(2, "Oh, scratch everything. Go to notifications.")) else {
+            panic!("expected Replace for 'Oh, scratch everything. Go to notifications.'")
+        };
+        assert_eq!(ev.text, "Go to notifications.");
     }
 }
 

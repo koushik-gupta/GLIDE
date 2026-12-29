@@ -13,6 +13,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "watcher/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "watcher/linux.rs"]
+mod platform;
 
 /// Cloneable subscribe-before-dispatch UIA screen-revision signal (DIVE2.md §Desktop).
 /// Callers subscribe before dispatching an action, inspect once after dispatch, and wake on

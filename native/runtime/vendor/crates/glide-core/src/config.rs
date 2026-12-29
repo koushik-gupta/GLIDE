@@ -16,6 +16,7 @@ pub enum ProviderKind {
     OpenAiByok,
     AnthropicByok,
     GeminiByok,
+    FreebuffByok,
 }
 
 impl ProviderKind {
@@ -45,6 +46,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok,
             ProviderKind::AnthropicByok,
             ProviderKind::GeminiByok,
+            ProviderKind::FreebuffByok,
         ]
     }
 
@@ -61,6 +63,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "openai-byok",
             ProviderKind::AnthropicByok => "anthropic-byok",
             ProviderKind::GeminiByok => "gemini-byok",
+            ProviderKind::FreebuffByok => "freebuff-byok",
         }
     }
 
@@ -77,6 +80,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "OpenAI (BYOK)",
             ProviderKind::AnthropicByok => "Anthropic (BYOK)",
             ProviderKind::GeminiByok => "Gemini (BYOK)",
+            ProviderKind::FreebuffByok => "Freebuff (Codebuff SDK)",
         }
     }
 
@@ -93,6 +97,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "OpenAI",
             ProviderKind::AnthropicByok => "Anthropic",
             ProviderKind::GeminiByok => "Gemini",
+            ProviderKind::FreebuffByok => "Freebuff",
         }
     }
 
@@ -108,6 +113,7 @@ impl ProviderKind {
             "pi" => Some(ProviderKind::Pi),
             "openai" | "openai-byok" => Some(ProviderKind::OpenAiByok),
             "anthropic" | "anthropic-byok" => Some(ProviderKind::AnthropicByok),
+            "freebuff" | "freebuff-byok" => Some(ProviderKind::FreebuffByok),
             "gemini" | "gemini-byok" => Some(ProviderKind::GeminiByok),
             _ => None,
         }
@@ -116,14 +122,19 @@ impl ProviderKind {
     pub fn is_byok(&self) -> bool {
         matches!(
             self,
-            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok
+            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok | ProviderKind::FreebuffByok
         )
+    }
+
+    pub fn supports_cli_isolation(&self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    None,
     Low,
     Medium,
     High,
@@ -133,6 +144,7 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     pub fn as_str(&self) -> &'static str {
         match self {
+            ReasoningEffort::None => "none",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
@@ -142,6 +154,7 @@ impl ReasoningEffort {
 
     pub fn label(&self) -> &'static str {
         match self {
+            ReasoningEffort::None => "Off",
             ReasoningEffort::Low => "Low",
             ReasoningEffort::Medium => "Medium",
             ReasoningEffort::High => "High",
@@ -151,6 +164,9 @@ impl ReasoningEffort {
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "no" | "disabled" | "no-think" | "nothink" | "0" => {
+                Some(ReasoningEffort::None)
+            }
             "low" | "minimal" => Some(ReasoningEffort::Low),
             "medium" | "med" => Some(ReasoningEffort::Medium),
             "high" => Some(ReasoningEffort::High),
@@ -183,6 +199,10 @@ impl Default for HotkeyConfig {
             dive_lens: default_lens_hotkey(),
         }
     }
+}
+
+fn default_pointer_protection() -> bool {
+    cfg!(windows)
 }
 
 fn default_false() -> bool {
@@ -249,8 +269,17 @@ pub struct VoiceConfig {
     /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
+    /// Windows: take the microphone's sound before the driver's noise removal, when the driver allows it
+    #[serde(default)]
+    pub raw_microphone: bool,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
+    /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
+    #[serde(default)]
+    pub cohere_vietnamese: bool,
+    /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
+    #[serde(default)]
+    pub romanian_speech: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -292,43 +321,43 @@ fn default_voice_paths() -> [String; 3] {
 /// Speech library, speech model and voice detector.
 #[cfg(windows)]
 fn default_voice_paths() -> [String; 3] {
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
-        let pack = PathBuf::from(&local_app_data).join(r"GLIDE\voice-0.6");
-        let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
-        let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
-        let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
-        let vad = pack.join("silero_vad.onnx");
-        let dll = pack.join("transcribe.dll");
-        let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed =
-            pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
-        let candidates = [
-            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            format!(r"{local_app_data}\Handy\transcribe.dll"),
-        ];
-        let transcribe_dll_path = candidates
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .cloned()
-            .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
-            cohere
-        } else if let Some(ms) = find_moonshine_medium() {
-            ms
-        } else if let Some(q8) = find_handy_q8_nemotron() {
-            q8
-        } else if installed && legacy_model.is_file() {
-            legacy_model.to_string_lossy().into_owned()
-        } else {
-            cohere_pack.to_string_lossy().into_owned()
-        };
-        [
-            if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
-            stt_model_path,
-            if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
-        ]
+    let base = crate::paths::local_data_root().unwrap_or_default();
+    let pack = base.join("GLIDE").join("voice-0.6");
+    let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
+    let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+    let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+    let vad = pack.join("silero_vad.onnx");
+    let dll = pack.join("transcribe.dll");
+    let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+    let installed =
+        pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
+
+    // Default cleanly to the per-user voice-0.6 pack directory (never hardcoded maintainer paths!).
+    // Probe Handy's installed DLL only if it actually exists on this machine.
+    let handy_dll = base.join("Handy").join("transcribe.dll");
+    let transcribe_dll_path = if pack_runtime || dll.is_file() {
+        dll.to_string_lossy().into_owned()
+    } else if handy_dll.is_file() {
+        handy_dll.to_string_lossy().into_owned()
+    } else {
+        dll.to_string_lossy().into_owned()
+    };
+    let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
+        cohere
+    } else if let Some(ms) = find_moonshine_medium() {
+        ms
+    } else if let Some(q8) = find_handy_q8_nemotron() {
+        q8
+    } else if installed && legacy_model.is_file() {
+        legacy_model.to_string_lossy().into_owned()
+    } else {
+        cohere_pack.to_string_lossy().into_owned()
+    };
+    [
+        transcribe_dll_path,
+        stt_model_path,
+        vad.to_string_lossy().into_owned(),
+    ]
 }
 
 impl Default for VoiceConfig {
@@ -338,8 +367,11 @@ impl Default for VoiceConfig {
             enabled: true,
             always_listening: false,
             input_device: None,
+            raw_microphone: false,
             transcribe_dll_path,
             stt_model_path,
+            cohere_vietnamese: false,
+            romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -362,19 +394,46 @@ pub enum SpeechModel {
     Moonshine,
     GigaAm,
     Qwen3Asr,
+    WhisperUrdu,
+    ParakeetUltra,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 4] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr];
+    pub const ALL: [Self; 6] = [
+        Self::Cohere2Nano,
+        Self::Moonshine,
+        Self::GigaAm,
+        Self::Qwen3Asr,
+        Self::WhisperUrdu,
+        Self::ParakeetUltra,
+    ];
+    /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
+    pub const PRIMARY: [Self; 5] = [
+        Self::Cohere2Nano,
+        Self::GigaAm,
+        Self::Qwen3Asr,
+        Self::WhisperUrdu,
+        Self::ParakeetUltra,
+    ];
+    /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
+    pub const LEGACY: [Self; 1] = [Self::Moonshine];
+
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::Moonshine)
+    }
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-        if name.contains("cohere") {
+        if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
+            Self::WhisperUrdu
+        } else if name.contains("cohere") {
             Self::Cohere2Nano
         } else if name.contains("gigaam") {
             Self::GigaAm
         } else if name.contains("qwen3-asr") {
             Self::Qwen3Asr
+        } else if name.contains("parakeet-ultra") {
+            Self::ParakeetUltra
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -388,6 +447,30 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
             Self::Qwen3Asr => "Qwen3-ASR",
+            Self::WhisperUrdu => "Whisper Small",
+            Self::ParakeetUltra => "Parakeet Ultra",
+        }
+    }
+
+    pub fn language_summary(self) -> &'static str {
+        match self {
+            Self::Cohere2Nano => "14 languages",
+            Self::Moonshine => "English",
+            Self::GigaAm => "Russian + English",
+            Self::Qwen3Asr => "Indonesian + English",
+            Self::WhisperUrdu => "Urdu",
+            Self::ParakeetUltra => "Romanian + 24 languages",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
+            Self::Moonshine => "Moonshine Medium (English)",
+            Self::GigaAm => "GigaAM v4 (Russian + English)",
+            Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
+            Self::WhisperUrdu => "Whisper Small (Urdu)",
+            Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
         }
     }
 
@@ -397,12 +480,15 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
+            Self::WhisperUrdu => "Urdu (PK)",
+            Self::ParakeetUltra => "Parakeet (25 lang)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano | Self::Qwen3Asr => "Q4_K_M",
+            Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
+            Self::WhisperUrdu => "Q5_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
         }
     }
@@ -413,6 +499,8 @@ impl SpeechModel {
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
+            Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
+            Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
         }
     }
 
@@ -420,7 +508,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr => {
+            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra => {
                 let base = crate::paths::local_data_root()?.join("GLIDE");
                 ["models", "voice-0.6"]
                     .iter()
@@ -525,7 +613,12 @@ pub struct ByokConfig {
     #[serde(default)]
     pub gemini_api_key: String,
     #[serde(default)]
+    pub freebuff_api_key: String,
+    #[serde(default)]
     pub gemini_base_url: String,
+    /// The key has the small limits of Google's free tier, so requests are saved
+    #[serde(default)]
+    pub gemini_free_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,6 +660,28 @@ pub struct AppConfig {
     pub provider: ProviderKind,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
+    #[serde(default)]
+    pub codex_fast: bool,
+    /// Disable skills and MCP only for Codex CLI and Claude Code sessions launched by GLIDE.
+    #[serde(default)]
+    pub cli_isolation: bool,
+    /// Master one-click Ultra-Fast preset enabling zero-think Off effort, 0 ms glide, CLI isolation,
+    /// Codex Fast, early navigation, and guarded local Dive-Reflex-0.6B + OneJev-0.8B models.
+    #[serde(default)]
+    pub ultra_fast_mode: bool,
+    /// Enable local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) before cloud LLM calls when installed.
+    #[serde(default)]
+    pub local_reflex_enabled: bool,
+    /// Enable local offline `OneJev-0.8B` multimodal judge (voice aside/nav + visual verification).
+    #[serde(default)]
+    pub onejev_enabled: bool,
+    /// Real-time low-latency profile (0ms cursor glide, steps-first streaming, zero precautionary waits).
+    #[serde(default)]
+    pub realtime_mode: bool,
+    /// Allow guarded reversible navigation (`open_url`/`switch_tab`/`open_app`) from non-hedged cloud thought streams.
+    #[serde(default)]
+    pub speculative_thought_nav: bool,
     /// Zero uses the no-progress guard. Positive custom values remain hard turn limits.
     pub max_steps: usize,
     pub animate_cursor: bool,
@@ -578,7 +693,7 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub streaming_execution: bool,
     /// Strict pointer-independent mode: never move the physical OS cursor; explain when foreground pointer is required
-    #[serde(default = "default_false")]
+    #[serde(default = "default_pointer_protection")]
     pub pointer_independent_mode: bool,
     /// Log local decision controller choices alongside the planner without double-dispatching
     #[serde(default = "default_false")]
@@ -592,6 +707,9 @@ pub struct AppConfig {
     /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
     #[serde(default)]
     pub notch_mode: NotchMode,
+    /// Show a rounded panel with a gap below the top of the usable display.
+    #[serde(default)]
+    pub floating_notch: bool,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
@@ -621,6 +739,14 @@ pub struct AppConfig {
     pub dive4_experiments: Dive4ExperimentsConfig,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
+    /// Ask TypeSafe Jev about ambiguous final transcripts. Credentials stay outside the profile.
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub jev_voice_filter: bool,
+    /// Independently opt into text-only navigation classification after local rules miss.
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub jev_navigation: bool,
     pub byok: ByokConfig,
 }
 
@@ -632,6 +758,13 @@ impl Default for AppConfig {
             provider: ProviderKind::Antigravity,
             model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
+            codex_fast: false,
+            cli_isolation: false,
+            ultra_fast_mode: false,
+            local_reflex_enabled: false,
+            onejev_enabled: false,
+            realtime_mode: false,
+            speculative_thought_nav: false,
             max_steps: 0,
             animate_cursor: true,
             cursor_glide_ms: 180,
@@ -639,11 +772,12 @@ impl Default for AppConfig {
             dom_debounce_ms: 85,
             human_override_enabled: false,
             streaming_execution: true,
-            pointer_independent_mode: false,
+            pointer_independent_mode: default_pointer_protection(),
             controller_observation_mode: false,
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
+            floating_notch: false,
             hide_notch: false,
             answers_on_screen: false,
             close_to_tray: true,
@@ -655,14 +789,66 @@ impl Default for AppConfig {
             dive4_experiments: Dive4ExperimentsConfig::default(),
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
+            #[cfg(target_os = "linux")]
+            jev_voice_filter: false,
+            #[cfg(target_os = "linux")]
+            jev_navigation: false,
             byok: ByokConfig::default(),
         }
     }
 }
 
 impl AppConfig {
+    pub fn codex_fast_enabled(&self) -> bool {
+        self.provider == ProviderKind::Codex && self.codex_fast
+    }
+
+    /// Toggles the master Ultra-Fast preset across all low-latency settings at once.
+    pub fn set_ultra_fast_mode(&mut self, enabled: bool) {
+        self.ultra_fast_mode = enabled;
+        if enabled {
+            self.reasoning_effort = ReasoningEffort::None;
+            self.realtime_mode = true;
+            self.cli_isolation = true;
+            self.speculative_thought_nav = true;
+            self.local_reflex_enabled = true;
+            self.onejev_enabled = true;
+            if self.provider == ProviderKind::Codex {
+                self.codex_fast = true;
+            }
+        } else {
+            self.realtime_mode = false;
+            self.speculative_thought_nav = false;
+            self.local_reflex_enabled = false;
+            self.onejev_enabled = false;
+            if self.reasoning_effort == ReasoningEffort::None {
+                self.reasoning_effort = ReasoningEffort::Low;
+            }
+        }
+    }
+
+    pub fn cli_isolation_enabled(&self) -> bool {
+        self.provider.supports_cli_isolation() && self.cli_isolation
+    }
+
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(target_os = "macos") && self.answers_on_screen
+        cfg!(unix) && self.answers_on_screen
+    }
+
+    /// Sends no request to check the model before a local command, and none for a sentence that is
+    /// still being spoken.
+    pub fn saves_model_requests(&self) -> bool {
+        self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
+    }
+
+    /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
+    pub fn strong_model(&self) -> &str {
+        let chosen = self.stuck_escalation_model.trim();
+        if chosen.is_empty() && self.saves_model_requests() && self.model.contains("flash-lite") {
+            "gemini-helium"
+        } else {
+            chosen
+        }
     }
 
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
@@ -679,6 +865,11 @@ impl AppConfig {
 
     pub fn api(&self) -> &ByokConfig {
         self.account(&self.provider).filter(|a| a.kind.is_byok()).map_or(&self.byok, |a| &a.api)
+    }
+
+    pub fn api_mut(&mut self) -> &mut ByokConfig {
+        let account = self.accounts.iter_mut().find(|a| a.kind.is_byok() && a.kind == self.provider && a.selected);
+        account.map_or(&mut self.byok, |a| &mut a.api)
     }
 
     pub fn save_model(&mut self) {
@@ -757,10 +948,31 @@ impl AppConfig {
                 {
                     cfg.model = "default".to_string();
                 }
+                cfg.replace_retired_gemini_models();
+                cfg.repair_legacy_voice_paths();
                 return cfg;
             }
         }
         Self::default()
+    }
+
+    /// Repairs stale nonexistent legacy maintainer paths persisted by earlier Windows builds (#64).
+    pub fn repair_legacy_voice_paths(&mut self) {
+        let [def_dll, def_model, def_vad] = default_voice_paths();
+        let is_legacy_maintainer = |p: &str| {
+            let low = p.to_ascii_lowercase();
+            (low.contains(r"\localjarvis\") || low.contains("/localjarvis/") || low.contains(r"\users\alish\"))
+                && !std::path::Path::new(p).is_file()
+        };
+        if is_legacy_maintainer(&self.voice.transcribe_dll_path) {
+            self.voice.transcribe_dll_path = def_dll;
+        }
+        if is_legacy_maintainer(&self.voice.stt_model_path) {
+            self.voice.stt_model_path = def_model;
+        }
+        if is_legacy_maintainer(&self.voice.vad_model_path) {
+            self.voice.vad_model_path = def_vad;
+        }
     }
 
     /// Migrates legacy combined Antigravity IDs like `"gemini-helium-low"` into clean base model
@@ -797,6 +1009,21 @@ impl AppConfig {
         }
     }
 
+    /// Google retired Gemini 2.5 Flash and Pro and names these replacements.
+    fn replace_retired_gemini_models(&mut self) {
+        let kind = ProviderKind::GeminiByok;
+        let current = (self.provider == kind).then_some(&mut self.model);
+        let default = self.default_models.get_mut(&kind).map(|(model, _)| model);
+        let accounts = self.accounts.iter_mut().filter(|a| a.kind == kind).map(|a| &mut a.model);
+        for model in current.into_iter().chain(default).chain(accounts) {
+            match model.trim() {
+                "gemini-2.5-flash" => *model = "gemini-3.5-flash-lite".to_string(),
+                "gemini-2.5-pro" => *model = "gemini-3.8-flash".to_string(),
+                _ => {}
+            }
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
@@ -804,6 +1031,18 @@ impl AppConfig {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(body.as_bytes())?;
+        }
+        #[cfg(not(target_os = "linux"))]
         std::fs::write(&path, body)
             .with_context(|| format!("failed to write config {}", path.display()))?;
         Ok(())
@@ -851,6 +1090,39 @@ impl AppConfig {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jev_voice_filter_requires_opt_in_and_survives_reload() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["jev_voice_filter"], false);
+        old.as_object_mut().unwrap().remove("jev_voice_filter");
+        old.as_object_mut().unwrap().remove("jev_navigation");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.jev_voice_filter && !cfg.jev_navigation);
+        cfg.jev_voice_filter = true;
+        let saved = serde_json::to_value(cfg).unwrap();
+        let mut cfg = serde_json::from_value::<AppConfig>(saved).unwrap();
+        assert!(cfg.jev_voice_filter && !cfg.jev_navigation);
+        cfg.jev_navigation = true;
+        cfg.jev_voice_filter = false;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["jev_navigation"], true);
+        assert_eq!(saved["jev_voice_filter"], false);
+        assert!(saved.get("typesafe_api_key").is_none());
+    }
+
+    #[test]
+    fn cohere_vietnamese_is_opt_in_and_persists() {
+        let mut saved = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert_eq!(saved["cohere_vietnamese"], false);
+        saved.as_object_mut().unwrap().remove("cohere_vietnamese");
+        let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
+        assert!(!voice.cohere_vietnamese);
+        voice.cohere_vietnamese = true;
+        let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
+        assert!(loaded.cohere_vietnamese);
+    }
+
     #[test]
     fn accounts_keep_separate_models_and_api_settings() {
         let mut c = AppConfig::default();
@@ -871,6 +1143,74 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_none_roundtrips_and_parses_aliases() {
+        for alias in ["none", "off", "Off", "no-think", "nothink", "disabled", "0"] {
+            assert_eq!(ReasoningEffort::from_str_loose(alias), Some(ReasoningEffort::None));
+        }
+        assert_eq!(ReasoningEffort::None.as_str(), "none");
+        assert_eq!(ReasoningEffort::None.label(), "Off");
+        let json = serde_json::to_string(&ReasoningEffort::None).unwrap();
+        assert_eq!(json, "\"none\"");
+        assert_eq!(serde_json::from_str::<ReasoningEffort>(&json).unwrap(), ReasoningEffort::None);
+    }
+
+    #[test]
+    fn codex_fast_is_opt_in_for_existing_profiles() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["codex_fast"], false);
+        old.as_object_mut().unwrap().remove("codex_fast");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.codex_fast);
+        cfg.provider = ProviderKind::Codex;
+        assert!(!cfg.codex_fast_enabled());
+        cfg.codex_fast = true;
+        assert!(cfg.codex_fast_enabled());
+        cfg.provider = ProviderKind::Claude;
+        assert!(!cfg.codex_fast_enabled());
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert!(serde_json::from_value::<AppConfig>(saved).unwrap().codex_fast);
+    }
+
+    #[test]
+    fn cli_isolation_is_opt_in_for_new_and_existing_profiles() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["cli_isolation"], false);
+        old.as_object_mut().unwrap().remove("cli_isolation");
+        let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.cli_isolation);
+    }
+
+    #[test]
+    fn default_voice_paths_never_hardcode_maintainer_paths_and_migration_heals_them() {
+        let voice = VoiceConfig::default();
+        for p in [&voice.transcribe_dll_path, &voice.stt_model_path, &voice.vad_model_path] {
+            let low = p.to_ascii_lowercase();
+            assert!(!low.contains("localjarvis"), "hardcoded LocalJarvis path leaked: {p}");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.voice.vad_model_path = r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".into();
+        cfg.voice.transcribe_dll_path = r"C:\AppsNew\LocalJarvis\.venv\transcribe.dll".into();
+        cfg.repair_legacy_voice_paths();
+        assert!(!cfg.voice.vad_model_path.to_ascii_lowercase().contains("localjarvis"));
+        assert!(!cfg.voice.transcribe_dll_path.to_ascii_lowercase().contains("localjarvis"));
+    }
+
+    #[test]
+    fn cli_isolation_survives_reload_and_only_applies_to_codex_and_claude() {
+        let cfg = AppConfig { cli_isolation: true, ..AppConfig::default() };
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["cli_isolation"], true);
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        for provider in ProviderKind::all() {
+            cfg.provider = provider.clone();
+            assert_eq!(
+                cfg.cli_isolation_enabled(),
+                matches!(provider, ProviderKind::Codex | ProviderKind::Claude)
+            );
+        }
+    }
+
+    #[test]
     fn default_config_uses_helium_low_and_safe_hotkey() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.provider, ProviderKind::Antigravity);
@@ -883,7 +1223,7 @@ mod tests {
         assert!(!cfg.voice.speaker_filter_enabled);
         assert_eq!(cfg.voice.feedback_mode, VoiceFeedbackMode::Silent);
         assert!(cfg.streaming_execution);
-        assert!(!cfg.pointer_independent_mode);
+        assert_eq!(cfg.pointer_independent_mode, cfg!(windows));
         assert!(cfg.network_health_monitoring);
         assert_eq!(cfg.notch_mode, NotchMode::Compact);
         assert_eq!(cfg.notch_mode.toggled(), NotchMode::Detailed);
@@ -895,26 +1235,70 @@ mod tests {
     }
 
     #[test]
+    fn helium_helps_flash_lite_on_a_free_gemini_key() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::GeminiByok,
+            model: "gemini-3.5-flash-lite".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.strong_model(), "");
+        cfg.api_mut().gemini_free_key = true;
+        assert!(cfg.saves_model_requests());
+        assert_eq!(cfg.strong_model(), "gemini-helium");
+        cfg.model = "gemini-4-carbon".into();
+        assert_eq!(cfg.strong_model(), "");
+        cfg.provider = ProviderKind::OpenAiByok;
+        assert!(!cfg.saves_model_requests());
+        cfg.stuck_escalation_model = "deep-model".into();
+        assert_eq!(cfg.strong_model(), "deep-model");
+    }
+
+    #[test]
+    fn retired_gemini_models_are_replaced() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::GeminiByok,
+            model: "gemini-2.5-flash".into(),
+            ..Default::default()
+        };
+        cfg.save_model();
+        cfg.add_account(ProviderKind::GeminiByok, "Work", "gemini-2.5-pro").unwrap();
+        cfg.replace_retired_gemini_models();
+        assert_eq!(cfg.model, "gemini-3.8-flash");
+        assert_eq!(cfg.accounts[0].model, "gemini-3.8-flash");
+        assert_eq!(cfg.default_models[&ProviderKind::GeminiByok].0, "gemini-3.5-flash-lite");
+
+        for model in ["gemini-3.5-flash-lite", "gemini-4-carbon"] {
+            cfg.model = model.into();
+            cfg.replace_retired_gemini_models();
+            assert_eq!(cfg.model, model);
+        }
+    }
+
+    #[test]
     fn notch_and_tray_preferences_are_independent_and_survive_a_reload() {
         // Configs written before these settings existed must still load cleanly:
         // close_to_tray defaults to true so closing keeps the Dynamic Notch & tray alive,
         // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("floating_notch").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.floating_notch);
         assert!(!cfg.hide_notch);
         assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
 
+        cfg.floating_notch = true;
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(cfg.floating_notch);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }

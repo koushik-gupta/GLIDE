@@ -148,6 +148,36 @@ impl ContextSpeechCorrector {
 
         // 2. Context-aware fuzzy matching against visible UIA labels / active window / custom vocab
         let ctx_snapshot = self.ctx.read().clone();
+        // Contextual phonetic repairs for common Cohere ASR mishears against installed/open apps:
+        // e.g. "open dr" -> "open Dia" when Dia is installed/open, "close pen" -> "close Paint".
+        let has_dia = ctx_snapshot
+            .installed_apps
+            .iter()
+            .chain(ctx_snapshot.visible_labels.iter())
+            .any(|s| s.eq_ignore_ascii_case("dia") || s.to_ascii_lowercase().contains("(dia)"))
+            || ctx_snapshot.active_window_title.to_ascii_lowercase().contains("dia");
+        if has_dia {
+            for &(from, to) in &[("open dr", "open Dia"), ("launch dr", "launch Dia")] {
+                if let Some(updated) = replace_phrase_ci(&working, from, to) {
+                    applied.push((from.to_string(), to.to_string()));
+                    working = updated;
+                }
+            }
+        }
+        let has_paint = ctx_snapshot
+            .installed_apps
+            .iter()
+            .chain(ctx_snapshot.visible_labels.iter())
+            .any(|s| s.to_ascii_lowercase().contains("paint"))
+            || ctx_snapshot.active_window_title.to_ascii_lowercase().contains("paint");
+        if has_paint {
+            for &(from, to) in &[("close pen", "close Paint"), ("open pen", "open Paint")] {
+                if let Some(updated) = replace_phrase_ci(&working, from, to) {
+                    applied.push((from.to_string(), to.to_string()));
+                    working = updated;
+                }
+            }
+        }
         let candidates = build_context_vocabulary(&ctx_snapshot);
         if fuzzy_names && !candidates.is_empty() {
             working = apply_context_vocab(&working, &candidates, &mut applied);
@@ -570,5 +600,20 @@ mod tests {
 
         let c3 = corr.correct("open d3 code");
         assert_eq!(c3.corrected, "open T3 Code");
+    }
+
+    #[test]
+    fn repairs_contextual_dia_and_paint_mishears_when_installed_or_open() {
+        let corr = ContextSpeechCorrector::new();
+        // Without Dia/Paint context, leave "open dr" / "close pen" untouched
+        assert_eq!(corr.correct("Open DR please.").corrected, "Open DR please.");
+        assert_eq!(corr.correct("Okay, can you close pen?").corrected, "Okay, can you close pen?");
+
+        corr.set_installed_apps(vec!["Dia".into(), "Paint".into()]);
+        assert_eq!(corr.correct("Open DR please.").corrected, "open Dia please.");
+        assert_eq!(
+            corr.correct("Okay, can you close pen?").corrected,
+            "Okay, can you close Paint?"
+        );
     }
 }

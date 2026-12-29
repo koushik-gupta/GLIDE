@@ -1,4 +1,11 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
+#[path = "../vendor/app/confirm.rs"]
+mod confirm;
+#[allow(dead_code)]
+#[path = "../vendor/app/mcp.rs"]
+mod mcp;
+#[path = "../vendor/app/voice_route.rs"]
+mod voice_route;
 mod agent;
 mod autonomous;
 mod desktop;
@@ -43,6 +50,8 @@ fn voice(model: SpeechModel, vulkan: bool) -> Result<()> {
     )?;
     let mut steering = IncrementalWordSteerer::new(3);
     let corrector = ContextSpeechCorrector::new();
+    let apps = glide_cursor::AppCatalog::new_indexed();
+    corrector.set_installed_apps(apps.search(None, 200).into_iter().map(|a| a.name).collect());
     let mut input = io::stdin().lock();
     let mut active = None;
     let mut total = 0;
@@ -76,15 +85,7 @@ fn voice(model: SpeechModel, vulkan: bool) -> Result<()> {
         ensure!(pcm.iter().all(|x| x.is_finite()), "invalid audio");
         let partial = engine.feed(&pcm)?;
         let raw = if done { engine.finalize()? } else { partial };
-        let corrected = if ["open ", "launch ", "focus ", "switch to "]
-            .iter()
-            .any(|prefix| raw.to_ascii_lowercase().starts_with(prefix))
-            && raw.split_whitespace().count() <= 5
-        {
-            corrector.correct_with(&raw, false).corrected
-        } else {
-            raw
-        };
+        let corrected = corrector.correct_with(&raw, done).corrected;
         let text = if done {
             active = None;
             steering
@@ -148,6 +149,13 @@ async fn main() -> Result<()> {
             send(json!({"ids":ids,"site":site}))?;
         }
         return Ok(());
+    }
+    if args.get(1).is_some_and(|x| x == "mcp") {
+        ensure!(args.len() == 2, "Only local MCP stdio is supported");
+        return mcp::run_stdio_server().await;
+    }
+    if args.get(1).is_some_and(|x| x == "install-vision") {
+        return install::download_ultra_fast_packs(|p| eprintln!("Local pack {p}%")).await;
     }
     if args.get(1).is_some_and(|x| x == "autonomous") {
         return autonomous::run().await.map_err(|_| anyhow::anyhow!("Desktop session stopped"));

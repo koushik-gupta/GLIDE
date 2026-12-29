@@ -194,15 +194,40 @@ impl IncrementalWordSteerer {
         loop {
             let before = command;
             for filler in [
-                "please ", "okay ", "ok ", "alright ", "uh ", "um ", "so ", "no ", "bro ",
+                "please", "okay", "ok", "alright", "oh", "well", "uh", "um", "so", "no", "bro",
             ] {
                 if let Some(rest) = command.strip_prefix(filler) {
-                    command = rest.trim_start_matches([' ', ',']);
+                    if rest.starts_with([' ', ',']) {
+                        command = rest.trim_start_matches([' ', ',']);
+                    }
                 }
             }
             if command == before {
                 break;
             }
+        }
+        // Hold mid-sentence conversational correction/complaint partials ("No, I said...",
+        // "No, I told you...", "No, this is...", "No, not...", "No way...") until final silence
+        // so one spoken correction never fires 5-7 wasted cloud turns while the user is speaking!
+        if [
+            "no, i said",
+            "no i said",
+            "no, i told",
+            "no i told",
+            "no, this is",
+            "no this is",
+            "no, that's",
+            "no that's",
+            "no, not ",
+            "no not ",
+            "no way",
+            "no, switch ",
+            "no switch ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        {
+            return SteerDecision::None;
         }
         if !self.has_started
             && [
@@ -402,7 +427,8 @@ fn has_actionable_starter(words: &[String]) -> bool {
     }
     if meaningful.len() == 1
         && (glide_core::russian::is_bare_verb(&meaningful[0])
-            || glide_core::arabic::is_bare_verb(&meaningful[0]))
+            || glide_core::arabic::is_bare_verb(&meaningful[0])
+            || glide_core::romanian::is_bare_verb(&meaningful[0]))
     {
         return false;
     }
@@ -468,8 +494,9 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase()
         .replace('’', "'");
-    let clean = glide_core::to_english(&clean).unwrap_or(clean);
-    let text = clean.strip_prefix("please ").unwrap_or(&clean).trim();
+    let translated = glide_core::to_english(&clean);
+    let clean = translated.as_deref().unwrap_or(&clean);
+    let text = clean.strip_prefix("please ").unwrap_or(clean).trim();
 
     if matches!(
         text,
@@ -478,20 +505,33 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         return SteerSignal::Stop;
     }
 
+    #[cfg(not(target_os = "linux"))]
     if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually")
-        || [
-            "wait,",
-            "wait ",
-            "hold on",
-            "actually,",
-            "actually ",
-            "no, wait",
-            "no wait",
-        ]
-        .iter()
-        .any(|p| text.starts_with(p))
+        || ["wait,", "wait ", "hold on", "actually,", "actually ", "no, wait", "no wait"]
+            .iter().any(|p| text.starts_with(p))
     {
         return SteerSignal::Hold;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // A correction with a payload must reach the agenda. A Hold ends the
+        // current turn, so using it for "actually, use Chrome" loses the request.
+        if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually"
+            | "no, wait" | "no wait" | "wait a minute" | "wait a moment" | "wait please")
+            || text.starts_with("hold on ")
+            || text.strip_prefix("wait").is_some_and(|tail| {
+                tail.starts_with([' ', ',']) && (translated.is_some()
+                    || matches!(tail.trim_start_matches([' ', ',']), "pause" | "pause it" | "stop" | "not that" | "no"))
+            })
+        {
+            return SteerSignal::Hold;
+        }
+        if ["actually ", "actually, ", "wait, ", "wait ", "no, wait ", "no, wait, "]
+            .iter().any(|p| text.starts_with(p))
+        {
+            return SteerSignal::Speech;
+        }
     }
 
     if ["while that loads", "while it loads", "while that's loading", "while that is loading", "in the meantime"]
@@ -516,6 +556,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     if is_complete_two_word_local(text)
         && !glide_core::russian::may_continue(raw)
         && !glide_core::arabic::may_continue(raw)
+        && !glide_core::romanian::may_continue(raw)
     {
         return SteerSignal::DirectLocal;
     }
@@ -574,6 +615,7 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 fn is_filler_word(clean: &str) -> bool {
     glide_core::russian::is_filler(clean)
         || glide_core::arabic::is_filler(clean)
+        || glide_core::romanian::is_filler(clean)
         || matches!(
         clean,
         "uh" | "um"
@@ -939,6 +981,34 @@ mod tests {
     }
 
     #[test]
+    fn romanian_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("Oprește.", SteerSignal::Stop),
+            ("Oprește-te!", SteerSignal::Stop),
+            ("Așteaptă puțin", SteerSignal::Hold),
+            ("Stai, nu asta", SteerSignal::Hold),
+            ("Și apoi deschide WhatsApp", SteerSignal::AppendDependency),
+            ("Cât se încarcă, deschide Spotify", SteerSignal::ParallelPrep),
+            ("Păi, poți să", SteerSignal::PrepareSession),
+            ("Deschide", SteerSignal::PrepareSession),
+            ("Deschide calculatorul.", SteerSignal::DirectLocal),
+            ("Derulează în jos.", SteerSignal::DirectLocal),
+            ("Deschide setările.", SteerSignal::Speech),
+            ("Desenează o casă", SteerSignal::Speech),
+            ("Oprește muzica", SteerSignal::Speech),
+            ("Search AI", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Uită de sarcina anterioară, ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Nu închide fereastra asta ", false), SteerDecision::None);
+        // The model still gets the original words.
+        assert!(matches!(s.on_partial("Desenează o casă cu acoperiș ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Desenează o casă"));
+    }
+
+    #[test]
     fn typing_mode_waits_for_word_boundary() {
         let mut s = IncrementalWordSteerer::new(3);
         // "open youtube an" has only 2 complete words until space is pressed
@@ -974,7 +1044,13 @@ mod tests {
         // Stop & Hold bypass word stride immediately
         assert_eq!(classify_speech_signal("Stop"), SteerSignal::Stop);
         assert_eq!(classify_speech_signal("Wait, pause it"), SteerSignal::Hold);
+        assert_eq!(classify_speech_signal("Actually"), SteerSignal::Hold);
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(classify_speech_signal("Actually use Chrome"), SteerSignal::Hold);
+        #[cfg(target_os = "linux")]
+        for correction in ["Actually use Chrome", "Actually, make it blue", "Wait, open Firefox"] {
+            assert_eq!(classify_speech_signal(correction), SteerSignal::Speech, "{correction}");
+        }
         assert_eq!(
             classify_speech_signal("And then open WhatsApp"),
             SteerSignal::AppendDependency
@@ -1073,5 +1149,28 @@ mod tests {
         let (d2, sig2) = s.on_partial_adaptive("Scroll down", false);
         assert_eq!(sig2, SteerSignal::DirectLocal);
         assert!(matches!(d2, SteerDecision::EmitPartial { ref full, .. } if full == "Scroll down"));
+    }
+
+    #[test]
+    fn holds_oh_scratch_and_mid_sentence_corrections_until_final_silence() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Oh, scratch a ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Oh, scratch everything ", false), SteerDecision::None);
+        let fin = s
+            .finalize_utterance("Oh, scratch everything. Go to notifications.")
+            .unwrap();
+        assert_eq!(fin.full, "Oh, scratch everything. Go to notifications.");
+
+        let mut s2 = IncrementalWordSteerer::new(3);
+        assert_eq!(s2.on_partial("No, I said ", false), SteerDecision::None);
+        assert_eq!(
+            s2.on_partial("No, I said switch the account to ", false),
+            SteerDecision::None
+        );
+        let fin2 = s2
+            .finalize_utterance("No, I said switch the account to GameSome.")
+            .unwrap();
+        assert_eq!(fin2.full, "No, I said switch the account to GameSome.");
+        assert!(fin2.text_changed);
     }
 }

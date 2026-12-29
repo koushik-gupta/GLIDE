@@ -13,9 +13,25 @@ const MAX_BYOK_HISTORY_TURNS: usize = 10;
 struct ByokSession {
     model: String,
     system_prompt: String,
+    /// Stable conversation id for gateways that route by session (OpenCode Go's
+    /// `x-opencode-session` header), regenerated whenever the session resets.
+    session_id: String,
     /// Multi-turn `(user_text, assistant_text)` history (prior images omitted to keep payloads fast
     /// while preserving full step memory and prompt prefix KV-cache!).
     turns: Vec<(String, String)>,
+}
+
+/// OpenCode's gateway (zen/go) routes by a stable per-conversation session header.
+pub(crate) fn is_opencode_gateway(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+}
+
+/// Identifies GLIDE to gateways that ask clients to send their own user agent.
+pub(crate) fn glide_user_agent() -> String {
+    format!("glide/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Persistent HTTP/2 keep-alive BYOK client with multi-turn session history, Anthropic prompt
@@ -25,6 +41,11 @@ pub struct WarmByokClient {
     http: reqwest::Client,
     sessions: Arc<Mutex<HashMap<ProviderKind, ByokSession>>>,
     cancel_notify: Arc<Notify>,
+    /// Gemini models that refused a request, and when to ask them again.
+    resting: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Why another Gemini model took the last turn.
+    handover: std::sync::Mutex<Option<String>>,
+    gemini_patience: Duration,
 }
 
 impl Default for WarmByokClient {
@@ -36,6 +57,43 @@ impl Default for WarmByokClient {
 /// How long a provider may go without sending a byte before the request fails.
 /// An idle limit, not a total one, so a long reply that keeps streaming is never cut off.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a Gemini model may stay silent before another one takes the turn.
+const GEMINI_PATIENCE: Duration = Duration::from_secs(25);
+
+/// Google limits each model separately and free keys reach those limits quickly, so other models
+/// that free keys can use take the turn when the chosen one is at its limit, busy or silent.
+fn gemini_stand_ins(model: &str) -> &'static [&'static str] {
+    match model {
+        "gemini-3.5-flash-lite" => &["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"],
+        "gemini-helium" => &["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+        "gemini-3.8-flash" => &["gemini-3.6-flash", "gemini-3.5-flash-lite"],
+        _ => &[],
+    }
+}
+
+/// How long to leave a Gemini model alone after this error. None when another model would not help.
+fn gemini_rest(error: &str) -> Option<Duration> {
+    const HOUR: u64 = 3600;
+    let secs = if error.contains("HTTP 429") {
+        if error.contains(DAILY_LIMIT) {
+            HOUR
+        } else {
+            let wait = error.split_once("Resets in ").and_then(|(_, s)| s.split_once('s')?.0.parse().ok());
+            wait.unwrap_or(60).min(HOUR)
+        }
+    } else if error.contains("HTTP 404") {
+        HOUR
+    } else if error.contains("HTTP 5") || error.contains(SILENT) {
+        60
+    } else {
+        return None;
+    };
+    Some(Duration::from_secs(secs))
+}
+
+const DAILY_LIMIT: &str = "Daily limit.";
+const SILENT: &str = "did not answer in time";
 
 impl WarmByokClient {
     pub fn new() -> Self {
@@ -55,7 +113,26 @@ impl WarmByokClient {
             http,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             cancel_notify: Arc::new(Notify::new()),
+            resting: Default::default(),
+            handover: Default::default(),
+            gemini_patience: GEMINI_PATIENCE,
         }
+    }
+
+    pub fn take_handover(&self) -> Option<String> {
+        self.handover.lock().unwrap().take()
+    }
+
+    /// The chosen model and its stand-ins, without those that are resting.
+    fn gemini_models(&self, chosen: &str, free_key: bool) -> Vec<String> {
+        let stand_ins = if free_key { gemini_stand_ins(chosen) } else { &[] };
+        let resting = self.resting.lock().unwrap();
+        let ready: Vec<String> = std::iter::once(&chosen)
+            .chain(stand_ins)
+            .filter(|m| resting.get(**m).is_none_or(|until| *until <= Instant::now()))
+            .map(|m| m.to_string())
+            .collect();
+        if ready.is_empty() { vec![chosen.to_string()] } else { ready }
     }
 
     pub fn cancel_inflight(&self) {
@@ -83,12 +160,17 @@ impl WarmByokClient {
             images: Vec::new(),
             model: model.to_string(),
             effort,
+            codex_fast: false,
             new_session: true,
         };
         let empty: Vec<(String, String)> = Vec::new();
         let (raw_text, _) = match kind {
-            ProviderKind::OpenAiByok => self.send_openai(byok, &req, &empty, None).await?,
+            ProviderKind::OpenAiByok => {
+                let session = format!("ses_{}", uuid::Uuid::new_v4().simple());
+                self.send_openai(byok, &req, &empty, &session, None).await?
+            }
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
+            ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
             _ => return Err(anyhow!("not a BYOK provider")),
         };
@@ -103,7 +185,7 @@ impl WarmByokClient {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         let started = Instant::now();
-        let history = {
+        let (history, session_id) = {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(kind.clone()).or_default();
             if req.new_session
@@ -113,18 +195,23 @@ impl WarmByokClient {
                 entry.model = req.model.clone();
                 entry.system_prompt = req.system_prompt.clone();
                 entry.turns.clear();
+                entry.session_id.clear();
             }
-            entry.turns.clone()
+            if entry.session_id.is_empty() {
+                entry.session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
+            }
+            (entry.turns.clone(), entry.session_id.clone())
         };
 
         let fut = async {
             match kind {
                 ProviderKind::OpenAiByok => {
-                    self.send_openai(byok, req, &history, delta_tx.as_ref()).await
+                    self.send_openai(byok, req, &history, &session_id, delta_tx.as_ref()).await
                 }
                 ProviderKind::AnthropicByok => {
                     self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
                 }
+                ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &history).await,
                 ProviderKind::GeminiByok => {
                     self.send_gemini(byok, req, &history, delta_tx.as_ref()).await
                 }
@@ -167,6 +254,7 @@ impl WarmByokClient {
         byok: &ByokConfig,
         req: &TurnRequest,
         history: &[(String, String)],
+        session_id: &str,
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
         let key = byok.openai_api_key.trim();
@@ -210,18 +298,27 @@ impl WarmByokClient {
             "stream": true
         });
         if is_openai_reasoning_model(&req.model) {
-            body["reasoning_effort"] = json!(req.effort.as_str());
+            body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
+            if req.effort == ReasoningEffort::None {
+                body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
         } else {
             body["temperature"] = json!(0.1);
+            if req.effort == ReasoningEffort::None {
+                body["max_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
         }
 
-        let resp = self
+        let mut request = self
             .http
             .post(format!("{}/chat/completions", base))
             .bearer_auth(key)
-            .json(&body)
-            .send()
-            .await?;
+            .header("User-Agent", glide_user_agent())
+            .json(&body);
+        if is_opencode_gateway(base) {
+            request = request.header("x-opencode-session", session_id);
+        }
+        let resp = request.send().await?;
         let resp = ensure_success(resp, key).await?;
 
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
@@ -269,12 +366,20 @@ impl WarmByokClient {
         messages.push(json!({ "role": "user", "content": content }));
 
         // Mark system prompt with Anthropic ephemeral prompt caching for ~90% TTFT/token savings!
+        let max_tok = if req.effort == ReasoningEffort::None {
+            byok_max_output_tokens(&req.prompt)
+        } else {
+            4096
+        };
         let mut body = json!({
             "model": req.model,
-            "max_tokens": 4096,
+            "max_tokens": max_tok,
             "stream": true,
             "messages": messages
         });
+        if req.effort == ReasoningEffort::None {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
         if !req.system_prompt.is_empty() {
             body["system"] = json!([{
                 "type": "text",
@@ -330,34 +435,93 @@ impl WarmByokClient {
         parts.push(json!({ "text": req.prompt }));
         contents.push(json!({ "role": "user", "parts": parts }));
 
-        let mut gen_cfg = json!({ "temperature": 0.1 });
-        if let Some(budget) = gemini_thinking_budget(&req.model, req.effort) {
-            gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
-        }
-
-        let mut body = json!({
-            "contents": contents,
-            "generationConfig": gen_cfg
-        });
+        let mut body = json!({ "contents": contents });
         if !req.system_prompt.is_empty() {
             body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
         }
 
-        let url = format!(
-            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-            base, req.model
-        );
-        let resp = self
-            .http
-            .post(url)
-            // reqwest errors include the URL, so the key must not be part of it.
-            .header("x-goog-api-key", key)
-            .json(&body)
-            .send()
-            .await?;
-        let resp = ensure_success(resp, key).await?;
+        let mut models = self.gemini_models(&req.model, byok.gemini_free_key).into_iter().peekable();
+        let mut refusals: Vec<String> = Vec::new();
+        *self.handover.lock().unwrap() = None;
+        loop {
+            let model = models.next().unwrap_or_else(|| req.model.clone());
+            let last = models.peek().is_none();
+            body["generationConfig"] = gemini_generation_config(&model, req.effort);
+            if req.effort == ReasoningEffort::None {
+                body["generationConfig"]["responseMimeType"] = json!("application/json");
+                // Newer models may still think a little, which counts as output.
+                if !takes_thinking_level(&model) {
+                    body["generationConfig"]["maxOutputTokens"] = json!(byok_max_output_tokens(&req.prompt));
+                }
+            }
+            let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
+            let patience = (!last).then_some(self.gemini_patience);
+            let (answer, started) = self.ask_gemini(&url, key, &body, delta_tx, patience).await;
+            let refusal = match &answer {
+                Ok((text, _)) if text.trim().is_empty() => Some("empty answer".to_string()),
+                // After the first word its actions may already run, so an error stands.
+                Err(e) if !started => {
+                    let e = format!("{e:#}");
+                    gemini_rest(&e).map(|rest| {
+                        self.resting.lock().unwrap().insert(model.clone(), Instant::now() + rest);
+                        e
+                    })
+                }
+                _ => None,
+            };
+            if let Some(refusal) = refusal.filter(|_| !last) {
+                refusals.push(format!("{model}: {refusal}"));
+                continue;
+            }
+            if model != req.model {
+                refusals.push(format!("{model} took the turn."));
+                let note = refusals.join("\n");
+                tracing::info!("{note}");
+                *self.handover.lock().unwrap() = Some(note);
+            }
+            return answer;
+        }
+    }
 
-        read_sse_or_json(resp, SseVendor::Gemini, delta_tx).await
+    /// Asks one model. Also tells whether it had started to answer.
+    async fn ask_gemini(
+        &self,
+        url: &str,
+        key: &str,
+        body: &Value,
+        delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
+        patience: Option<Duration>,
+    ) -> (Result<(String, String)>, bool) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let answer = async {
+            // reqwest errors include the URL, so the key must not be part of it.
+            let resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
+            read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx)).await
+        };
+        let silence = tokio::time::sleep(patience.unwrap_or_default());
+        tokio::pin!(answer, silence);
+        let mut started = false;
+        let mut forward = |delta| {
+            started = true;
+            if let Some(tx) = delta_tx {
+                let _ = tx.send(delta);
+            }
+            true
+        };
+        let mut waiting = patience.is_some();
+        loop {
+            tokio::select! {
+                biased;
+                Some(delta) = rx.recv() => waiting &= !forward(delta),
+                res = &mut answer => {
+                    while let Ok(delta) = rx.try_recv() {
+                        forward(delta);
+                    }
+                    return (res, started);
+                }
+                _ = &mut silence, if waiting => return (Err(anyhow!("The model {SILENT}")), false),
+            }
+        }
     }
 }
 
@@ -422,7 +586,7 @@ fn extract_error_detail(body: &str) -> String {
                 }
             }
             if !parts.is_empty() {
-                return truncate_snippet(&parts.join(": "));
+                return truncate_snippet(&parts.join(": ")) + &gemini_limit(err_obj);
             }
         }
         for key in ["error", "message", "detail"] {
@@ -436,6 +600,19 @@ fn extract_error_detail(body: &str) -> String {
     }
     let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_snippet(&collapsed)
+}
+
+/// Which limit was reached and when it ends, from the details of a Google error.
+fn gemini_limit(error: &serde_json::Map<String, Value>) -> String {
+    let Some(details) = error.get("details") else { return String::new() };
+    if details.to_string().contains("PerDay") {
+        return format!(" {DAILY_LIMIT}");
+    }
+    let delay = details.as_array().into_iter().flatten().find_map(|d| d.get("retryDelay")?.as_str());
+    match delay.and_then(|d| d.trim_end_matches('s').parse::<f64>().ok()) {
+        Some(secs) => format!(" Resets in {}s.", secs.ceil().max(1.0)),
+        None => String::new(),
+    }
 }
 
 fn truncate_snippet(s: &str) -> String {
@@ -626,13 +803,63 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || m.starts_with("gpt-6")
 }
 
+fn byok_max_output_tokens(prompt: &str) -> u32 {
+    let low = prompt.to_ascii_lowercase();
+    if low.contains("draw_strokes")
+        || low.contains("mspaint")
+        || low.contains("blender")
+        || low.contains("excalidraw")
+        || low.contains("essay")
+        || low.contains("story")
+    {
+        2048
+    } else {
+        512
+    }
+}
+
+fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
+    if effort == ReasoningEffort::None {
+        let m = model.trim().to_ascii_lowercase();
+        if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+            return "low";
+        }
+    }
+    effort.as_str()
+}
+
+fn takes_thinking_level(model: &str) -> bool {
+    ["gemini-3", "gemini-4", "helium"].iter().any(|family| model.contains(family))
+}
+
+/// Gemini 3 and newer take a thinking level instead of a token budget, and no temperature.
+pub(crate) fn gemini_generation_config(model: &str, effort: ReasoningEffort) -> Value {
+    let m = model.trim().to_ascii_lowercase();
+    if takes_thinking_level(&m) {
+        let level = match effort {
+            // The lowest level there is. Neon and Carbon start at "low".
+            ReasoningEffort::None if m.contains("flash") || m.contains("helium") => "minimal",
+            ReasoningEffort::None => "low",
+            ReasoningEffort::XHigh if m.contains("gemini-3") || m.contains("carbon") => "high",
+            effort => effort.as_str(),
+        };
+        return json!({ "thinkingConfig": { "thinkingLevel": level } });
+    }
+    let mut config = json!({ "temperature": 0.1 });
+    if let Some(budget) = gemini_thinking_budget(&m, effort) {
+        config["thinkingConfig"] = json!({ "thinkingBudget": budget });
+    }
+    config
+}
+
 fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<u32> {
     let m = model.trim().to_ascii_lowercase();
-    if !(m.contains("2.5") || m.contains("gemini-3") || m.contains("gemini-4")) {
+    if !m.contains("2.5") {
         return None;
     }
     let is_flash = m.contains("flash") || m.contains("lite");
     Some(match effort {
+        ReasoningEffort::None => if is_flash { 0 } else { 128 },
         ReasoningEffort::Low => if is_flash { 0 } else { 256 },
         ReasoningEffort::Medium => 1024,
         ReasoningEffort::High => 4096,
@@ -646,6 +873,24 @@ mod tests {
     use crate::types::ChatImage;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn opencode_gateway_uses_its_session_header() {
+        assert!(is_opencode_gateway("https://opencode.ai/inference/go/openai/v1"));
+        assert!(is_opencode_gateway("https://opencode.ai/zen/v1"));
+        assert!(!is_opencode_gateway("https://api.openai.com/v1"));
+        assert!(!is_opencode_gateway("https://notopencode.ai.example/v1"));
+        assert!(glide_user_agent().starts_with("glide/"));
+    }
+
+    #[test]
+    fn no_think_mode_maps_cleanly_for_openai_and_gemini() {
+        assert_eq!(openai_reasoning_effort("gpt-5.4-mini", ReasoningEffort::None), "none");
+        assert_eq!(openai_reasoning_effort("gpt-6-luna", ReasoningEffort::None), "none");
+        assert_eq!(openai_reasoning_effort("o3-mini", ReasoningEffort::None), "low");
+        assert_eq!(gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None), Some(0));
+        assert_eq!(gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None), Some(128));
+    }
 
     async fn spawn_mock_http(
         responses: Vec<(&'static str, String)>,
@@ -735,6 +980,7 @@ mod tests {
                 images: vec![],
                 model: "gpt-5.4-mini".into(),
                 effort: ReasoningEffort::High,
+                codex_fast: false,
                 new_session: true,
             },
         )
@@ -776,6 +1022,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_byok_key_is_not_forwarded_on_a_cross_host_redirect() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let (other, other_srv) = spawn_mock_http(vec![("text/event-stream", sse)]).await;
+        let other_port = other.rsplit(':').next().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:{other_port}/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            req
+        });
+
+        let cfg = ByokConfig {
+            openai_api_key: "sk-test".into(),
+            openai_base_url: base,
+            ..Default::default()
+        };
+        let r = WarmByokClient::new()
+            .send_turn(
+                &ProviderKind::OpenAiByok,
+                &cfg,
+                &TurnRequest {
+                    system_prompt: String::new(),
+                    prompt: "hi".into(),
+                    images: vec![],
+                    model: "openai/gpt-4.1-mini".into(),
+                    effort: ReasoningEffort::Low,
+                    codex_fast: false,
+                    new_session: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"ok\"}");
+
+        let first_req = first.await.unwrap().to_ascii_lowercase();
+        assert!(first_req.contains("authorization: bearer sk-test"));
+        let redirected = other_srv.await.unwrap().remove(0).to_ascii_lowercase();
+        assert!(redirected.starts_with("post /chat/completions"));
+        assert!(!redirected.contains("authorization"));
+        assert!(!redirected.contains("sk-test"));
+    }
+
+    #[tokio::test]
     async fn openai_byok_streams_sse_and_preserves_multiturn_history() {
         let sse1 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\\\"step1\\\"}\"}}]}\n\ndata: [DONE]\n\n".to_string();
         let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"step2\\\"}\"}}]}\n\ndata: [DONE]\n\n".to_string();
@@ -801,6 +1100,7 @@ mod tests {
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 None,
@@ -819,6 +1119,7 @@ mod tests {
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: false,
                 },
                 None,
@@ -866,6 +1167,7 @@ mod tests {
                     }],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 None,
@@ -906,6 +1208,7 @@ mod tests {
                     images: vec![],
                     model: "gemini-2.5-flash".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 None,
@@ -920,6 +1223,29 @@ mod tests {
         assert!(reqs[0].contains("\"thinkingBudget\":0"));
     }
 
+    #[test]
+    fn newer_gemini_models_take_a_thinking_level() {
+        for (model, effort, level) in [
+            ("gemini-helium", ReasoningEffort::Low, "low"),
+            ("gemini-helium", ReasoningEffort::None, "minimal"),
+            ("gemini-4-carbon", ReasoningEffort::None, "low"),
+            ("gemini-helium", ReasoningEffort::XHigh, "xhigh"),
+            ("gemini-4-neon", ReasoningEffort::XHigh, "xhigh"),
+            ("gemini-4-carbon", ReasoningEffort::XHigh, "high"),
+            ("gemini-3.5-flash-lite", ReasoningEffort::XHigh, "high"),
+        ] {
+            assert_eq!(
+                gemini_generation_config(model, effort),
+                json!({ "thinkingConfig": { "thinkingLevel": level } }),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            gemini_generation_config("gemini-2.5-pro", ReasoningEffort::Low),
+            json!({ "temperature": 0.1, "thinkingConfig": { "thinkingBudget": 256 } })
+        );
+    }
+
     /// "Test API" in Settings shows errors as they are, so they must never contain the key.
     #[tokio::test]
     async fn gemini_errors_do_not_contain_the_api_key() {
@@ -930,6 +1256,7 @@ mod tests {
             images: vec![],
             model: "gemini-2.5-flash".into(),
             effort: ReasoningEffort::Low,
+            codex_fast: false,
             new_session: true,
         };
         let config = |base: String| ByokConfig {
@@ -992,6 +1319,171 @@ mod tests {
         assert!(reqs[0].contains("x-goog-api-key: AIza-test"), "{}", reqs[0]);
     }
 
+    /// Answers each request through `reply`, which gets the model name. None keeps the request open.
+    async fn gemini_server(
+        reply: fn(&str) -> Option<(&'static str, &'static str)>,
+    ) -> (ByokConfig, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ByokConfig {
+            gemini_api_key: "AIza-test".into(),
+            gemini_base_url: format!("http://{}", listener.local_addr().unwrap()),
+            gemini_free_key: true,
+            ..Default::default()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut silent = Vec::new();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                // The body ends with the closing brace of the JSON object.
+                while !request.contains("\r\n\r\n{") || !request.ends_with("}}}") {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "{request}");
+                    request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                let model = request.split("/models/").nth(1).unwrap().split(':').next().unwrap().to_string();
+                let answer = reply(&model);
+                log.lock().await.push((model, request));
+                let Some((status, body)) = answer else {
+                    silent.push(sock);
+                    continue;
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                sock.write_all((head + body).as_bytes()).await.unwrap();
+            }
+        });
+        (cfg, seen)
+    }
+
+    const DONE: &str = r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}]}"#;
+
+    fn gemini_turn(model: &str, new_session: bool) -> TurnRequest {
+        TurnRequest {
+            system_prompt: String::new(),
+            prompt: "Go".into(),
+            images: vec![],
+            model: model.into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gemini_model_at_its_limit_hands_over_and_rests() {
+        let (cfg, seen) = gemini_server(|model| {
+            Some(match model {
+                "gemini-3.5-flash-lite" => ("429 Too Many Requests", r#"{"error":{"message":"You exceeded your current quota","details":[{"retryDelay":"23.4s"}]}}"#),
+                "gemini-3.1-flash-lite" => ("503 Service Unavailable", "{}"),
+                _ => ("200 OK", DONE),
+            })
+        })
+        .await;
+        let client = WarmByokClient::new();
+        for new_session in [true, false] {
+            let turn = gemini_turn("gemini-3.5-flash-lite", new_session);
+            let reply = client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.unwrap();
+            assert_eq!(reply.raw_text, "done");
+        }
+        let note = client.take_handover().unwrap();
+        assert!(note.ends_with("gemini-3.6-flash took the turn."), "{note}");
+        let seen = seen.lock().await;
+        let models: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(models, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.6-flash"]);
+        assert!(seen[3].1.contains(r#""text":"done""#), "the stand-in must know the earlier steps");
+    }
+
+    #[tokio::test]
+    async fn only_free_gemini_keys_use_other_models() {
+        let (mut cfg, seen) = gemini_server(|_| Some(("429 Too Many Requests", "{}"))).await;
+        cfg.gemini_free_key = false;
+        let turn = gemini_turn("gemini-helium", true);
+        assert!(WarmByokClient::new().send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
+        assert_eq!(seen.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_silent_or_empty_gemini_model_hands_over() {
+        let (cfg, seen) = gemini_server(|model| match model {
+            "gemini-helium" => None,
+            "gemini-3.8-flash" => Some(("200 OK", r#"{"candidates":[{"finishReason":"STOP"}]}"#)),
+            _ => Some(("200 OK", DONE)),
+        })
+        .await;
+        let mut client = WarmByokClient::new();
+        client.gemini_patience = Duration::from_millis(300);
+        let turn = gemini_turn("gemini-helium", true);
+        let reply = client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.unwrap();
+        assert_eq!(reply.raw_text, "done");
+        let seen = seen.lock().await;
+        let models: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(models, ["gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_gemini_key_is_not_tried_on_other_models() {
+        let (cfg, seen) = gemini_server(|_| Some(("403 Forbidden", "{}"))).await;
+        let turn = gemini_turn("gemini-helium", true);
+        assert!(WarmByokClient::new().send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
+        assert_eq!(seen.lock().await.len(), 1);
+    }
+
+    #[test]
+    fn google_errors_say_which_limit_was_reached() {
+        let detail = |details: &str| {
+            extract_error_detail(&format!(r#"[{{"error":{{"code":429,"message":"Quota exceeded","details":[{details}]}}}}]"#))
+        };
+        let minute = detail(r#"{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"},{"retryDelay":"23.4s"}"#);
+        assert!(minute.ends_with("Quota exceeded Resets in 24s."), "{minute}");
+        assert_eq!(gemini_rest(&format!("HTTP 429 Too Many Requests: {minute}")), Some(Duration::from_secs(24)));
+        let day = detail(r#"{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},{"retryDelay":"9s"}"#);
+        assert_eq!(gemini_rest(&format!("HTTP 429 Too Many Requests: {day}")), Some(Duration::from_secs(3600)));
+        assert_eq!(gemini_rest("HTTP 403 Forbidden"), None);
+    }
+
+    /// Google can list a model that this key can't use, so the test must ask the selected one.
+    #[tokio::test]
+    async fn gemini_connection_test_asks_the_selected_model() {
+        let list = r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#.to_string();
+        let config = |base: String| ByokConfig {
+            gemini_api_key: "AIza-test".into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+
+        let answer = r#"{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"#.to_string();
+        let (base, srv) =
+            spawn_mock_http(vec![("application/json", list.clone()), ("application/json", answer)]).await;
+        let status =
+            crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "gemini-helium").await.unwrap();
+        assert!(status.contains("gemini-helium answered"), "{status}");
+        let reqs = srv.await.unwrap();
+        assert!(reqs[1].starts_with("POST /v1beta/models/gemini-helium:generateContent "), "{}", reqs[1]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let gone = r#"{"error":{"code":404,"message":"This model models/gemini-2.5-flash is no longer available.","status":"NOT_FOUND"}}"#;
+            for (status, body) in [("200 OK", list.as_str()), ("404 Not Found", gone)] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await.unwrap();
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                sock.write_all((head + body).as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+                // Closing with unread request bytes could reset the connection.
+                let _ = sock.read_to_end(&mut Vec::new()).await;
+            }
+        });
+        let err = crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "gemini-2.5-flash")
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(format!("{err:#}").contains("no longer available"), "{err:#}");
+    }
+
     /// Network chunks can end anywhere, including inside a multi-byte UTF-8 character.
     #[tokio::test]
     async fn sse_keeps_characters_split_across_network_chunks() {
@@ -1034,7 +1526,9 @@ mod tests {
                     anthropic_api_key: "test".into(),
                     anthropic_base_url: base.clone(),
                     gemini_api_key: "test".into(),
+                    freebuff_api_key: String::new(),
                     gemini_base_url: base,
+                    gemini_free_key: false,
                 };
                 let request = TurnRequest {
                     system_prompt: String::new(),
@@ -1042,6 +1536,7 @@ mod tests {
                     images: vec![],
                     model: "test-model".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 };
                 let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
@@ -1119,7 +1614,9 @@ mod tests {
                 anthropic_api_key: secret.into(),
                 anthropic_base_url: base.clone(),
                 gemini_api_key: secret.into(),
+                freebuff_api_key: String::new(),
                 gemini_base_url: base,
+                gemini_free_key: false,
             };
             let request = TurnRequest {
                 system_prompt: String::new(),
@@ -1127,6 +1624,7 @@ mod tests {
                 images: vec![],
                 model: "test-model".into(),
                 effort: ReasoningEffort::Low,
+                codex_fast: false,
                 new_session: true,
             };
 

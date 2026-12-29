@@ -64,6 +64,9 @@ pub struct SteerEvent {
     /// (target replacement, cancellation, or reversal). Simple additive extensions retain it.
     #[serde(default)]
     pub intent_generation: u64,
+    /// Queue boundary for Stop, independent of plan revisions within a task.
+    #[serde(skip)]
+    pub queued_epoch: Option<u64>,
     /// Whether this event's transcript text changed relative to the previous emitted event
     /// in the same utterance (false on unchanged final end-of-utterance confirmations).
     #[serde(default = "default_true_bool")]
@@ -105,6 +108,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
             text,
@@ -130,6 +134,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
             text,
@@ -158,6 +163,7 @@ impl SteerEvent {
             utterance: None,
             revision,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
             text,
@@ -183,6 +189,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextPartial,
             text,
@@ -208,6 +215,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextFinal,
             text,
@@ -233,6 +241,7 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::DomChange,
             text,
@@ -258,6 +267,7 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,
             text: raw_s.clone(),
@@ -407,6 +417,12 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    task_active: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    short_pause: Option<fn(&str) -> bool>,
+    #[cfg(target_os = "linux")]
+    early_navigation: Option<fn(&str) -> bool>,
 }
 
 impl Default for SteeringHub {
@@ -427,6 +443,12 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            task_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            short_pause: None,
+            #[cfg(target_os = "linux")]
+            early_navigation: None,
         }
     }
 
@@ -435,6 +457,11 @@ impl SteeringHub {
     }
 
     pub fn send(&self, event: SteerEvent) {
+        let event = {
+            let mut event = event;
+            event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
+            event
+        };
         let _ = self.tx.send(event);
     }
 
@@ -446,6 +473,42 @@ impl SteeringHub {
     /// Returns false when nothing is listening, as in a command-line run without the app window.
     pub fn send_app_commands(&self, commands: &[AppCommand]) -> bool {
         commands.iter().all(|command| self.app_tx.send(*command).is_ok())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_task_active(&self, active: bool) {
+        self.task_active.store(active, Ordering::Release);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn task_active(&self) -> bool {
+        self.task_active.load(Ordering::Acquire) && !self.is_cancelled()
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Let the voice worker consult the same parser as the desktop controller,
+    /// without depending on the agent crate or executing an action.
+    pub fn with_short_pause(mut self, eligible: fn(&str) -> bool) -> Self {
+        self.short_pause = Some(eligible);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn accepts_short_pause(&self, text: &str) -> bool {
+        self.short_pause.is_some_and(|eligible| eligible(text))
+    }
+
+    /// A short pause still finalizes speech. Acting before a pause requires a
+    /// stricter allowlist, shared with the agent's deterministic parser.
+    #[cfg(target_os = "linux")]
+    pub fn with_early_navigation(mut self, eligible: fn(&str) -> bool) -> Self {
+        self.early_navigation = Some(eligible);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn accepts_early_navigation(&self, text: &str) -> bool {
+        self.early_navigation.is_some_and(|eligible| eligible(text))
     }
 
     pub fn reset_for_run(&self) {
@@ -588,4 +651,18 @@ fn intent_generation_advances_on_cancel_and_utterance_end_preserves_unchanged_fl
     assert_eq!(end.revision, 3);
     assert_eq!(end.audio_sample_offset, Some(24_000));
     assert_eq!(end.last_voiced_ms, Some(1450));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_invalidates_queued_commands_even_after_reset() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    hub.send(SteerEvent::voice_final("open files", 2));
+    hub.request_cancel();
+    hub.reset_for_run();
+    assert_ne!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
+    hub.send(SteerEvent::text_final("new command", 2));
+    assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
 }

@@ -11,6 +11,8 @@ use tokio::sync::watch;
 /// model, reasoning effort, and live connection generation (DIVE2.md §1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReadinessKey {
+    pub codex_fast: bool,
+    pub isolated: bool,
     pub provider: ProviderKind,
     pub account_id: Option<uuid::Uuid>,
     pub endpoint_fingerprint: u64,
@@ -29,6 +31,8 @@ impl ReadinessKey {
         connection_generation: u64,
     ) -> Self {
         Self {
+            codex_fast: false,
+            isolated: false,
             endpoint_fingerprint: endpoint_fingerprint(&provider, byok),
             provider,
             account_id,
@@ -54,6 +58,7 @@ fn endpoint_fingerprint(kind: &ProviderKind, byok: &ByokConfig) -> u64 {
             byok.anthropic_base_url.trim().hash(&mut h);
             byok.anthropic_api_key.trim().hash(&mut h);
         }
+        ProviderKind::FreebuffByok => byok.freebuff_api_key.trim().hash(&mut h),
         ProviderKind::GeminiByok => {
             byok.gemini_base_url.trim().hash(&mut h);
             byok.gemini_api_key.trim().hash(&mut h);

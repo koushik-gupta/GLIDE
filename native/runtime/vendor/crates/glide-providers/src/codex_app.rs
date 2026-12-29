@@ -36,11 +36,28 @@ struct ActiveTurn {
     done_tx: Option<oneshot::Sender<TurnDone>>,
 }
 
+// Interrupting a turn can leave late events on the same warm thread.
+#[cfg(target_os = "linux")]
+fn matches_turn(expected: Option<&str>, received: Option<&str>) -> bool {
+    matches!((expected, received), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn warm_thread_drops_unbound_and_previous_turn_events() {
+    assert!(matches_turn(Some("new"), Some("new")));
+    assert!(!matches_turn(Some("new"), Some("old")));
+    assert!(!matches_turn(None, Some("old")));
+    assert!(!matches_turn(Some("new"), None));
+    assert!(!matches_turn(Some(""), Some("")));
+}
+
 /// Persistent warm JSON-RPC 2.0 client for `codex app-server --listen stdio://`.
 /// Eliminates cold `codex exec` process spawns (~6-10s/turn), preserves OpenAI prompt KV-cache
 /// across turns on a persistent thread, overrides Codex's heavy coding base instructions with
 /// GLIDE's compact `SYSTEM_PROMPT`, streams live deltas, and supports instant `turn/interrupt`.
 pub struct WarmCodexClient {
+    pub(crate) isolated: bool,
     cwd: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
@@ -55,7 +72,43 @@ pub struct WarmCodexClient {
     standby_thread: Arc<Mutex<Option<StandbyThread>>>,
 }
 
+fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
+    // An empty map merges with the user's entries. Override every server explicitly.
+    let servers = config.pointer("/config/mcp_servers").and_then(Value::as_object)
+        .context("Codex did not return its effective MCP configuration")?;
+    let disabled = servers.keys().map(|name| (name.clone(), json!({"enabled": false})))
+        .collect::<serde_json::Map<_, _>>();
+    let groups = skills["data"].as_array().filter(|v| v.len() == 1)
+        .context("Codex did not report skills for this directory")?;
+    let paths = groups[0]["skills"].as_array().context("Incomplete Codex skills response")?;
+    let mut rules = Vec::with_capacity(paths.len());
+    for skill in paths {
+        let path = skill["path"].as_str().filter(|s| !s.is_empty())
+            .context("Codex reported a skill without a path")?;
+        rules.push(json!({"path": path, "enabled": false}));
+    }
+    Ok(json!({
+        "notify": [], "mcp_servers": disabled,
+        "skills.config": rules, "skills.include_instructions": false,
+        "skills.bundled.enabled": false, "cloud.skills.enabled": false,
+        "features.apps": false, "features.plugins": false, "features.hooks": false
+    }))
+}
+
 impl WarmCodexClient {
+    pub(crate) async fn connect_isolated(account: Option<uuid::Uuid>) -> Result<Self> {
+        // Keep the user's existing login, model cache and managed policies. Do not retry
+        // without these flags on older CLIs that do not support them.
+        let mut client = Self::connect_with_args(account, &[
+            "app-server", "--listen", "stdio://", "-c", "notify=[]",
+            "--disable", "plugins", "--disable", "apps", "--disable", "hooks",
+            "-c", "skills.bundled.enabled=false", "-c", "cloud.skills.enabled=false",
+            "-c", "skills.include_instructions=false",
+        ]).await?;
+        client.isolated = true;
+        Ok(client)
+    }
+
     pub async fn connect(account: Option<uuid::Uuid>) -> Result<Self> {
         let fast_args: &[&str] = &[
             "app-server",
@@ -187,6 +240,10 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
+                                    #[cfg(target_os = "linux")]
+                                    if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
+                                        continue;
+                                    }
                                     let _ = active.delta_tx.send(TurnDelta::Text(delta.to_string()));
                                 }
                             }
@@ -202,6 +259,10 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
+                                    #[cfg(target_os = "linux")]
+                                    if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
+                                        continue;
+                                    }
                                     let _ =
                                         active.delta_tx.send(TurnDelta::Thought(delta.to_string()));
                                 }
@@ -224,6 +285,10 @@ impl WarmCodexClient {
                                     let mut guard = active_bg.lock().await;
                                     if let Some(active) = guard.as_mut() {
                                         if active.thread_id == tid {
+                                            #[cfg(target_os = "linux")]
+                                            if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
+                                                continue;
+                                            }
                                             active.fallback_text = txt.to_string();
                                         }
                                     }
@@ -255,11 +320,14 @@ impl WarmCodexClient {
                         let finished = {
                             let mut guard = active_bg.lock().await;
                             let matches_active = guard.as_ref().is_some_and(|a| {
-                                a.thread_id == tid
-                                    && match (a.turn_id.as_deref(), completed_turn_id) {
-                                        (Some(exp), Some(got)) => exp == got,
-                                        _ => true,
-                                    }
+                                #[cfg(target_os = "linux")]
+                                let same_turn = matches_turn(a.turn_id.as_deref(), completed_turn_id);
+                                #[cfg(not(target_os = "linux"))]
+                                let same_turn = match (a.turn_id.as_deref(), completed_turn_id) {
+                                    (Some(exp), Some(got)) => exp == got,
+                                    _ => true,
+                                };
+                                a.thread_id == tid && same_turn
                             });
                             if matches_active {
                                 guard.take()
@@ -302,6 +370,7 @@ impl WarmCodexClient {
         });
 
         let client = Self {
+            isolated: false,
             cwd,
             stdin,
             pending,
@@ -386,7 +455,8 @@ impl WarmCodexClient {
         system_prompt: &str,
     ) -> Result<()> {
         let clean_model = normalize_codex_model(model);
-        if let Some(ref existing) = *self.standby_thread.lock().await {
+        let mut standby = self.standby_thread.lock().await;
+        if let Some(ref existing) = *standby {
             if existing.model == clean_model
                 && existing.effort == effort
                 && existing.system_prompt == system_prompt
@@ -394,8 +464,16 @@ impl WarmCodexClient {
                 return Ok(());
             }
         }
+        // On Linux, hold the guard through thread/start so an arriving turn joins
+        // this preparation. Other platforms keep their existing lock lifetime.
+        #[cfg(not(target_os = "linux"))]
+        drop(standby);
         let tid = self.create_thread(&clean_model, system_prompt).await?;
-        *self.standby_thread.lock().await = Some(StandbyThread {
+        #[cfg(not(target_os = "linux"))]
+        {
+            standby = self.standby_thread.lock().await;
+        }
+        *standby = Some(StandbyThread {
             thread_id: tid,
             model: clean_model,
             effort,
@@ -419,6 +497,16 @@ impl WarmCodexClient {
         });
         if !model.is_empty() && model != "default" {
             params["model"] = json!(model);
+        }
+        if self.isolated {
+            // Refresh at thread creation, including standby threads, so newly installed
+            // extensions never slip into a reused app-server process.
+            let timeout = Duration::from_secs(8);
+            let (config, skills) = tokio::try_join!(
+                self.request("config/read", json!({"cwd": self.cwd}), timeout),
+                self.request("skills/list", json!({"cwds": [&self.cwd], "forceReload": true}), timeout)
+            )?;
+            params["config"] = isolated_thread_config(&config, &skills)?;
         }
         let resp = self
             .request("thread/start", params, Duration::from_secs(20))
@@ -590,6 +678,7 @@ impl WarmCodexClient {
             if !clean_model.is_empty() && clean_model != "default" {
                 turn_params["model"] = json!(clean_model);
             }
+            apply_codex_fast(&mut turn_params, req.codex_fast);
 
             let start_res = self
                 .request("turn/start", turn_params, Duration::from_secs(15))
@@ -644,6 +733,14 @@ impl WarmCodexClient {
                 text = done.fallback_text;
             }
 
+            // A failed/interrupted turn can still contain a syntactically valid
+            // partial plan. Never treat its remaining steps as a completed batch.
+            #[cfg(target_os = "linux")]
+            if done.status != "completed" && !text.trim().is_empty() {
+                return Err(anyhow!("Codex turn {}: {}", done.status,
+                    done.error.as_deref().unwrap_or("incomplete response")));
+            }
+
             if done.status == "failed" && text.trim().is_empty() {
                 let emsg = done
                     .error
@@ -670,6 +767,13 @@ impl WarmCodexClient {
     }
 }
 
+fn apply_codex_fast(params: &mut Value, fast: bool) {
+    // A thread-level serviceTier would leak priority into later turns on reuse.
+    if fast {
+        params["serviceTierForTurn"] = json!("priority");
+    }
+}
+
 fn normalize_codex_model(model: &str) -> String {
     let trimmed = model.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
@@ -681,7 +785,7 @@ fn normalize_codex_model(model: &str) -> String {
 
 fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
     match effort {
-        ReasoningEffort::Low => "none",
+        ReasoningEffort::None | ReasoningEffort::Low => "none",
         ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh => "concise",
     }
 }
@@ -765,6 +869,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_is_scoped_to_one_turn_and_preserves_reasoning() {
+        for fast in [true, false] {
+            let mut params = json!({"effort":"high", "model":"model"});
+            apply_codex_fast(&mut params, fast);
+            assert_eq!(params["effort"], "high");
+            assert_eq!(params["model"], "model");
+            assert!(params.get("serviceTier").is_none());
+            assert_eq!(params.get("serviceTierForTurn"), fast.then(|| json!("priority")).as_ref());
+        }
+    }
+
+    #[test]
     fn builds_compact_base_instructions_and_image_detail_tiers() {
         let base = codex_base_instructions("SYS");
         assert!(base.contains("Never invoke built-in shell"));
@@ -789,6 +905,7 @@ mod tests {
 
     #[test]
     fn disables_reasoning_summary_on_low_for_min_latency_and_declines_approvals() {
+        assert_eq!(codex_reasoning_summary(ReasoningEffort::None), "none");
         assert_eq!(codex_reasoning_summary(ReasoningEffort::Low), "none");
         assert_eq!(codex_reasoning_summary(ReasoningEffort::Medium), "concise");
 
@@ -796,4 +913,27 @@ mod tests {
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["decision"], "decline");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_thread_disables_each_inherited_server_and_skill_without_forwarding_secrets() {
+    let servers = json!({"config": {"mcp_servers": {
+        "demo": {"command": "private", "env": {"TOKEN": "secret"}},
+        "other": {"url": "private"}
+    }}});
+    let skills = json!({"data": [{"skills": [
+        {"path": "/home/demo/.agents/skills/a/SKILL.md"},
+        {"path": "/profile/skills/b/SKILL.md", "enabled": false}
+    ]}]});
+    let cfg = isolated_thread_config(&servers, &skills).unwrap();
+    assert_eq!(cfg["mcp_servers"], json!({"demo":{"enabled":false},"other":{"enabled":false}}));
+    assert!(!cfg.to_string().contains("secret"));
+    assert_eq!(cfg["skills.config"].as_array().unwrap().len(), 2);
+    assert_eq!(cfg["skills.config"][0]["enabled"], false);
+    assert_eq!(cfg["skills.include_instructions"], false);
+    assert_eq!(cfg["features.hooks"], false);
+    assert!(isolated_thread_config(&json!({}), &skills).is_err());
+    assert!(isolated_thread_config(&servers, &json!({"data": []})).is_err());
+    assert!(isolated_thread_config(&servers, &json!({"data":[{"skills":[{}]}]})).is_err());
 }

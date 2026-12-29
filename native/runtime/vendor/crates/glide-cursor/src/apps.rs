@@ -11,6 +11,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "apps/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "apps/linux.rs"]
+mod platform;
 
 use platform::shell_execute;
 
@@ -44,7 +47,6 @@ impl AppCatalog {
         platform::index_start_apps_uwp(&catalog);
         catalog
     }
-
     pub fn new_indexed() -> Self {
         let catalog = Self::default();
         catalog.refresh_fast();
@@ -143,7 +145,19 @@ impl AppCatalog {
 
     pub fn open_url(url: &str) -> Result<String> {
         let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") || trimmed.starts_with("mailto:") || trimmed.starts_with("ms-") {
+        let normalized = if trimmed.contains("://") || trimmed.contains(':') && !trimmed.starts_with('/') {
+            let low = trimmed.to_ascii_lowercase();
+            // Strict scheme allowlist (#62): block file://, javascript:, ms-msdt:, search-ms:, cmd:, etc.
+            let allowed = low.starts_with("https://")
+                || low.starts_with("http://")
+                || low.starts_with("mailto:")
+                || low.starts_with("ms-settings:");
+            if !allowed {
+                return Err(anyhow!(
+                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
+                    trimmed
+                ));
+            }
             trimmed.to_string()
         } else {
             format!("https://{}", trimmed)
@@ -343,14 +357,22 @@ mod tests {
     fn fast_catalog_indexes_builtins_and_resolves_known_folders() {
         let cat = AppCatalog::default();
         cat.refresh_fast();
-        let calc = cat.search(Some("calc"), 3);
+        #[cfg(target_os = "linux")]
+        let (query, name) = ("File Manager", "File Manager");
+        #[cfg(not(target_os = "linux"))]
+        let (query, name) = ("calc", "Calculator");
+        let calc = cat.search(Some(query), 3);
         assert!(!calc.is_empty());
-        assert_eq!(calc[0].name, "Calculator");
+        assert_eq!(calc[0].name, name);
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));
         assert!(is_self_app_name("GLIDE"));
         assert!(is_self_app_name("glide.exe"));
         assert!(cat.launch_app("GLIDE", None).is_err());
+        // Unsafe URI schemes MUST be rejected by open_url (#62)
+        for bad in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-msdt:/id", "search-ms:query=pass"] {
+            assert!(AppCatalog::open_url(bad).is_err(), "expected open_url to reject {bad}");
+        }
     }
 }

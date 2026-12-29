@@ -1,12 +1,21 @@
 mod shapes;
 mod bot;
+#[cfg(target_os = "linux")]
+mod linux_board;
+#[cfg(target_os = "linux")]
+mod linux_blocks;
+#[cfg(target_os = "linux")]
+mod linux_gameplay;
 mod search;
 mod agenda;
 mod local;
 pub use local::known_site_url;
+#[cfg(target_os = "linux")]
+mod jev_navigation;
 #[cfg(test)]
 mod dive4_tests;
 pub mod arena;
+mod consent;
 pub mod controller;
 pub mod draft_stream;
 pub mod executor;
@@ -20,9 +29,11 @@ pub mod observer;
 pub mod plan_guard;
 pub mod prepare;
 pub mod prompt;
+pub mod reflex_guard;
 pub mod sandbox;
 pub mod settle;
 pub mod task_record;
+pub mod thought_spec;
 pub mod tictactoe;
 pub mod verify;
 

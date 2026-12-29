@@ -12,6 +12,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "sandbox/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "sandbox/linux.rs"]
+mod platform;
 
 pub use platform::run_sandbox_window_process;
 
@@ -200,6 +203,10 @@ pub async fn run_sandbox_deterministic_tests(
 
     // Test direct UIA typing, clicking, toggling, and incrementing
     let t2 = Instant::now();
+    #[cfg(target_os = "linux")]
+    let independent = AppConfig { pointer_independent_mode: true, ..cfg.clone() };
+    #[cfg(target_os = "linux")]
+    let cfg = &independent;
     let mut current_snap = snap;
     if let Some(eid) = edit_id {
         if let Ok(r) = harness
@@ -235,7 +242,7 @@ pub async fn run_sandbox_deterministic_tests(
             cfg,
         )
         .await;
-    let _ = harness
+    let _increment = harness
         .executor
         .execute(
             "click",
@@ -245,8 +252,21 @@ pub async fn run_sandbox_deterministic_tests(
         )
         .await;
 
+    #[cfg(target_os = "linux")]
+    {
+        // GTK may complete accessibility activation after the button animation.
+        // Wait for the state change, without ever issuing a second click.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while sandbox.state().counter == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     tokio::time::sleep(Duration::from_millis(120)).await;
     let st = sandbox.state();
+    #[cfg(target_os = "linux")]
+    let passed = st.submitted_text == "GLIDE Fast" && st.turbo_enabled && st.counter == 1;
+    #[cfg(not(target_os = "linux"))]
     let passed = st.submitted_text == "GLIDE Fast" && st.turbo_enabled && st.counter >= 1;
     results.push(TestCaseResult {
         name: "Sandbox Native UIA Execution (Type + Submit + Toggle + Click)".into(),
@@ -254,15 +274,29 @@ pub async fn run_sandbox_deterministic_tests(
         passed,
         steps: 4,
         duration_ms: t2.elapsed().as_millis() as u64,
+        #[cfg(not(target_os = "linux"))]
         details: st.status_label,
+        #[cfg(target_os = "linux")]
+        details: match _increment {
+            Ok(action) => format!("{} | {}", st.status_label, action.output),
+            Err(error) => format!("{} | Increment failed: {error:#}", st.status_label),
+        },
         run_id: None,
     });
 
-    // Exercise the fallback directly, without a UIA ID. Verify the actual button
-    // received it and observe the cursor without moving it, even to restore it.
+    // Exercise a coordinate click without supplying a UIA ID. The Linux
+    // independent path must resolve the control without pointer injection.
     let pointer = glide_cursor::cursor_pos;
     let begin = Instant::now();
     let before = pointer();
+    #[cfg(target_os = "linux")]
+    let pressed = if let Some(n) = current_snap.find_node(None, Some("Increment Counter")) {
+        let (x, y) = n.center();
+
+        harness.executor.execute("click", &serde_json::json!({"x": x, "y": y}),
+            Some(&current_snap), cfg).await.is_ok()
+    } else { false };
+    #[cfg(not(target_os = "linux"))]
     let pressed = current_snap.find_node(None, Some("Increment Counter")).is_some_and(|n| {
         let (x,y) = n.center();
         glide_cursor::mouse_click(sandbox.hwnd, x, y, false, false).is_ok()

@@ -9,11 +9,17 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "input/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "input/linux.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+pub use platform::{independent_score_tap, independent_tap};
 
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
-    mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_scroll, relative_move, send_hotkey,
-    type_unicode_text, window_tap,
+    mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, mouse_scroll,
+    relative_move, send_hotkey, type_unicode_text, window_tap,
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -131,7 +137,7 @@ impl EaseCurve {
 pub fn ensure_foreground_pointer_allowed(pointer_independent_mode: bool, action: &str) -> Result<()> {
     if pointer_independent_mode {
         return Err(anyhow!(
-            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. Enable foreground pointer gestures in Settings to allow it.",
+            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. To allow it, turn off Keep my mouse free in Settings > Controls.",
             action
         ));
     }
@@ -557,9 +563,33 @@ mod tests {
         assert_eq!(released, (1, 1));
         assert_eq!(held_inputs_count(), (0, 0));
     }
+    #[test]
+    fn split_combo_normalizes_w3c_arrow_and_navigation_aliases() {
+        assert_eq!(split_combo("arrowleft").unwrap(), vec!["left"]);
+        assert_eq!(split_combo("ArrowRight").unwrap(), vec!["right"]);
+        assert_eq!(split_combo("ctrl+arrow_up").unwrap(), vec!["ctrl", "up"]);
+        assert_eq!(split_combo("shift+arrowdown").unwrap(), vec!["shift", "down"]);
+        assert_eq!(split_combo("spacebar").unwrap(), vec!["space"]);
+        assert_eq!(split_combo("ctrl+page_down").unwrap(), vec!["ctrl", "pagedown"]);
+    }
 }
 
-/// Splits `"ctrl+shift+["` or `"ctrl++"` into lowercase key names.
+/// Normalizes common W3C/LLM key aliases (`arrowleft`, `arrow_up`, `spacebar`, `page_down`)
+/// into the canonical short key names supported on Windows, macOS, and Linux.
+fn normalize_key_alias(raw: &str) -> String {
+    match raw {
+        "arrowleft" | "arrow_left" | "leftarrow" => "left".to_string(),
+        "arrowright" | "arrow_right" | "rightarrow" => "right".to_string(),
+        "arrowup" | "arrow_up" | "uparrow" => "up".to_string(),
+        "arrowdown" | "arrow_down" | "downarrow" => "down".to_string(),
+        "spacebar" => "space".to_string(),
+        "page_up" => "pageup".to_string(),
+        "page_down" => "pagedown".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Splits `"ctrl+shift+["` or `"ctrl++"` into normalized lowercase key names.
 fn split_combo(combo: &str) -> Result<Vec<String>> {
     let trimmed = combo.trim();
     if trimmed.is_empty() {
@@ -569,13 +599,21 @@ fn split_combo(combo: &str) -> Result<Vec<String>> {
     if trimmed == "+" {
         parts.push("+".to_string());
     } else if let Some(prefix) = trimmed.strip_suffix("++") {
-        for p in prefix.split('+').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-            parts.push(p);
+        for p in prefix
+            .split('+')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(normalize_key_alias(&p));
         }
         parts.push("+".to_string());
     } else {
-        for p in trimmed.split('+').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-            parts.push(p);
+        for p in trimmed
+            .split('+')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(normalize_key_alias(&p));
         }
     }
     if parts.is_empty() {
