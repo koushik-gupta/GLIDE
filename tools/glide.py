@@ -804,8 +804,6 @@ class Dialogue:
         elif task.tool in ("web", "observe", "draft", "syntax"):
             self.activity = {"web": "Checking browser", "observe": "Reading Notepad",
                              "draft": "Creating local draft", "syntax": "Checking syntax"}[task.tool]
-        elif task.tool == "search":
-            self.activity = "Searching " + ("YouTube" if task.target == "youtube" else "Google")
         elif task.tool in ("refresh", "status", "files", "apps"):
             self.activity = task.label
         elif task.tool in ("visit", "domain"):
@@ -925,8 +923,15 @@ class Dialogue:
                     return
                 catalog = self.runner.catalog if isinstance(self.runner, Runner) else ()
                 native = isinstance(self.runner, Runner) and self.runner.desktop and self.session
+                paired = isinstance(self.runner, Runner) and self.runner.browser is not None
+                if paired:
+                    self.runner.browser.scope = uuid.uuid4().hex
                 try:
-                    task = classify(text, self.limit, catalog)
+                    task = classify(text, self.limit, catalog, browser=paired)
+                    if paired and task == "planner" and self.history and refers_back(text) and ordinary_question(text):
+                        task = None
+                    if paired and task == "planner":
+                        self.dynamic_request = True
                 except Refused:
                     lookup = agent_discovery.lookup(text) if native else None
                     if not lookup:
@@ -1605,7 +1610,7 @@ if __name__ == "__main__":
     parser.add_argument("--feedback", choices=("silent", "brief", "conversation"), default="conversation")
     parser.add_argument("--barge-in", action="store_true", help="Listen for stops and spoken clarifications while busy (headset recommended)")
     parser.add_argument("--no-speech", action="store_true", help="Display assistant replies silently")
-    parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for YouTube playback with --browser")
+    parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for navigation with --browser")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when a model is configured")

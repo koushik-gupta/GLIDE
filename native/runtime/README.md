@@ -74,7 +74,7 @@ For development, run `cargo test --locked --manifest-path native/runtime/Cargo.t
 | “Show me where the Settings button is” | Show a temporary click-through box for a unique accessible name. For ambiguous names use “list controls” first. |
 | “Switch to the Gmail tab” | Require confirmation, match one accessible tab in the foreground browser, select it without cursor input and check the selected title. |
 | “What changed in this window?” | With `--watch-workspace`, compare the last two distinct sets of up to 32 filtered control names. Switching windows or titles invalidates the comparison. |
-| “Search YouTube for Python and play the second video” | Use the paired browser, check the result twice, then check playback. First, second and third are supported. Browser autoplay policy can prevent playback. |
+| “Search YouTube for Python and play the second video” | With the model and optional HTTPS access configured, review a search followed by a ranked result action. The extension checks the target and playback. Autoplay restrictions can prevent verification. |
 | “Create a draft saying First paragraph”, “Append Second paragraph to my draft”, “Undo last draft edit” | Confirm each change. Every revision creates a separate text file. The current session retains up to five versions in memory. No existing files are overwritten. |
 | “Read the README” or “List project files” | Set `$env:GLIDE_PROJECT = (Get-Location).Path` before launch in a trusted project. Approve the local read. The bundled MCP server exposes only the configured root’s README.md preview and a limited source file listing for these commands. |
 

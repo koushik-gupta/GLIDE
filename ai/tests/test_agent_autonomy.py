@@ -185,7 +185,7 @@ def test_empty_browser_read_can_replan_to_a_local_read(live, monkeypatch):
     d.runner.browser.run.return_value = Outcome("private result", observation="empty")
     d.runner.mcp.tools.return_value = [schema("system_status")]
     d.runner.mcp.call = Mock(return_value={"cpu":3, "memory":20})
-    calls = model(monkeypatch, (["Read visible headings of the connected HTTPS tab locally"], False),
+    calls = model(monkeypatch, (["Browser read"], False),
                   (["system_status"], False))
     d.typed("Inspect the current page or report system usage", c)
     pump(d, c, lambda: d.proposal or not d.agent)

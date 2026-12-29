@@ -377,13 +377,12 @@ def test_select_current_results_without_pointer_or_new_search(phrase, rank, monk
     from voice.commands import interpret
     body = addressed(phrase)
     assert body and not interpret(body)
-    step, = classify(body, 5).steps
-    assert step.automatic and step.target == "select"
-    monkeypatch.setattr(agent_browser, "sleep", lambda _: None)
-    request = Mock(return_value={"ok":True,"playing":True})
+    from agent_web import make
+    step = make("play",{"role":"result","position":rank},body)
+    request = Mock(side_effect=[{"started":True},{"ticket":"once","host":"example.org","destination":"","target":"Lesson"}, {"applied":True},{"ok":True}])
     assert agent_browser.automate(step, lambda:True, request).verified
-    assert [c.args[1] for c in request.call_args_list] == ["select","candidate","commit","playing"]
-    assert request.call_args_list[0].kwargs == {"rank":rank}
+    assert [c.args[1] for c in request.call_args_list] == ["begin","prepare","apply","verify"]
+    assert request.call_args_list[0].kwargs["args"]["position"] == rank
 
 
 def test_screen_check_uses_local_workspace():

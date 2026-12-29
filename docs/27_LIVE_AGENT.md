@@ -37,7 +37,7 @@ Omit --browser to disable the relay. Add --voice-only to skip the webcam. For br
 
 ## Try the new features on Windows
 
-Reload **GLIDE Local Browser 1.3.0** in the extension manager after pulling these changes. The extension now handles plain searches and explicit new-tab requests. The native relay and cursor binaries have not changed. Use the build and pairing steps above for a new installation.
+Reload **GLIDE Local Browser 2.0.0** after pulling. The native relay and cursor binaries are unchanged. Set up a model provider for browser planning. An icon click grants the current HTTPS tab. For other sites, enable **Allow all HTTPS sites** in extension options and reconnect. Revoke it with **Use current tab only**. The extension limits operations to the paired window. Review the proposed actions and their values before pressing Y. X cancels pending actions.
 
 ~~~powershell
 .\.venv\Scripts\python.exe tools/glide.py --enable-cursor --assistant --liquid --browser --live-captions --watch-workspace --avoid-cursor --engine build-windows\bin\Release\gestureflow_core.exe
@@ -49,7 +49,7 @@ Each new switch is optional. For a first test use headphones and harmless docume
 | --- | --- | --- |
 | --live-captions | Say “What is recursion?” and watch the folded logo. Try “Wait, explain it with an example instead” during the reply. | Short, filtered previews of selected local commands and ordinary questions. Fast phrases can finish before a preview appears. Caption filtering is heuristic. |
 | --watch-workspace | Move VS Code between displays while hands-free is active. Ask “What changed on my extended monitor?” | Samples recognized app, display, zone and focus locally about every 2 seconds at idle or 650 ms during activity plus sampling time. Each question still requests a fresh map. No pixel stream, cloud vision or generic screen reading. |
-| --browser | Say “Search YouTube for piano lessons” twice, then add “in a new tab”. | GLIDE reuses an existing regular YouTube tab, preferring the paired window. If none exists, GLIDE creates one. Reuse replaces the current page. |
+| --browser | Search a named site twice, then request a new tab. | Reuse a matching granted HTTPS tab in the paired window, or create one for a known destination or explicit domain when permitted. |
 | --avoid-cursor | Move onto the folded logo. Hold Ctrl while approaching to keep the logo still for a click or drag. | Opt-in for the floating Qt interface only. Keeps the logo within its current display and waits 1.5 seconds between moves. |
 
 **Local privacy settings**
@@ -193,11 +193,14 @@ To test, ask “What is Python?”, wait for listening, say “Okay, now open No
 
 | Request | Result or safety check |
 | --- | --- |
-| Search YouTube for Python tutorials and play the first video | Reuses a YouTube tab when possible, checks the first standard result twice, opens it in place and checks playback. Add “in a new tab” to preserve existing pages. A consent screen, ads, autoplay restrictions or changed layout may stop verification. |
-| Click the first video | With YouTube home or search results active in the paired window, opens a verified standard video in a new foreground tab. Also try “play the second video” and “open the third one”. For two minutes a follow-up from the opened watch tab can reuse the original results document if it remains open and unchanged. No pointer injection. |
+| Search YouTube for Python tutorials and play the first video | Find the search field and verify a page change. Resolve the first result link from the loaded page, navigate and check playback. Consent prompts and autoplay restrictions can stop the task. |
+| Click the first video | Follow the first eligible result link in place. Ranked results prefer headings, then list or article links. They can include non-video links. Use “play” to require media playback. |
 | Close Calculator | Requests a normal close of a single matching window for a known or discovered app. Multiple matches, protected windows and dialogs stop the action. GLIDE never dismisses a save prompt or force-quits the process. |
-| Highlight the first video | On an active YouTube results page, outlines the first visible standard video card for 1.8 seconds. |
-| Read page headings | After Y, shows visible heading text from the HTTPS document granted at connection. Reconnect the extension to change the grant. Password, payment, one-time-code and modal indicators can block this read. |
+| Highlight the fifth result | Briefly outline a visible matching link without moving the pointer. |
+| Go back and play the next result | After returning to the same results URL in the same tab, use the position following the last verified selection. Reordering can change what appears there. |
+| Fill City with Kolkata and choose East for Region | Match accessible labels, update the field and native dropdown, and read both values back. Ordinary form submission is excluded. |
+| Which product is cheapest? | Compare visible, labelled price cards locally. Use one currency and unambiguous numbers with a decimal point or comma grouping. Hidden or unloaded offers are outside the comparison. |
+| Read page headings | Show filtered heading text from the granted HTTPS document. Only the top document and open shadow roots are inspected. Embedded frames and canvas-only controls are outside this adapter. |
 | Inspect Notepad | After Y, Windows UI Automation lists visible menus, buttons and tabs. |
 | Read Notepad | After Y, requests a stable local OCR reading of one visible Notepad window, limited to 1,000 characters. |
 | Watch Notepad | After Y, shows live local OCR for up to 10 seconds. An amber dot marks observation on the minimized logo. X stops the worker. |
@@ -211,8 +214,8 @@ Use a test document with no sensitive data. Keep just one Notepad window open. T
 ## Execution and privacy
 
 - The MCP subprocess is reused within a session. Timeouts, malformed responses, cancellation and shutdown invalidate the stream. The next request can start a fresh process. There is no automatic retry of side effects.
-- The extension uses Native Messaging and a local-only session pipe. The assistant checks the relay executable and browser parent. The user account, local installation, browser and extensions are trusted. Browser requests have a 22-second deadline and individual messages expire. A selected video is referenced by its validated ID. No screen coordinates or arbitrary page links are executed. The search and video visits reach YouTube and can appear in browser history.
-- In foreground mode the browser must remain on the intended tab. In background mode selecting a task tab during a check can abort it. The reader uses DOM checks, a short mutation observation, visibility and hit testing. The video action fails closed if its document or target changes. Website changes can break matching. X prevents future dispatches but cannot undo a browser operation already handed over.
+- Native Messaging connects through a local session pipe. GLIDE checks the relay executable and browser parent. A browser step has a 22-second deadline. Each mutation uses a short-lived, single-use ticket tied to the document and target. A reviewed search sends its query to the selected site. Changes to form fields can trigger site scripts or autosave. Use trusted sites only.
+- Switching tabs during a step can abort it. The worker polls for loading and verification, checks node identity, visibility and hit testing, and stops on uncertain results. A click that leaves no observable state change may have succeeded. GLIDE never repeats it automatically. X cannot undo an operation already dispatched.
 - The read-only native helper uses a two-frame Direct3D capture pool and compares local buffers around OCR. The watch loop backs off on unchanged content and publishes only the latest reading. It runs outside the camera thread. This is a bounded window read, with no full-desktop stream. Text can lag while a page changes. No visual observations are used as click commands.
 - Results are shown as plain text. Browser and screen results are excluded from cloud planning, speech synthesis and draft saving. The existing optional liquid lens separately samples the panel background. Omit --liquid if that is undesirable.
 - Open GLIDE to approve with Y. X cancels. Ctrl+Shift+Q remains the emergency stop. Existing direct pointer clicks and pinches can still interact with sensitive controls. Never rely solely on recognition to protect a sensitive application.
@@ -244,7 +247,7 @@ These commands run locally in the Windows assistant. The new read-only workspace
 | Get Notepad ready, then list open windows | Focus an existing window or launch if none is found. Check the workspace only after verification |
 | Get Calculator ready then check system status | Verify Calculator before reporting CPU and memory |
 | Check Notepad for errors | After Y, use the existing glide_perception OCR helper to identify common Python error names and display local troubleshooting hints |
-| Find Python in page headings | After Y, filter up to five visible headings from the connected browser tab locally |
+| Find Python in page headings | Filter visible headings by label locally after approval |
 
 Display 1 means primary. Other numbers follow desktop position and may differ from Windows Settings. A spanning window belongs to the monitor with the largest overlap. A position change within the same zone is not detected. Covered windows may appear. Supported identities are Notepad, Calculator, Explorer, VS Code, Chrome, Edge and Firefox. Unrecognized, inaccessible and minimized windows are omitted. The assistant panel itself can take foreground focus. Without the watcher a first change check establishes a baseline. With it, the first check can compare the most recent distinct observations, then subsequent checks compare against the previous explicit workspace check. A session or mode change invalidates that comparison.
 

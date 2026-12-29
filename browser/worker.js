@@ -1,167 +1,209 @@
 importScripts("dom.js");
-let port, grant, task;
-function badge(text) { chrome.action.setBadgeText({text}); }
 
-// The manifest grants only the main YouTube origin. Never inspect unrelated URLs.
-const youtube = "https://www.youtube.com/";
-const eligible = tab => !tab.incognito && Number.isInteger(tab.id) && tab.url?.startsWith(youtube);
-
-async function searchTab(current, forceNew, valid) {
-  const url = youtube + "results?search_query=" + encodeURIComponent(current.query);
-  const matches = forceNew ? [] : (await chrome.tabs.query({
-    url:youtube+"*", windowType:"normal"
-  })).filter(eligible);
-  const score = t => (t.windowId === current.windowId ? 2 : 0) + Number(t.active);
-  matches.sort((a,b) => score(b)-score(a) || (b.lastAccessed||0)-(a.lastAccessed||0));
-  const chosen = matches[0];
-  let tab;
-  if (chosen) {
-    const fresh = await chrome.tabs.get(chosen.id);
-    if (!valid(current) || !eligible(fresh) || fresh.windowId !== chosen.windowId ||
-        fresh.url !== chosen.url || fresh.pendingUrl || fresh.active !== chosen.active) throw Error();
-    // Updating a selected tab must not deactivate it or take focus from another app.
-    tab = await chrome.tabs.update(fresh.id, current.background ? {url} : {url,active:true});
-    if (tab.id !== fresh.id || tab.windowId !== fresh.windowId) throw Error();
-    current.windowId = fresh.windowId;
-    current.boundActive = current.background && fresh.active;
-    current.background = current.background && !fresh.active;
+let connection;
+const norm = s => String(s || "").normalize("NFKC").toLowerCase();
+function safe(tab, session, terms) {
+  if (!tab || tab.incognito || tab.windowId !== session.windowId || !tab.url?.startsWith("https://")) return false;
+  const u = new URL(tab.url);
+  const text = norm(tab.title+" "+tab.url);
+  return !u.username && !u.password && ![...terms,"password","checkout","banking","bitwarden",
+    "1password","login","sign in","private","confidential","authenticator","payment"].some(s=>text.includes(s));
+}
+function requireState(ok, reason="stale") { if (!ok) throw Error(reason); }
+const token = () => crypto.randomUUID();
+const host = tab => new URL(tab.url).hostname;
+const same = (a,b) => a.id===b.id && a.windowId===b.windowId && a.url===b.url &&
+  a.active===b.active && !b.pendingUrl && !b.discarded;
+async function request(m, session) {
+  const valid = () => requireState(session === connection && Date.now() < m.until &&
+    session.id === m.id);
+  const terms = (m.terms || []).map(norm);
+  const eligible = tab => safe(tab,session,terms);
+  const tabs = async () => (await chrome.tabs.query({windowId:session.windowId})).filter(eligible);
+  const get = async id => {
+    const tab = await chrome.tabs.get(id);
+    valid();
+    requireState(eligible(tab),"access");
+    return tab;
+  };
+  if (m.op === "begin") {
+    session.id = m.id;
+    session.step = null;
+    valid();
+    const {action,site,name,value,newTab,position} = m.args;
+    const all = await tabs();
+    valid();
+    const matching = all.filter(t => !name || norm(t.title+" "+host(t)).includes(norm(name)));
+    if (action === "tabs") return {rows:matching.slice(0,32).map(t=>({role:"tab",label:(host(t)+" · "+t.title).slice(0,160)}))};
+    let tab;
+    if (action === "switch") {
+      requireState(position || matching.length===1,"ambiguous");
+      tab = matching[(position||1)-1];
+    } else if (site) {
+      const root = m.origin;
+      const matches = all.filter(t=>root ? new URL(t.url).origin===root :
+        host(t).split(".").at(-2)===norm(site) || host(t)===norm(site));
+      requireState(new Set(matches.map(host)).size<=1,"ambiguous");
+      tab = !newTab && matches.sort((a,b)=>Number(b.active)-Number(a.active)||
+        (b.lastAccessed||0)-(a.lastAccessed||0))[0];
+      if (!tab) {
+        requireState(root && new URL(root).origin===root && root.startsWith("https://"),"access");
+        requireState(await chrome.permissions.contains({origins:[root+"/*"]}),"access");
+        valid();
+        tab = await chrome.tabs.create({windowId:session.windowId,url:root+"/",active:!m.background});
+        valid();
+        session.step = {args:m.args,tabId:tab.id,origin:root,created:true,terms};
+      }
+    } else {
+      const bound=session.bound;
+      tab = bound?.scope === m.scope ? all.find(t=>t.id===bound.id) : all.find(t=>t.active);
+      if (bound?.scope === m.scope) requireState(tab && tab.url===bound.url && tab.active===bound.active);
+    }
+    requireState(tab && Number.isInteger(tab.id),"access");
+    if (!session.step) {
+      const fresh = await get(tab.id);
+      requireState(same(tab,fresh));
+      session.step = {args:m.args,tabId:tab.id,origin:new URL(tab.url).origin,terms};
+    }
+    const s=session.step;
+    s.scope=m.scope;
+    s.active=tab.active;
+    if (!s.created) s.url=tab.url;
+    if (typeof position==="string") {
+      const last=session.last;
+      requireState(last && last.id===tab.id && last.url===tab.url && last.role===m.args.role);
+      s.args={...s.args,position:last.position+(position==="next"?1:-1)};
+      requireState(s.args.position>0);
+    }
+    if (action==="switch" || (site && !m.background && !tab.active)) {
+      valid();
+      const selected=await chrome.tabs.update(tab.id,{active:true});
+      requireState(selected.active && selected.id===tab.id);
+      s.active=true;
+    }
+    valid();
+    return {started:true};
+  }
+  valid();
+  const s = session.step;
+  requireState(s && s.args && s.scope===m.scope && JSON.stringify(terms)===JSON.stringify(s.terms));
+  const tab = await chrome.tabs.get(s.tabId);
+  valid();
+  requireState(!tab.incognito && tab.windowId===session.windowId && s.active===tab.active);
+  if (tab.status==="loading" || tab.pendingUrl) {
+    requireState(m.op!=="apply");
+    return {wait:true};
+  }
+  requireState(eligible(tab) && !tab.discarded,"access");
+  const {action}=s.args;
+  const bind = document => {
+    session.bound={scope:s.scope,id:tab.id,url:tab.url,active:tab.active,document};
+    if (s.args.role==="result" && Number.isInteger(s.args.position) && s.committed)
+      session.last={id:tab.id,url:s.before.url,role:s.args.role,position:s.args.position};
+    s.finished=true;
+  };
+  requireState(!s.finished);
+  if (m.op==="prepare") {
+    requireState(!s.committed && !s.ticket && new URL(tab.url).origin===s.origin);
+    requireState(!s.url || tab.url===s.url);
+    s.before=tab;
+    s.ticket=token();
   } else {
-    if (!valid(current)) throw Error();
-    tab = await chrome.tabs.create({windowId:current.windowId, active:!current.background, url});
+    requireState(m.ticket && m.ticket===s.ticket);
   }
-  if (!valid(current) || tab.incognito || tab.windowId !== current.windowId ||
-      (current.background && tab.active !== false)) throw Error();
-  current.tab = tab.id;
-  current.search = true;
-  return !!chosen;
+  const history=["back","forward","reload"].includes(action);
+  if (m.op==="apply") {
+    requireState(!s.committed && same(s.before,tab) && Date.now()-s.prepared<4000);
+    s.committed=true;
+    if (history) {
+      valid();
+      const [check]=await chrome.scripting.executeScript({
+        target:{tabId:tab.id,documentIds:[s.document]},func:interact,
+        args:["identity",s.args,s.ticket,m.until,terms]
+      });
+      requireState(check?.documentId===s.document && check.result?.target && same(tab,await get(tab.id)));
+      valid();
+      await chrome.tabs[action==="back"?"goBack":action==="forward"?"goForward":"reload"](tab.id);
+      return {applied:true};
+    }
+  } else if (m.op==="verify") {
+    requireState(s.committed);
+  } else requireState(m.op==="prepare");
+  const target={tabId:tab.id};
+  if (m.op==="apply") target.documentIds=[s.document];
+  const bound=session.bound;
+  if (m.op==="prepare" && bound?.scope===s.scope && bound.id===tab.id && !s.args.site && action!=="switch")
+    target.documentIds=[bound.document];
+  valid();
+  const [response] = await chrome.scripting.executeScript({target,func:interact,
+    args:[history || action==="open" || action==="switch" ? "identity":m.op,s.args,s.ticket,m.until,terms]});
+  valid();
+  requireState(response?.documentId && response.frameId===0);
+  if (target.documentIds) requireState(response.documentId===target.documentIds[0]);
+  const data=response.result;
+  if (!data || data.error) return {error:data?.error||"stale"};
+  if (m.op==="prepare") {
+    if (data.wait) {s.ticket=null; return data;}
+    const current=await get(tab.id);
+    requireState(same(tab,current));
+    s.document=response.documentId;
+    s.prepared=Date.now();
+    if (action==="open" || action==="switch") {
+      bind(s.document);
+      return {ok:true,opened:!!s.created};
+    }
+    if (data.rows) {bind(s.document); return data;}
+    s.href=data.href;
+    return {target:data.target,host:host(tab),destination:data.destination||"",ticket:s.ticket};
+  }
+  if (m.op==="verify") {
+    const navigated = response.documentId!==s.document || tab.url!==s.before.url;
+    const current=await get(tab.id);
+    requireState(same(tab,current));
+    if (s.href && navigated && tab.url!==s.href) return {error:"stale"};
+    if (navigated && !history && !["play","click","search"].includes(action)) return {error:"stale"};
+    if (action==="reload" && response.documentId===s.document) return {wait:true};
+    if (action==="search" && new URL(tab.url).origin!==s.origin) return {error:"stale"};
+    if (history || action==="click" && navigated || action==="search" && response.documentId!==s.document) {
+      if (!navigated) return {wait:true};
+      bind(response.documentId);
+      return {ok:true};
+    }
+  }
+  if (data.ok) bind(response.documentId);
+  return data;
 }
 
-// Inactive playback is limited to the specific tab bound by a search or selection.
-async function readTab(current, background) {
-  if (current?.boundActive && !background) {
-    const tab = await chrome.tabs.get(current.tab);
-    if (!tab.active || tab.windowId !== current.windowId || tab.discarded) throw Error();
-    return tab;
+chrome.action.onClicked.addListener(tab=>{
+  if (connection) {
+    connection.port.disconnect();
+    connection=null;
+    chrome.action.setBadgeText({text:""});
+    return;
   }
-  if (background) {
-    const tab = await chrome.tabs.get(current.tab);
-    if (tab.active !== false || tab.windowId !== current.windowId || tab.discarded) throw Error();
-    return tab;
-  }
-  const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
-  return tab;
-}
-
-chrome.action.onClicked.addListener(tab => {
-  if (port) { port.disconnect(); port = grant = task = null; badge(""); return; }
-  if (tab.incognito) return;
-  grant = {id:tab.id, url:tab.url, windowId:tab.windowId};
-  const link = port = chrome.runtime.connectNative("org.glide.local");
-  badge("ON");
-  if (tab.url?.startsWith("https://")) {
-    chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>true}).then(([snapshot])=>{
-      if (port === link) grant.doc = snapshot.documentId;
-    }).catch(()=>{});
-  }
-  link.onDisconnect.addListener(() => {
-    if (port === link) { port = grant = task = null; badge("OFF"); }
+  if (tab.incognito || !tab.url?.startsWith("https://")) return;
+  const port=chrome.runtime.connectNative("org.glide.local");
+  const session=connection={port,windowId:tab.windowId};
+  chrome.action.setBadgeText({text:"ON"});
+  port.onDisconnect.addListener(()=>{
+    if (connection===session) {connection=null; chrome.action.setBadgeText({text:"OFF"});}
   });
-  link.onMessage.addListener(async m => {
-    const reply = data => { if (link === port) link.postMessage({id:m.id, ...data}); };
-    const valid = current => link === port && current === task && Number.isFinite(m.until) && Date.now() <= m.until;
+  port.onMessage.addListener(async m=>{
+    if (session!==connection) return;
+    if (m.op==="cancel") {
+      if (session.id===m.id) {session.id=null; session.step=null;}
+      return;
+    }
+    let result;
     try {
-      if (link !== port) return;
-      if (m.op === "cancel") { if (task?.id === m.id) task = null; return; }
-      if (!valid(task)) throw Error();
-      if (m.op === "search" || m.op === "background_search") {
-        if (typeof m.query !== "string" || !m.query || m.query.length > 150) throw Error();
-        const background = m.op === "background_search";
-        const rank = m.rank ?? 1;
-        if (![1,2,3].includes(rank)) throw Error();
-        task = {id:m.id, query:m.query, background, rank, windowId:grant.windowId};
-        const current = task;
-        const reused = await searchTab(current, m.newTab === true, valid);
-        reply({ok:true, reused}); return;
-      }
-      if (m.op === "select") {
-        if (![1,2,3].includes(m.rank)) throw Error();
-        const previous = task;
-        const tab = await readTab(null, false);
-        if (!valid(previous) || !tab || tab.incognito || tab.windowId !== grant.windowId ||
-            tab.pendingUrl || !tab.url) throw Error();
-        const url = new URL(tab.url);
-        if (url.origin !== "https://www.youtube.com") {reply({ok:false}); return;}
-        const follow = url.pathname === "/watch" && previous?.source &&
-          previous.tab === tab.id && previous.video === url.searchParams.get("v") &&
-          Date.now() < previous.source.expires;
-        if (follow && previous.search) {
-          // A combined search navigated in place. Refresh the results for a new rank.
-          const current = task = {id:m.id, query:previous.query, rank:m.rank, windowId:tab.windowId,
-                                  tab:tab.id, background:false, search:true};
-          const fresh = await readTab(current, false);
-          if (!valid(current) || fresh?.id !== tab.id || fresh.url !== tab.url || fresh.pendingUrl) throw Error();
-          await chrome.tabs.update(tab.id, {url:youtube+"results?search_query="+encodeURIComponent(current.query)});
-          if (!valid(current)) throw Error();
-          reply({ok:true}); return;
-        }
-        const query = follow ? previous.query : url.pathname === "/" ? null : url.searchParams.get("search_query");
-        if (!follow && url.pathname !== "/" && (url.pathname !== "/results" || !query)) {reply({ok:false}); return;}
-        task = {id:m.id, query, rank:m.rank, windowId:grant.windowId,
-          tab:follow ? previous.source.tab : tab.id, background:!!follow,
-          source:follow ? previous.source : null, anchor:follow ? tab.id : null, anchorUrl:tab.url};
-        reply({ok:true}); return;
-      }
-      const outline = m.op === "outline";
-      const current = task;
-      const owned = ["candidate","commit","playing"].includes(m.op);
-      if (!owned && !outline && m.op !== "highlight") throw Error();
-      if (owned && (!current || current.id !== m.id || !Number.isInteger(current.tab))) throw Error();
-      const background = owned && current.background;
-      const tab = await readTab(owned ? current : null, background);
-      if (!tab || tab.incognito || !valid(current) || (owned && current.tab !== tab.id)) throw Error();
-      if (owned && m.op !== "commit" && tab.status === "loading" && (!tab.url || tab.url === "about:blank")) {
-        reply({wait:true}); return;
-      }
-      const u = new URL(tab.url);
-      if (outline) {
-        if (grant.id !== tab.id || !grant.doc || grant.url !== tab.url || u.protocol !== "https:") throw Error();
-      } else if (u.origin !== "https://www.youtube.com") throw Error();
-      const expected = outline ? "" : m.op === "highlight" ? u.searchParams.get("search_query") :
-        m.op === "playing" ? current.video : current.query;
-      const [snapshot] = await chrome.scripting.executeScript({
-        target:{tabId:tab.id},func:observe,args:[m.op,expected,background || !!(owned && current.boundActive),owned ? current.rank || 1 : 1,true]});
-      if (outline && grant?.doc !== snapshot.documentId) throw Error();
-      const result = snapshot.result;
-      if (!valid(current)) throw Error();
-      if (!result || result.wait) { reply(result || {wait:true}); return; }
-      if (!owned || m.op === "playing") {reply(result); return;}
-      if (!/^[\w-]{11}$/.test(result.video) || !result.title || current.video) throw Error();
-      if (m.op === "candidate") {
-        if (current.source && current.source.doc !== snapshot.documentId) throw Error();
-        current.target = {...result, doc:snapshot.documentId};
-        reply({ok:true}); return;
-      }
-      const t = current.target;
-      if (!t || !t.doc || t.doc !== snapshot.documentId || t.video !== result.video || t.title !== result.title) throw Error();
-      const checked = await readTab(current, background);
-      if (!valid(current) || current.target !== t || !checked || checked.incognito ||
-          checked.id !== tab.id || checked.url !== tab.url || checked.pendingUrl) throw Error();
-      if (current.anchor) {
-        const anchor = await readTab(null, false);
-        if (!valid(current) || anchor?.id !== current.anchor || anchor.pendingUrl ||
-            anchor.url !== current.anchorUrl) throw Error();
-      }
-      current.source = {tab:tab.id, doc:t.doc, expires:Date.now()+120000};
-      current.video = t.video;
-      current.target = null;
-      // Never replay the navigation, even if the acknowledgement is lost.
-      current.background = background && !current.anchor;
-      const url = youtube+"watch?v="+current.video;
-      const watch = current.search ? await chrome.tabs.update(tab.id, {url}) :
-        await chrome.tabs.create({windowId:current.windowId, active:!current.background, url});
-      if (!valid(current) || watch.incognito || (current.background && watch.active !== false)) throw Error();
-      current.tab = watch.id;
-      reply({ok:true});
-    } catch { reply({failed:true}); }
+      result=await request(m,session);
+    } catch(e) {
+      result={error:["access","ambiguous","protected"].includes(e.message)?e.message:"stale"};
+    }
+    if (result.rows) {
+      const encoder=new TextEncoder();
+      while (result.rows.length && encoder.encode(JSON.stringify(result)).length>8000) result.rows.pop();
+    }
+    if (session===connection && session.id===m.id) port.postMessage({id:m.id,...result});
   });
 });

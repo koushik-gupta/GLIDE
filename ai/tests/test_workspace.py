@@ -96,9 +96,9 @@ def test_private_observations():
     assert flow.approval and flow.steps[0].target == "errors"
     hint = agent_local.explain_errors("private content: KeyError: secret")
     assert "dictionary" in hint and "secret" not in hint
-    flow = classify(addressed("Find Python in page headings"),4)
-    assert flow.approval
-    request = Mock(return_value={"summary":"python.org · Python tutorial · Other"})
-    result = agent_browser.automate(flow.steps[0],lambda:True,request)
-    assert "Python tutorial" in result.message and "Other" not in result.message
-    assert request.call_count == 1 and request.call_args.args[1] == "outline"
+    from agent_web import make
+    step = make("inspect", {"role":"heading","name":"Python"}, "Find Python in headings")
+    request = Mock(side_effect=[{"started":True},{"rows":[{"role":"heading","label":"Python tutorial"}]}])
+    result = agent_browser.automate(step,lambda:True,request)
+    assert "Python tutorial" in result.message
+    assert request.call_args_list[0].kwargs["args"]["name"] == "Python"

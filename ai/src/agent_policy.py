@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import re
 import json
-from urllib.parse import urlencode
+import agent_web
 import unicodedata
 from agent_catalog import App
 from agent_mcp import QUERY
@@ -19,9 +19,7 @@ SITES = {"whatsapp web": "https://web.whatsapp.com/", "linkedin": "https://www.l
          "youtube": "https://www.youtube.com/", "google": "https://www.google.com/",
          "github": "https://github.com/", "wikipedia": "https://www.wikipedia.org/",
          "stack overflow": "https://stackoverflow.com/"}
-SEARCH = {"youtube": ("https://www.youtube.com/results", "search_query"),
-          "google": ("https://www.google.com/search", "q")}
-TOOLS = {"open": APPS, "focus": APPS, "folder": FOLDERS, "visit": SITES, "search": SEARCH}
+TOOLS = {"open": APPS, "focus": APPS, "folder": FOLDERS, "visit": SITES}
 # The same descriptions drive confirmation previews and dynamic planning.
 INTERACTIONS = {
     "uia": {
@@ -35,17 +33,9 @@ INTERACTIONS = {
         "check": "Check box · {query}",
         "uncheck": "Uncheck box · {query}",
     },
-    "web": {
-        "heading": "Find in visible page headings locally · {query}",
-        "outline": "Read visible headings of the connected HTTPS tab locally",
-        "select": "Play YouTube result {query}",
-        "highlight": "Highlight first YouTube video",
-        "youtube2": "Play second YouTube result for {query}",
-        "youtube3": "Play third YouTube result for {query}",
-        "youtube": "Search YouTube and open the first video for “{query}”",
-    },
+    "web": {name: "Browser " + name for name in agent_web.ACTIONS},
 }
-ALIASES = {"web browser": "browser", "default browser": "browser", "google chrome": "chrome",
+ALIASES = {"yt": "youtube", "web browser": "browser", "default browser": "browser", "google chrome": "chrome",
            "microsoft edge": "edge", "mozilla firefox": "firefox", "file explorer": "explorer",
            "windows explorer": "explorer", "vs code": "code", "vscode": "code",
            "visual studio code": "code", "note pad": "notepad", "you tube": "youtube",
@@ -61,7 +51,7 @@ SENSITIVE = re.compile(
 CHAIN = re.compile(r"\b(?:then|instead|unless|if|don't|never|not|or|and (?:also |please )?"
                    r"(?:open|go|search|run|launch|play|click|download|switch|type|write|start))\b", re.I)
 BLOCKED = "Request blocked locally. I can only open approved apps, folders, sites or searches here."
-UNKNOWN = "I couldn't match one approved task. Try Open Notepad or Search YouTube for jazz."
+UNKNOWN = "I couldn't match one approved task. Try Open Notepad or List apps."
 
 
 class Refused(ValueError):
@@ -97,14 +87,9 @@ class Plan:
     target: str
     query: str = ""
     app: App | None = None
-    new_tab: bool = False
 
     def validate(self):
         if any(type(x) is not str for x in (self.tool, self.target, self.query)):
-            raise Refused(BLOCKED)
-        if type(self.new_tab) is not bool or (self.new_tab and not (
-                self.tool == "search" and self.target == "youtube" or
-                self.tool == "web" and self.target in ("youtube", "youtube2", "youtube3"))):
             raise Refused(BLOCKED)
         if self.tool == "mcp" and self.app is None:
             import agent_mcp
@@ -155,17 +140,10 @@ class Plan:
                 return
             raise Refused(BLOCKED)
         if self.tool == "web":
-            if (self.target == "heading" and self.app is None and _safe_query(self.query)
-                    and re.fullmatch(QUERY, self.query)):
-                return
-            if self.target == "select" and self.query in ("1", "2", "3") and self.app is None:
-                return
-            if self.target in ("outline", "highlight") and not self.query:
-                return
-            if (self.target in ("youtube", "youtube2", "youtube3") and self.app is None and _safe_query(self.query)
-                    and not re.search(r"\b(?:click|type|download|ignore|bypass|play)\b", self.query, re.I)):
-                return
-            raise Refused(BLOCKED)
+            if self.app is not None:
+                raise Refused(BLOCKED)
+            agent_web.arguments(self)
+            return
         if self.tool == "observe" and self.target in ("controls", "ocr", "watch", "errors") and not self.query:
             return
         if (self.tool in ("draft", "syntax") and not self.target and 0 < len(self.query) <= 300
@@ -188,7 +166,7 @@ class Plan:
                 and ".." not in self.query and _safe_query(self.query)):
             return
         if (self.target not in TOOLS.get(self.tool, {})
-                or (not _safe_query(self.query) if self.tool == "search" else bool(self.query))):
+                or self.query):
             raise Refused(BLOCKED)
 
     def __post_init__(self):
@@ -199,7 +177,7 @@ class Plan:
         """Only operations with no desktop effect may replace an empty observation."""
         self.validate()
         return (self.tool == "mcp" or self.tool == "uia" and self.target in ("controls", "tabs", "find", "changes")
-                or self.tool == "web" and self.target in ("heading", "outline"))
+                or self.tool == "web" and self.target in agent_web.READS)
 
     @property
     def automatic(self):
@@ -208,8 +186,7 @@ class Plan:
         if self.tool == "uia":
             return self.target in ("controls", "tabs", "find", "changes", "guide")
         if self.tool == "web":
-            return (self.target in ("highlight", "select") or self.target in ("youtube", "youtube2", "youtube3")
-                    and Plan("search", "youtube", self.query).automatic)
+            return self.observation_only
         if self.tool in ("workspace", "ensure", "close"):
             return True
         if self.tool == "product":
@@ -220,16 +197,6 @@ class Plan:
             return self.tool == "focus"
         if self.tool in ("files", "status", "refresh", "apps"):
             return True
-        if self.tool == "search":
-            # Ordinary public searches go straight to the selected provider.
-            # Ask for review on personal wording, identifiers or unusual syntax.
-            return bool(re.fullmatch(r"[\w +&.,#'-]{1,100}", self.query)
-                        and not re.search(
-                            r"\b(?:my|me|our|private|secret|personal|confidential|token|key|"
-                            r"address|phone|bank|account|card|medical|health|patient|"
-                            r"passport|aadhaar|pan|salary|pin|ssn|location)\b|\w{24,}",
-                            self.query, re.I)
-                        and sum(c.isdigit() for c in self.query) < 6)
         return (self.tool in ("focus", "folder", "visit")
                 or self.tool == "open" and self.target in
                 ("browser", "edge", "chrome", "firefox", "notepad", "calculator", "explorer"))
@@ -243,9 +210,6 @@ class Plan:
             return "https://" + self.target + "/"
         if self.tool == "visit":
             return SITES[self.target]
-        if self.tool == "search":
-            base, field = SEARCH[self.target]
-            return base + "?" + urlencode({field: self.query})
         raise Refused(BLOCKED)
 
     @property
@@ -265,12 +229,14 @@ class Plan:
         if self.tool == "revision":
             return ("Save the previous draft as a new copy" if self.target == "undo"
                     else "Append to a new copy of the last draft · " + self.query)
+        if self.tool == "web":
+            return agent_web.label(self)
         if self.tool in INTERACTIONS:
             template = INTERACTIONS[self.tool][self.target]
             label = template.format(query=self.query)
             if self.query and "{query}" not in template:
                 label += " · " + self.query
-            return ("In a new tab · " if self.new_tab else "") + label
+            return label
         if self.tool == "workspace":
             return "Check visible windows locally · " + APPS.get(self.target, self.target)
         if self.tool == "ensure":
@@ -297,9 +263,6 @@ class Plan:
         if self.tool in ("status", "refresh", "files", "apps"):
             return {"apps": "Check installed apps", "status": "Check system usage", "refresh": "Refresh installed apps",
                     "files": "Find files in " + self.target}[self.tool]
-        if self.tool == "search":
-            provider = "YouTube" if self.target == "youtube" else "Google"
-            return f"Search {provider} for “{self.query}”" + (" in a new tab" if self.new_tab else "")
         if self.tool == "visit":
             return "Open " + self.url
         if self.tool == "folder":
@@ -382,9 +345,6 @@ def plan(request, catalog=()):
     ui = re.fullmatch(r"which tab has (.+?) open", phrase)
     if ui:
         return Plan("uia", "tabs", ui[1])
-    result = re.fullmatch(r"(?:click(?: on)?|play|open) (?:the )?(first|second|third|1st|2nd|3rd) (?:youtube )?(?:video|result|one)(?: on youtube)?", phrase)
-    if result:
-        return Plan("web", "select", dict(first="1", second="2", third="3").get(result[1], result[1][0]))
     if re.fullmatch(r"(?:(?:check|show me|tell me) )?(?:what(?: is|'s) on (?:my |the )?(?:screen|desktop)|what (?:apps|windows) are open|"
                     r"(?:list|show|show me) (?:the |my )?(?:open|visible) (?:windows|apps)|inspect (?:my |the )?screen)", phrase):
         return Plan("workspace", "overview")
@@ -407,14 +367,9 @@ def plan(request, catalog=()):
     if match:
         app = next(part for part in match.groups() if part)
         return Plan("ensure", ALIASES.get(app, app))
-    match = re.fullmatch(r"find (.+) in (?:the )?(?:page )?headings", phrase)
-    if match:
-        return Plan("web", "heading", match[1])
     if phrase in ("check notepad for errors", "find errors in notepad", "explain the error in notepad"):
         return Plan("observe", "errors")
-    local = {"read page headings": ("web", "outline"), "read this page": ("web", "outline"),
-             "highlight the first video": ("web", "highlight"), "highlight first video": ("web", "highlight"),
-             "watch notepad": ("observe", "watch"), "read notepad": ("observe", "ocr"), "read my notepad": ("observe", "ocr"),
+    local = {"watch notepad": ("observe", "watch"), "read notepad": ("observe", "ocr"), "read my notepad": ("observe", "ocr"),
              "inspect notepad": ("observe", "controls"), "list notepad controls": ("observe", "controls")}
     if text.lower() in local:
         return Plan(*local[text.lower()])
@@ -424,29 +379,6 @@ def plan(request, catalog=()):
     match = re.fullmatch(r"check python syntax (?:for )?(.+)", text, re.I)
     if match:
         return Plan("syntax", "", match[1])
-    # Remove the tab directive only at the provider boundary or end of a search.
-    new_tab = False
-    if re.match(r"(?:(?:open|launch|go to) (?:you ?tube|yt)\b|search |find |look up |show me )", text, re.I):
-        text = re.sub(r"(?i)^(search (?:on )?|(?:open|launch|go to) )yt\b", r"\1YouTube", text)
-        text = re.sub(r"(?i) on yt(?=$| in (?:a )?new tab|,? (?:and|then) )", " on YouTube", text)
-        if re.search(r"(?i)\byou ?tube\b", text):
-            text = re.sub(r"(?i)^(search (?:on )?you ?tube) in (?:a )?new tab (.+)$",
-                          r"\1 \2 in a new tab", text)
-            text, count = re.subn(r"(?i)(?<=youtube) in (?:a )?new tab(?= for |,? (?:and )?search )|"
-                                  r"(?<=you tube) in (?:a )?new tab(?= for |,? (?:and )?search )|"
-                                  r",? in (?:a )?new tab(?=$|,? (?:and|then) (?:play|open|click) )", "", text)
-            new_tab = bool(count)
-    ranked = re.fullmatch(
-        r"(?:(?:open you ?tube,? (?:and )?)?search (?:on )?you ?tube (?:for )?(.+?)|"
-        r"open you ?tube,? (?:and )?search for (.+?)|search (?:for )?(.+?)(?: on you ?tube)?),? "
-        r"(?:and then|and|then) (?:play|open|click(?: on)?) (?:the )?(first|1st|second|2nd|third|3rd) (?:video|result|one)", text, re.I)
-    if ranked:
-        if ranked[3] and re.search(r"\b(?:google|bing|on|using|via)\b", ranked[3], re.I):
-            raise Refused(UNKNOWN)
-        suffix = {"first":"", "1st":"", "second":"2", "2nd":"2", "third":"3", "3rd":"3"}[ranked[4].lower()]
-        return Plan("web", "youtube"+suffix, ranked[1] or ranked[2] or ranked[3], new_tab=new_tab)
-    if re.fullmatch(r"search (?:on )?(?:google|you ?tube)(?: for)?", text, re.I):
-        raise Refused(UNKNOWN)
     if text.lower() in ("list apps", "list installed apps", "show installed apps"):
         return Plan("apps", "")
     match = re.fullmatch(r"find (?:installed )?apps? (?:named |called )?(.+)", text.lower())
@@ -461,32 +393,13 @@ def plan(request, catalog=()):
         return Plan("files", match[2].lower(), match[1])
     if re.match(r"(?:find|locate|search for) (?:my |the )?files?\b", text, re.I):
         raise Refused(UNKNOWN)
-    # Opening a search provider and searching is one navigation, never a chain.
-    text = re.sub(r"^open (?:the |my )?(?:web )?browser,? (?:and |then |and then )(?=search )",
-                  "", text, flags=re.I)
-    match = re.fullmatch(
-        r"(?:open|go to|launch) (google|you ?tube),? (?:and |then |and then )?"
-        r"(?:search(?: for)?|look up|find) (.+)", text, re.I)
-    if not match:
-        match = re.fullmatch(r"search (?:on )?(google|you ?tube) (?:for )?(.+)", text, re.I)
-    if match:
-        return Plan("search", match[1].lower().replace(" ", ""), match[2], new_tab=new_tab)
-    match = re.fullmatch(r"(?:search(?: for)?|find|look up|show me) (.+) on (google|you ?tube)", text, re.I)
-    if match:
-        return Plan("search", match[2].lower().replace(" ", ""), match[1], new_tab=new_tab)
-    match = re.fullmatch(r"(?:google(?: search)?|search(?: the web)? for|look up) (.+)", text, re.I)
-    if match:
-        return Plan("search", "google", match[1])
-
-    if re.match(r"^(?:search|google|look up)(?: |$)", text, re.I):
-        raise Refused(UNKNOWN)
     match = re.fullmatch(r"(open(?: up)?|launch|start(?: up)?|go to|visit|bring up|pull up|fire up|switch to|focus|"
                          r"take me to|bring me to|show me) (?:(?:the|my|a) )?(.+)", text.lower())
     if not match:
         return None
     verb, name = match.groups()
-    if name in ("google.com", "youtube.com", "github.com"):
-        name = name.removesuffix(".com")
+    if name.endswith(".com") and name[:-4] in SITES:
+        name = name[:-4]
     name = ALIASES.get(name, name)
     if name in APPS:
         return Plan("focus" if verb in ("switch to", "focus") else "open", name)

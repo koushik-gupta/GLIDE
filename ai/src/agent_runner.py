@@ -46,7 +46,8 @@ class Runner:
             if backend is None:
                 continue
             for target, description in INTERACTIONS[tool].items():
-                if target == "changes" and self.controls is None:
+                if (target == "changes" and self.controls is None or
+                        tool == "uia" and self.browser and target in ("tabs", "switch")):
                     continue
                 yield tool, target, description
 
@@ -225,7 +226,7 @@ class Runner:
                             outcome = self.desktop.run(step, active, bound, ident, index, session[0])
                     finally:
                         self.progress = ""
-                elif step.tool == "web" or (self.browser and step.tool == "search" and step.target == "youtube"):
+                elif step.tool == "web":
                     if not self.browser:
                         raise Refused(CONNECT)
                     def progress(label):

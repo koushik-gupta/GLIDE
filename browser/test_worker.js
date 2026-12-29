@@ -1,125 +1,72 @@
 const assert = require("node:assert/strict");
-const vm = require("node:vm");
 const fs = require("node:fs");
-let start, receive, reply, tab, snapshot, opened;
-let existing = [], updates = [], options = [], scripts = [], active = {id:77,url:"https://example.org",active:true};
-const port = {onDisconnect:{addListener(){}},onMessage:{addListener(fn){receive=fn;}},
-  postMessage(m){reply=m;},disconnect(){}};
-const chrome = {
-  runtime:{connectNative(){return port;}},
-  action:{setBadgeText(){},onClicked:{addListener(fn){start=fn;}}},
-  tabs:{
-    async query(filter){
-      if (filter.url) {
-        assert.equal(filter.url,"https://www.youtube.com/*");
-        return existing;
-      }
-      return [tab.active ? tab : active];
-    },
-    async update(id,params){
-      assert.equal(id,tab.id);
-      updates.push(params);
-      return tab={...tab,...params};
-    },
-    async get(id){assert.equal(id,tab.id);return tab;},
-    async create(params){
-      options.push(params);
-      opened.push(params.url);
-      return tab={id:opened.length,...params};
-    }
-  },
-  scripting:{async executeScript(args){scripts.push(args);return [snapshot];}}
+const vm = require("node:vm");
+const crypto = require("node:crypto");
+const source = name => fs.readFileSync(__dirname + "/" + name, "utf8");
+const mk = (id, url, options={}) => ({id,url,title:"Public",active:id===1,windowId:1,...options});
+const tabs = [mk(1,"https://main.example.org/"),mk(2,"https://books.example.org/"),
+  mk(3,"https://private.example.org/"),mk(4,"https://other.org/",{windowId:2}),
+  mk(5,"https://other.org/",{incognito:true}),mk(6,"http://other.org/")];
+let click, receive, granted=false, documentId="one", applications=0;
+const responses=[];
+const port={onMessage:{addListener:f=>receive=f},onDisconnect:{addListener(){}},
+  postMessage:m=>responses.push(m),disconnect(){}};
+const chrome={
+  runtime:{connectNative:()=>port},
+  action:{onClicked:{addListener:f=>click=f},setBadgeText(){}},
+  permissions:{contains:async()=>granted},
+  tabs:{query:async()=>structuredClone(tabs),get:async id=>structuredClone(tabs.find(t=>t.id===id)),
+    create:async opts=>{const tab=mk(tabs.length+1,opts.url,opts);tabs.push(tab);return tab;},
+    update:async id=>{for(const t of tabs)t.active=t.id===id;return tabs.find(t=>t.active);}},
+  scripting:{executeScript:async ({target,args:[phase]})=>{
+    if(target.documentIds && !target.documentIds.includes(documentId)) throw Error("stale");
+    if(phase==="apply") applications++;
+    const result=phase==="apply"?{applied:true}:phase==="verify"?{ok:true}:{target:"Item"};
+    return [{frameId:0,documentId,result}];
+  }}
 };
-vm.runInNewContext(fs.readFileSync(__dirname+"/worker.js","utf8"),
-  {chrome,importScripts(){},observe(){},URL,Date,encodeURIComponent});
-async function run(op,rank,newTab=false){
-  reply=null;
-  await receive({op,rank,newTab,query:"cats & dogs",id:"task",until:Date.now()+1000});
-  return reply;
+const sandbox=vm.createContext({chrome,URL,crypto,TextEncoder,importScripts(){}});
+vm.runInContext(source("dom.js")+"\n"+source("worker.js"),sandbox);
+click(tabs[0]);
+let id=0;
+async function send(op,fields={}) {
+  const n=responses.length;
+  await receive({id,op,scope:"a",until:Date.now()+3000,background:true,...fields});
+  return responses[n];
 }
-async function setup(){
-  opened=[]; updates=[];
-  snapshot={documentId:"a",result:{video:"abcdefghijk",title:"Title"}};
-  assert.ok((await run("search")).ok);
-  assert.equal(opened[0],"https://www.youtube.com/results?search_query=cats%20%26%20dogs");
-  assert.ok((await run("candidate")).ok);
-}
+const begin=args=>{id++;return send("begin",{args,origin:args.site?"https://"+args.site:null});};
 (async()=>{
-  start({...active,windowId:17});
-  for (const change of [()=>snapshot.documentId="b",()=>snapshot.result.video="zzzzzzzzzzz",
-      ()=>snapshot.result.title="Different",()=>tab.id=3,()=>tab.url="https://evil.example/"]){
-    await setup(); change();
-    assert.ok((await run("commit")).failed);
-    assert.equal(opened.length,1);
-  }
-  await setup();
-  assert.ok((await run("commit")).ok);
-  assert.equal(updates.at(-1).url,"https://www.youtube.com/watch?v=abcdefghijk");
-  assert.ok((await run("commit")).failed);
-  assert.equal(opened.length,1);
-  await setup();
-  assert.ok((await run("select",2)).ok);
-  assert.ok((await run("candidate")).ok);
-  assert.equal(scripts.at(-1).args[3],2);
-  assert.ok((await run("commit")).ok);
-  assert.ok((await run("select",3)).ok);
-  assert.ok((await run("select",4)).failed);
-  await setup();
-  assert.ok((await run("background_search", 3)).ok);
-  assert.ok((await run("candidate")).ok);
-  assert.equal(scripts.at(-1).args[3], 3);
-  const count = opened.length;
-  assert.ok((await run("background_search", 99)).failed);
-  assert.equal(opened.length, count);
-  await setup();
-  tab.windowId=99;
-  assert.ok((await run("select",1)).failed);
-  async function background() {
-    opened=[]; options=[]; scripts=[];
-    snapshot={documentId:"abc",result:{video:"abcdefghijk",title:"Title"}};
-    assert.ok((await run("background_search")).ok);
-    assert.ok((await run("candidate")).ok);
-    assert.equal(scripts.at(-1).args[2],true);
-    assert.notEqual(scripts.at(-1).target.tabId,active.id);
-  }
-  for (const change of [()=>tab.active=true,()=>tab.incognito=true,()=>tab.windowId=44,
-       ()=>tab.pendingUrl="https://example.org",()=>snapshot.documentId="other",
-       ()=>snapshot.result.video="zzzzzzzzzzz",()=>tab.url="https://example.org"]){
-    await background(); change();
-    assert.ok((await run("commit")).failed);
-    assert.equal(opened.length,1);
-  }
-  await background();
-  await run("cancel");
-  assert.ok((await run("commit")).failed);
-  assert.equal(opened.length,1);
-  await background();
-  assert.ok((await run("commit")).ok);
-  assert.equal(options.length,1);
-  assert.ok(options.every(o=>o.active===false && o.windowId===17));
-  snapshot={documentId:"watch",result:{playing:true}};
-  assert.ok((await run("playing")).playing);
-  assert.ok((await run("commit")).failed);
-  assert.equal(opened.length,1);
-
-  const yt = {id:20,windowId:17,active:true,url:"https://www.youtube.com/watch?v=abcdefghijk"};
-  tab = yt;
-  existing = [{...yt,id:21,active:false}, {...yt,id:22,incognito:true}, yt];
-  assert.equal((await run("background_search")).reused,true);
-  assert.equal(opened.length,1);
-  assert.equal(tab.id,20);
-  assert.equal(tab.active,true);
-  assert.equal(tab.url,"https://www.youtube.com/results?search_query=cats%20%26%20dogs");
-  assert.equal((await run("search",1,true)).reused,false);
-  assert.equal(opened.length,2);
-  tab = {...yt,windowId:32,active:false};
-  existing = [tab];
-  assert.equal((await run("background_search")).reused,true);
-  assert.equal(tab.active,false);
-  tab = {...tab,url:"https://example.org"};
-  assert.ok((await run("search")).failed);
-  assert.equal(opened.length,2);
-  existing = [{...yt,incognito:true}];
-  assert.equal((await run("search")).reused,false);
-  assert.equal(opened.length,3);
+  assert.equal((await begin({action:"tabs"})).rows.length,2);
+  const args={action:"open",site:"books.example.org"};
+  await begin(args);
+  assert.equal((await send("prepare")).opened,false);
+  assert.equal(tabs.length,6);
+  assert.equal((await begin({...args,newTab:true})).error,"access");
+  granted=true;
+  await begin({...args,newTab:true});
+  assert.equal((await send("prepare")).opened,true);
+  assert.equal(tabs.length,7);
+  assert.equal(tabs[0].active,true);
+  await begin({action:"click",name:"Item"});
+  const {ticket}=await send("prepare");
+  assert.ok(ticket);
+  documentId="two";
+  assert.equal((await send("apply",{ticket})).error,"stale");
+  assert.equal(applications,0);
+  await begin({action:"switch",name:"main.example.org"});
+  assert.ok((await send("prepare")).ok);
+  await begin({action:"click",name:"Item"});
+  const ref=await send("prepare");
+  assert.ok((await send("apply",{ticket:ref.ticket})).applied);
+  assert.equal((await send("apply",{ticket:ref.ticket})).error,"stale");
+  assert.equal(applications,1);
+  assert.ok((await send("verify",{ticket:ref.ticket})).ok);
+  await begin({action:"click",name:"Item"});
+  const pending=await send("prepare");
+  await send("cancel");
+  assert.equal(await send("apply",{ticket:pending.ticket}),undefined);
+  assert.equal(applications,1);
+  tabs[0].url="https://different.org/";
+  assert.equal((await begin({action:"read"})).error,"stale");
+  require("./test_observe.js");
 })().catch(e=>{console.error(e);process.exitCode=1;});

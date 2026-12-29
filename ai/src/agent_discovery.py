@@ -97,8 +97,6 @@ def choices(text, catalog, browser, desktop):
         menu.extend(Plan(op, key) for key in options if named(key, text))
     if desktop and re.search(r"\b(?:tabs?|controls?|buttons?)\b", text, re.I):
         menu.append(Plan("uia", "tabs" if re.search(r"\btabs?\b", text, re.I) else "controls"))
-    if browser and re.search(r"\b(?:headings?|outline)\b", text, re.I):
-        menu.append(Plan("web", "outline"))
     if re.search(r"\b(?:screen|desktop|windows)\b", text, re.I):
         menu.append(Plan("workspace", "overview"))
     return menu if len(menu) <= 24 else []

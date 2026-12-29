@@ -30,7 +30,7 @@ You can also use GLIDE without a camera, browser extension or cloud account. Sta
 | **Hand tracking** | Steer with your hand and use pinch gestures for pointer actions. | Webcam and hand mode |
 | **Voice** | Give local commands, interrupt replies and pick up a recent explanation. | Microphone, local recognizer and a model for general questions |
 | **Guidance** | Find named controls and draw a temporary, click-through highlight. | Rust helper and an app with accessible controls |
-| **Browser** | Inspect granted page headings or select a YouTube result by position. | Chrome or Edge and the paired extension |
+| **Browser** | Search granted sites, inspect controls, compare prices, follow links and fill labelled fields. | Chrome or Edge, a configured model and the paired extension |
 | **Productivity** | Save draft revisions, inspect a project README and check Python syntax locally. | Bundled tools and an explicitly configured folder for project reads |
 
 <p align="center">
@@ -103,7 +103,7 @@ The `--native` preset enables Rust voice, Windows UI Automation, streamed app pl
 | “Show me where the Settings button is” | A mint outline appears around a unique accessible match. Try “List controls” to check the exact name. |
 | “What changed in this window?” | Native workspace watching compares recent filtered control names within the same window. |
 | “Which tab has Gmail open?” | Windows UI Automation checks accessible tab titles in the foreground browser. |
-| “Click the first video” | The extension checks a supported YouTube home or results page and opens the selected video. |
+| “Click the first video” | The extension finds ranked links in the current page, validates the first target and opens it in place. Ask to play it to check playback too. |
 | “Create a draft saying First paragraph” → “Append more details to my draft” | Each confirmed edit saves a separate copy. “Undo last draft edit” saves the preceding version again. |
 
 ## Architecture
@@ -169,14 +169,14 @@ sequenceDiagram
     participant G as GLIDE
     participant R as Native relay
     participant E as Extension
-    participant Y as YouTube tab
-    G->>R: Select the second video
+    participant Y as Granted HTTPS tab
+    G->>R: Reviewed action and semantic target
     R->>E: Request with expiry
-    E->>Y: Read eligible results
-    Y-->>E: Video ID, title and document
+    E->>Y: Resolve role, label and position
+    Y-->>E: Element identity and document
     E->>Y: Recheck target before opening
     alt Same target and valid request
-        E->>Y: Open video and check playback
+        E->>Y: Apply once and check the result
         E-->>R: Verified or unverified
     else Tab or result changed
         E-->>R: Stop without replaying
@@ -189,14 +189,17 @@ sequenceDiagram
 
 1. Visit `edge://extensions` or `chrome://extensions`. Enable Developer mode, choose **Load unpacked** and select the repository's `browser` folder.
 2. Pin the extension and copy its ID. Replace `YOUR_EXTENSION_ID` below. Use `chrome` in place of `edge` for Chrome.
-3. Launch GLIDE with browser support, then click the extension once on a regular HTTPS page.
+3. Reload **GLIDE Local Browser 2.0.0** after updating. For background searches across sites, open **Extension options → Allow all HTTPS sites**. This optional permission can be revoked there.
+4. Configure the model, launch GLIDE with browser support and click the extension once on an ordinary HTTPS page.
 
 ~~~powershell
 & $py tools/register_browser.py edge YOUR_EXTENSION_ID
 & $py tools/glide.py --enable-cursor --native --liquid --browser --watch-workspace --engine $engine
 ~~~
 
-**Tab choice** · GLIDE prefers the selected YouTube tab in the paired window, then another matching tab in that window, then other normal windows in the same browser profile. Reusing a tab replaces the page, including a playing video. A combined search and play request stays in the search tab. Without the extension, the default browser handles plain searches and decides where to open them.
+**Tab choice** · The extension uses granted tabs in the paired window. For a named destination it prefers the active match, then a recent match. It opens a tab if needed or when the approved plan specifies a new tab. Reuse can replace a playing video. An unnamed action continues in the same task tab. Use `--foreground-browser` to bring targeted sites forward.
+
+**How it works** · The [browser action schema](ai/src/agent_web.py) gives the planner the available operations. Review the target, position and values before approving. The [DOM adapter](browser/dom.js) resolves the current controls locally, including open shadow roots. Try “Highlight the fifth result”, “Fill City with Kolkata” or “Go back and play the next result”. Page text stays outside the model prompt. [More examples and limits](docs/27_LIVE_AGENT.md).
 
 **ON** means the native messaging port opened. Page permissions, consent dialogs, ads and autoplay restrictions can still affect results. Reload the extension after browser code updates. Register again if its ID or build location changes.
 
@@ -242,12 +245,13 @@ To enable the bundled read-only MCP project tools, set `$env:GLIDE_PROJECT = (Ge
 | Local tools | [MCP client](ai/src/agent_mcp.py) · [MCP server](ai/src/agent_server.py) · [Browser extension](browser/) |
 | Guides | [Documentation index](docs/00_INDEX.md) · [Live assistant guide](docs/27_LIVE_AGENT.md) · [UI guide](docs/25_GLIDE_ISLAND.md) |
 
-Run the focused Python tests from the repository root. The browser fixtures use Node.js.
+Run the focused Python tests from the repository root. The browser fixtures use Node.js, Playwright and Chromium.
 
 ~~~powershell
 & $py -m pytest -q ai/tests/test_glide_native.py ai/tests/test_native_workflows.py ai/tests/test_phase10.py
 node browser/test_observe.js
 node browser/test_worker.js
+& $py browser/test_dom.py
 ~~~
 
 **Source credits** · GLIDE includes adapted Rust components by Ali Sharjeel and bundled Inter fonts. See the [third-party notices](native/runtime/vendor/NOTICE.md) for provenance and licensing details. The animated header uses GLIDE's own manta renderer.

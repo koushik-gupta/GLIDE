@@ -42,8 +42,8 @@ class Workflow:
                 raise Refused("Ask to close one application separately.")
             if step in self.steps[:i]:
                 raise Refused("Repeated action blocked. Ask for each action once.")
-            if i < len(self.steps)-1 and step.tool not in ("open", "focus", "ensure", "mcp"):
-                raise Refused("Put a website, folder or search last. GLIDE cannot verify its contents yet.")
+            if i < len(self.steps)-1 and step.tool not in ("open", "focus", "ensure", "mcp", "web"):
+                raise Refused("Put an external link or folder last. GLIDE cannot verify its contents yet.")
         return self
 
     def recover_focus(self, index, limit):
@@ -69,12 +69,36 @@ class Workflow:
         return "\n".join(f"{i}. {s.label}" for i, s in enumerate(self.steps, 1))
 
 
-def classify(request, limit, catalog=()):
+def classify(request, limit, catalog=(), *, browser=False):
     """Return a local workflow, 'planner' for reviewed planning, or None for chat."""
     text = unicodedata.normalize("NFKC", request).replace("’", "'").strip()
-    if not text.isprintable() or len(text) > 4000 or SENSITIVE.search(text):
+    if not text.isprintable() or len(text) > 4000:
+        raise Refused(BLOCKED)
+    sensitive = list(SENSITIVE.finditer(text))
+    if sensitive:
+        # History navigation overlaps the restricted message-forwarding verb.
+        # Limit this request to navigation capabilities in the dynamic planner.
+        if browser and all(m[0].casefold() == "forward" for m in sensitive) and not NEGATED.search(text):
+            return "planner"
         raise Refused(BLOCKED)
     text = " ".join(text.split())
+    if browser:
+        # Unresolved browser requests go to the schema planner as a whole. Never
+        # split off and execute an app launch from an unvalidated compound task.
+        if NEGATED.search(text):
+            if all(m[0].casefold() == "or" for m in NEGATED.finditer(text)):
+                return "planner"
+            raise Refused(BLOCKED)
+        try:
+            direct = plan(text, catalog)
+        except Refused as exc:
+            if str(exc) == BLOCKED and not SEPARATOR.search(text):
+                raise
+            return "planner"
+        if direct is None or direct.tool in ("visit", "domain", "uia"):
+            return "planner"
+        if SEPARATOR.search(text) and (not direct or direct.tool != "open"):
+            return "planner"
     calculation = re.fullmatch(r"(?:open|launch) (?:the )?calculator,? (?:and then|and|then) (calculate .+)", normalize_request(text), re.I)
     if calculation:
         return Workflow((Plan("open", "calculator"), Plan("product", "", calculation[1].lower()))).check(limit)
@@ -102,7 +126,7 @@ def classify(request, limit, catalog=()):
         single = None
         if not SEPARATOR.search(text):
             raise
-    if single and (single.tool != "search" or not SEPARATOR.search(single.query)):
+    if single:
         return Workflow((single,)).check(limit)
     parts = SEPARATOR.split(text)
     if len(parts) == 1:
@@ -132,8 +156,8 @@ def propose(request, limit):
         raise Refused(BLOCKED)
     system = (f"Plan 2 to {limit} distinct desktop actions. Only include explicitly named targets. "
               "Use open to launch an app, focus only to switch to an existing window. "
-              "Use an empty query except for a search, which must copy the precise query verbatim. "
-              "At most one visit, folder or search and it must be last. "
+              "Use an empty query. "
+              "At most one visit or folder and it must be last. "
               "Do not guess missing actions. If any part is unsafe, ambiguous, conditional or "
               "unsupported return an empty steps array. Supported targets by tool: " +
               json.dumps({k: list(v) for k, v in TOOLS.items()}))
@@ -152,12 +176,6 @@ def propose(request, limit):
             step = Plan(**row)
             if not named(step.target, request) or step.query not in request:
                 raise ValueError()
-            if step.tool == "search":
-                # A model may only repeat an explicit local search clause, never
-                # lift private words from elsewhere in the transcript.
-                clause = re.search(r"\b(?:search|look up|find)\b.*$", request, re.I)
-                if not clause or plan(clause[0]) != step:
-                    raise ValueError()
             steps.append(step)
         return Workflow(tuple(steps), reviewed=True).check(limit)
     except (TypeError, ValueError, RecursionError):
@@ -176,7 +194,7 @@ class NativePlan:
         if classify(request, limit) != "planner":
             raise Refused(BLOCKED)
         targets = {key for key in APPS if named(key, request)}
-        if len(targets) < 2 or any(named(key, request) for kind in ("visit", "search", "folder")
+        if len(targets) < 2 or any(named(key, request) for kind in ("visit", "folder")
                                   for key in TOOLS[kind]):
             return propose(request, limit)
         prompt = ('Plan only explicitly requested app launches and switches. Return one JSON object '

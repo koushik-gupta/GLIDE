@@ -1,5 +1,6 @@
 """Browser requests travel only to the pinned relay launched by Edge or Chrome."""
 import ctypes
+import os
 import json
 from pathlib import Path
 import struct
@@ -17,12 +18,10 @@ STALE = "Tab, document or target unavailable. Stopped without retrying the actio
 
 
 HINTS = {
-    "focus": "Bring the paired YouTube tab to the front and retry.",
-    "protected": "Check for a dialog or a protected field on the page.",
-    "missing": "No matching video yet. Check that YouTube has loaded enough regular videos.",
-    "covered": "Scroll the requested video into view and close any overlay.",
-    "page": "Open YouTube home or a search results page in the paired browser.",
-    "unstable": "The result moved. Wait for YouTube to finish loading.",
+    "access": "Grant this HTTPS site in the extension options and reconnect GLIDE.",
+    "ambiguous": "Several items match or a choice is missing. Specify a label or position.",
+    "covered": "The target is covered. Check the page for an overlay.",
+    "protected": "Protected page or control. Action blocked.",
 }
 
 
@@ -35,6 +34,7 @@ class Browser:
         self.pipe = win32pipe.CreateNamedPipe(
             r"\\.\pipe\glide-browser-" + self.session, 3 | 0x80000,
             1 | 8, 1, 16384, 16384, 0, None)  # NOWAIT, REJECT_REMOTE_CLIENTS
+        self.scope = uuid.uuid4().hex
         self.background = True
         self.progress = None
         self.log = None
@@ -128,6 +128,8 @@ class Browser:
     def send(self, request):
         import win32file
         data = json.dumps(request).encode()
+        if len(data) > 8192:
+            raise Refused("Browser request too large.")
         packet = struct.pack("<I", len(data)) + data
         if win32file.WriteFile(self.pipe, packet)[1] != len(packet):
             raise OSError()
@@ -137,7 +139,7 @@ class Browser:
         import win32pipe
         if not valid():
             raise Refused("Cancelled.")
-        budget = 3000 if op in ("candidate", "commit") else 1400
+        budget = 3000
         self.send(dict(id=ident, op=op, until=int(time()*1000)+budget, **fields))
         end = monotonic() + budget/1000 + .2
         while monotonic() < end and valid():
@@ -155,6 +157,10 @@ class Browser:
                         raise Refused(STALE)
                     return reply
             sleep(.02)
+        try:
+            self.send(dict(id=ident, op="cancel"))
+        finally:
+            self.reset()
         raise TimeoutError()
 
     def run(self, step, valid):
@@ -168,7 +174,7 @@ class Browser:
                         "msedge.exe" if self.browser_name == "edge" else "chrome.exe"):
                 raise Refused("Browser access blocked by local privacy settings.")
             return automate(step, valid, self.request, background=self.background,
-                            progress=self.progress, log=self.log)
+                            progress=self.progress, log=self.log, scope=self.scope)
         except Refused:
             if not self.connected or not valid():
                 self.reset()
@@ -178,87 +184,85 @@ class Browser:
             raise Refused(CONNECT) from None
 
 
-def automate(step, valid, request, *, background=False, progress=None, log=None):
-    ident = uuid.uuid4().hex
-
-    def ask(op, **args):
-        if not valid():
-            raise Refused("Cancelled.")
-        started = monotonic()
-        try:
-            response = request(ident, op, valid, **args)
-        except (Refused, TimeoutError) as exc:
-            if log:
-                log.emit("browser_failure", op=op, reason=type(exc).__name__)
-            raise
-        if log:
-            reason = response.get("reason")
-            log.emit("browser_roundtrip", op=op, transport_ms=round((monotonic()-started)*1000),
-                     status=reason if isinstance(reason, str) and reason in HINTS else
-                     "waiting" if response.get("wait") else "reply")
-        if not valid():
-            raise Refused("Cancelled.")
-        return response
-
-    if step.target in ("outline", "heading"):
-        summary = ask("outline").get("summary")
-        if type(summary) is not str or not summary.isprintable() or len(summary) > 900:
-            raise Refused(STALE)
-        if excluded(summary):
-            raise Refused("Protected content hidden.")
-        if step.target == "heading":
-            hits = [h for h in summary.split(" · ")[1:] if step.query.casefold() in h.casefold()]
-            return Outcome("Matching visible headings · " + " · ".join(hits) if hits
-                           else "No match among the visible headings sampled.", bool(hits),
-                           observation="matched" if hits else "empty")
-        return Outcome("Page headings · " + summary, bool(summary.strip()),
-                       observation="observed" if summary.strip() else "empty")
-    if step.target == "highlight":
-        reply = ask("highlight")
-        if not reply.get("video"):
-            raise Refused(HINTS.get(reply.get("reason"), STALE))
-        return Outcome("Highlighted the first visible YouTube result.", True)
-    if step.target == "select":
-        step.validate()
-        if ask("select", rank=int(step.query)).get("ok") is not True:
-            return Outcome("Open the YouTube home or search results page in the paired window first.")
-    else:
-        if progress:
-            progress("Searching YouTube in background" if background else "Searching YouTube")
-        op = "background_search" if background else "search"
-        fields = {"query": step.query}
-        if step.new_tab:
-            fields["newTab"] = True
-        if step.tool == "search":
-            if step.target != "youtube":
-                raise Refused(STALE)
-            reply = ask(op, **fields)
-            if reply.get("ok") is not True:
-                raise Refused(STALE)
-            return Outcome("Searched in the existing YouTube tab." if reply.get("reused") else
-                           "Opened YouTube search in a new tab.", True,
-                           observation="tab_reused" if reply.get("reused") else "tab_opened")
-        if step.target in ("youtube2", "youtube3"):
-            fields["rank"] = int(step.target[-1])
-        if step.target not in ("youtube", "youtube2", "youtube3") or ask(op, **fields).get("ok") is not True:
-            raise Refused(STALE)
-    if progress:
-        progress("Checking the selected video")
-    for _ in range(24):
-        sleep(.24)
-        candidate = ask("candidate")
-        if candidate.get("ok") is True:
-            break
-    else:
-        return Outcome(HINTS.get(candidate.get("reason"), "No stable YouTube result. Check the tab for a consent prompt."))
-    if progress:
-        progress("Rechecking video and opening it")
-    if ask("commit").get("ok") is not True:
+def automate(step, valid, request, *, background=False, progress=None, log=None, scope=None):
+    from agent_policy import SENSITIVE
+    from agent_web import arguments, origin
+    step.validate()
+    if step.tool != "web":
         raise Refused(STALE)
+    args = arguments(step)
+    ident = uuid.uuid4().hex
+    scope = scope or ident
+    terms = [s.strip().casefold() for s in os.getenv("GLIDE_PRIVATE", "").split(";") if s.strip()]
+
+    def ask(op, **fields):
+        if not valid():
+            raise Refused("Cancelled.")
+        start = monotonic()
+        result = request(ident, op, valid, scope=scope, terms=terms, **fields)
+        if log:
+            log.emit("browser_roundtrip", op=op, transport_ms=round((monotonic()-start)*1000))
+        if not valid() or type(result) is not dict:
+            raise Refused(STALE)
+        if "error" in result:
+            raise Refused(HINTS.get(result["error"], STALE))
+        return result
+
+    def poll(op, **fields):
+        for _ in range(36):
+            reply = ask(op, **fields)
+            if reply.get("wait") is not True:
+                return reply
+            sleep(.2)
+        return {}
+
+    site = args.get("site", "")
+    root = origin(site) if site else None
+    if excluded(site, root or ""):
+        raise Refused(HINTS["protected"])
     if progress:
-        progress("Verifying playback")
-    for _ in range(18):
-        sleep(.32)
-        if ask("playing").get("playing") is True:
-            return Outcome("Verified playback of the selected YouTube video.", True)
-    return Outcome("Opened the video. Playback unverified. Check autoplay or ads.")
+        progress("Locating browser tab")
+    reply = ask("begin", args=dict(action=step.target, **args), origin=root, background=background)
+    if step.target != "tabs":
+        if reply.get("started") is not True:
+            raise Refused(STALE)
+        if progress:
+            progress("Checking page and target")
+        reply = poll("prepare")
+    if step.observation_only:
+        rows = reply.get("rows")
+        if type(rows) is not list or len(rows) > 32:
+            raise Refused(STALE)
+        labels = []
+        for row in rows:
+            if type(row) is not dict or any(type(row.get(k)) is not str or not row[k].isprintable()
+                                            or len(row[k]) > 160 for k in ("role","label")):
+                raise Refused(STALE)
+            if not excluded(row["label"],row["role"]):
+                labels.append(row["role"] + " · " + row["label"])
+        if not labels:
+            return Outcome("No public matches.", observation="" if rows else "empty")
+        return Outcome("\n".join(labels)[:1800], True, observation="observed")
+    if step.target in ("open", "switch") and reply.get("ok") is True:
+        created = reply.get("opened") is True
+        return Outcome("Opened a new tab." if created else "Using the existing tab.", True,
+                       observation="tab_opened" if created else "tab_reused")
+    if not reply:
+        return Outcome("No stable target found. Check the tab and try a more specific name.")
+    ticket = reply.get("ticket")
+    fields = [reply.get(k) for k in ("target","host","destination")]
+    if (type(ticket) is not str or not 1 <= len(ticket) <= 64 or not fields[0] or not fields[1]
+            or any(type(v) is not str or len(v)>255 or not v.isprintable() for v in fields)):
+        raise Refused(STALE)
+    if excluded(*fields) or SENSITIVE.search(fields[0]):
+        raise Refused(HINTS["protected"])
+    if progress:
+        progress("Applying browser action")
+    reply = ask("apply", ticket=ticket)
+    if reply.get("applied") is True:
+        if progress:
+            progress("Verifying page response")
+        reply = poll("verify", ticket=ticket)
+    if reply.get("ok") is not True:
+        return Outcome("Browser action unverified. Stopped without repeating it.")
+    return Outcome("Verified " + step.target + " on " + fields[1] + ".", True, observation="matched")

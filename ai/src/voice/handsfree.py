@@ -58,6 +58,13 @@ NEGATIVE = re.compile(
 DANGEROUS = {"click", "double click", "right click", "hold"}
 
 
+def direct_request(text):
+    from agent_web import ACTIONS
+    parts = text.casefold().split()
+    return (DIRECT.match(text) or len(parts) > 1 and
+            (parts[0] in ACTIONS or parts[0] == "go" and parts[1] in ACTIONS))
+
+
 def addressed(raw, followup=False, *, head=False):
     text = " ".join(correct(canonical(raw)).replace("’", "'").split()).strip().rstrip("!.?")
     if not text or len(text) > 300 or re.search(r"[!?;]|\.\s|[“”\"]", text):
@@ -98,8 +105,6 @@ def addressed(raw, followup=False, *, head=False):
         return body
     if not body or body.casefold() in {"yes", "confirm", "approve", "okay", "ok", "thank you"}:
         return ""
-    if re.fullmatch(r"(?:click(?: on)?|play|open) (?:the )?(?:first|second|third|1st|2nd|3rd) (?:youtube )?(?:video|result|one)(?: on youtube)?", body, re.I):
-        return body
     command = interpret(body)
     if command:
         # Require explicit pointing language or an address for potentially destructive input.
@@ -113,7 +118,7 @@ def addressed(raw, followup=False, *, head=False):
     from agent_policy import product
     if product(body.lower()):
         return body
-    if DIRECT.match(body):
+    if direct_request(body):
         return body
     # Delivery and sensitive-content checks are separate from addressee detection.
     if named or polite:
@@ -134,7 +139,7 @@ def retry_candidate(result, start, end, followup):
             and .4 <= m.no_speech_prob <= .65 and -.45 <= m.avg_logprob <= 0):
         return ""
     text = addressed(result.transcript_raw, followup)
-    if not text or interpret(text) or DIRECT.match(text):
+    if not text or interpret(text) or direct_request(text):
         return ""
     if small_talk(text) or ordinary_question(text) or re.fullmatch(
             r"(?:what is|what's|what changed) on (?:my |the )?(?:main |second )?screen", text, re.I):

@@ -211,8 +211,8 @@ def test_model_cannot_invent_web_search(monkeypatch):
     monkeypatch.setattr(planner, "ask", lambda *a, **k: json.dumps(raw))
     with pytest.raises(gateway.AssistantError):
         planner.propose("Set up Notepad and YouTube for my jazz class", 10)
-    flow = planner.propose("Set up Notepad and search YouTube for jazz", 10)
-    assert flow.steps[-1] == Plan("search", "youtube", "jazz") and flow.approval
+    with pytest.raises(gateway.AssistantError):
+        planner.propose("Set up Notepad and search YouTube for jazz", 10)
 
 
 def test_stale_native_epoch_between_steps(session):
@@ -256,12 +256,12 @@ def test_full_worker_path_with_fake_windows(tmp_path, monkeypatch, session):
         return Mock(poll=lambda: None)
     monkeypatch.setattr(windows, "spawn", spawn)
     try:
-        d.typed("Open Notepad then search YouTube for C++", c)
+        d.typed("Open Notepad then open YouTube", c)
         for _ in range(2):
             d.update(-1, c)
             runner.job.result(timeout=2)
             d.update(-1, c)
-        assert opened == [[], ["https://www.youtube.com/results?search_query=C%2B%2B"]]
+        assert opened == [[], ["https://www.youtube.com/"]]
         assert "1/2 verified" in d.text and "unverified" in d.text
         assert not d.task and not d.running
     finally:

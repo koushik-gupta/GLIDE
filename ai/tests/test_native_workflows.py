@@ -126,12 +126,12 @@ def test_draft_history_is_session_scoped(monkeypatch):
 
 
 def test_ranked_background_search(monkeypatch):
-    step = plan("Open YouTube, search for dynamic programming and play the second video")
-    monkeypatch.setattr(agent_browser, "sleep", lambda _: None)
-    request = Mock(return_value={"ok": True, "playing": True})
+    from agent_web import make
+    step = make("play",{"role":"result","position":7},"Play seventh")
+    request = Mock(side_effect=[{"started":True},{"ticket":"once","host":"example.org","destination":"","target":"Lesson"}, {"applied":True},{"ok":True}])
     assert agent_browser.automate(step, lambda: True, request, background=True).verified
     first = request.call_args_list[0]
-    assert first.args[1] == "background_search" and first.kwargs == {"rank":2,"query":"dynamic programming"}
+    assert first.kwargs["background"] and first.kwargs["args"]["position"] == 7
 
 
 @pytest.mark.parametrize("extra", ["", ',"arg":"unexpected"'])

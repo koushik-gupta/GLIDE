@@ -142,9 +142,9 @@ def test_custom_privacy(monkeypatch, tmp_path):
     for name in ["Project Apollo.txt", "Project ok.txt"]:
         (tmp_path/name).touch()
     assert agent_server.files("documents", "project")["names"] == ["Project ok.txt"]
-    with pytest.raises(Refused, match="Protected"):
-        agent_browser.automate(Plan("web", "outline"), lambda: True,
-                                Mock(return_value={"summary":"example.org · Project Apollo"}))
+    result = agent_browser.automate(Plan("web", "inspect"), lambda: True,
+        Mock(side_effect=[{"started":True},{"rows":[{"role":"heading","label":"Project Apollo"}]}]))
+    assert not result.verified and "Apollo" not in result.message
 
 
 def test_approved_ocr_rechecked_before_publication(tmp_path, monkeypatch):
@@ -193,17 +193,16 @@ def test_workspace_scope_and_extended_display():
 
 def test_background_progress_only_retries_reads(monkeypatch):
     monkeypatch.setattr(agent_browser, "sleep", lambda _: None)
-    flow = classify(addressed("Open YouTube, search for a Python tutorial and play the first result."), 3)
-    step, = flow.steps
-    assert step == Plan("web", "youtube", "a Python tutorial") and not flow.approval
+    from agent_web import make
+    step = make("play",{"role":"result","position":1},"play first")
     operations, labels = [], []
 
     def request(ident, op, valid, **kwargs):
         operations.append(op)
-        if op == "playing":
-            return {"playing": operations.count(op) > 1}
-        return {"ok": True}
+        if op=="verify":
+            return {"ok":True} if operations.count(op)>1 else {"wait":True}
+        return {"begin":{"started":True},"prepare":{"ticket":"once","host":"example.org","destination":"","target":"Lesson"},"apply":{"applied":True}}[op]
 
     assert agent_browser.automate(step, lambda: True, request, background=True, progress=labels.append).verified
-    assert operations == ["background_search", "candidate", "commit", "playing", "playing"]
+    assert operations == ["begin","prepare","apply","verify","verify"]
     assert len(labels) == 4

@@ -195,7 +195,7 @@ def perform(plan, valid, retries=2):
             return Outcome("Cancelled before launch.")
         spawn(exe, ["shell:AppsFolder\\" + plan.query])
         return Outcome("Sent launch request for " + plan.target + ". Window not yet verified.")
-    web = plan.tool in ("visit", "search", "domain", "site")
+    web = plan.tool in ("visit", "domain", "site")
     folder = plan.tool == "folder"
     app = "explorer" if folder else browser() if (web and plan.tool != "site") or plan.target == "browser" else plan.target
     label = plan.target if plan.app else APPS[app]
@@ -263,8 +263,7 @@ def perform(plan, valid, retries=2):
             hwnd = find_window(app, exe)
             if hwnd:
                 if web:
-                    kind = "search" if plan.tool == "search" else "link"
-                    return Outcome(f"Sent the {kind} to {label}. Page loading is unverified.")
+                    return Outcome(f"Sent the link to {label}. Page loading is unverified.")
                 if folder:
                     return Outcome(f"Requested {FOLDERS[plan.target]}. Folder contents unverified.")
                 # A window that already existed is insufficient evidence.

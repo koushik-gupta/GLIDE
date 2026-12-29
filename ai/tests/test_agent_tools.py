@@ -5,7 +5,6 @@ from queue import Queue
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -27,12 +26,6 @@ from voice import preview
     ("Show me my downloads folder", Plan("folder", "downloads")),
     ("Open File Explorer", Plan("open", "explorer")),
     ("Take me to GitHub", Plan("visit", "github")),
-    ("Open YouTube and search for relaxing music", Plan("search", "youtube", "relaxing music")),
-    ("Search You Tube for C++", Plan("search", "youtube", "C++")),
-    ("Find Python tutorials on YouTube", Plan("search", "youtube", "Python tutorials")),
-    ("Look up Kolkata weather", Plan("search", "google", "Kolkata weather")),
-    ("Open my browser and search for Kolkata", Plan("search", "google", "Kolkata")),
-    ("Search Google for চাঁদ", Plan("search", "google", "চাঁদ")),
     ("What is the capital of India?", None),
     ("Put this movie on hold", None),
     ("How do I open Notepad?", None),
@@ -63,7 +56,7 @@ def session():
     "open javascript:alert(1)", "open a.bat", "launch cmd", "open \\\\server\\share",
     "search google for someone and send a message", "do not open notepad", "open my .env",
     "Open Notepad\nOpen Google", "search youtube for test\u202eabc", "open YouTube and play first",
-    "search for " + "a"*151, "search for x then open calculator", "run a command",
+    "search for " + "a"*4001, "search for x then open calculator", "run a command",
     "open google and search for my password", "ｄｅｌｅｔｅ my photos", "open chrome;shutdown",
 ])
 def test_refuse_locally_even_with_enter_and_y(session, phrase):
@@ -87,15 +80,16 @@ def test_invalid_structure(args):
         Plan(*args)
 
 
-def test_destination_is_fixed_and_query_encoded():
-    p = plan("Search YouTube for C++ & R&D #1&redirect=evil")
-    url = urlsplit(p.url)
-    assert (url.scheme, url.netloc, url.path, url.fragment) == ("https", "www.youtube.com", "/results", "")
-    assert parse_qs(url.query) == {"search_query": [p.query]}
+def test_search_keeps_query_separate_from_origin():
+    import agent_web
+    value = "C++ & R&D #1&redirect=evil"
+    p = agent_web.make("search", {"site":"example.org","value":value}, "Search example.org for "+value)
+    assert agent_web.arguments(p)["value"] == value
+    assert agent_web.origin("example.org") == "https://example.org"
     assert plan("Open Google").url == "https://www.google.com/"
 
 
-def test_voice_automatic_search_and_result(session):
+def test_voice_automatic_launch_and_result(session):
     d, c = session
     d.cloud = False
     d.speaker = Mock()
@@ -104,12 +98,12 @@ def test_voice_automatic_search_and_result(session):
     assert snapshot(d, c, True, 0, 1).phase == "listening"
     d.transcribing = True
     assert snapshot(d, c, True, 0, 1).phase == "thinking"
-    d.review("Search YouTube for GLIDE")
+    d.review("Open Calculator")
     assert not d.proposal
     d.update(-1, c)
     d.update(-1, c)
     task, valid = d.runner.submit.call_args.args
-    assert task == Plan("search", "youtube", "GLIDE") and valid()
+    assert task == Plan("open", "calculator") and valid()
     c.hand.health.return_value["bridge_epoch"] = 9
     assert not valid()
     d.runner.poll.return_value = "Launch requested"
@@ -200,7 +194,7 @@ def test_spawn_drops_secrets(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("request_text", ["Open Chrome", "Open YouTube", "Open Downloads",
-                                          "Search Google for C++", "Switch to Notepad"])
+                                          "Open GitHub", "Switch to Notepad"])
 def test_adapters(monkeypatch, tmp_path, request_text):
     exe = tmp_path / "app.exe"
     exe.touch()
@@ -316,7 +310,10 @@ def test_visible_confirmation_is_exact_and_hidden_keys_cannot_run(monkeypatch, s
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     d, c = session
-    d.typed("Search YouTube for my PySide6 & C++", c)
+    import agent_web
+    d.session = d._session(c)
+    step = agent_web.make("search", {"value":"my PySide6 & C++"}, "Search my PySide6 & C++")
+    d._stage(glide.Workflow((step,), reviewed=True), glide.clock())
     link = Link()
     link.view = snapshot(d, c, True, 0, 1)
     w = Island(link, start_collapsed=True)
@@ -360,7 +357,7 @@ def test_timeout_or_stop_during_authorization(monkeypatch):
 
 
 @pytest.mark.parametrize("request_text", ["Open Notepad", "Open Calculator", "Visit GitHub",
-                                          "Open my Downloads folder", "Search Google for C++ tutorials"])
+                                          "Open my Downloads folder", "Open Chrome"])
 def test_automatic_dispatch(session, request_text):
     d, c = session
     d.typed(request_text, c)
@@ -369,11 +366,16 @@ def test_automatic_dispatch(session, request_text):
     d.pool.submit.assert_not_called()
 
 
-@pytest.mark.parametrize("request_text", ["Open VS Code", "Search Google for my address",
-                                          "Search Google for 123 456 789", "Search YouTube for a@b.com"])
+@pytest.mark.parametrize("request_text", ["Open VS Code", "browser form"])
 def test_review_before_dispatch(session, request_text):
     d, c = session
-    d.typed(request_text, c)
+    if request_text == "browser form":
+        import agent_web
+        d.session = d._session(c)
+        step = agent_web.make("search", {"value":"my PySide6 & C++"}, "Search my PySide6 & C++")
+        d._stage(glide.Workflow((step,), reviewed=True), glide.clock())
+    else:
+        d.typed(request_text,c)
     assert d.proposal
     d.update(-1, c)
     d.update(13, c)
@@ -405,6 +407,6 @@ def test_activity_shows_only_destination(session):
     d.update(89, c)
     assert snapshot(d, c, True, 0, 1).activity == "Opening VS Code"
     d.interrupt()
-    d.typed("Search Google for yellow flowers", c)
+    d.typed("Open Calculator", c)
     d.update(-1, c)
-    assert snapshot(d, c, True, 0, 2).activity == "Searching Google"
+    assert snapshot(d, c, True, 0, 2).activity == "Opening Calculator"

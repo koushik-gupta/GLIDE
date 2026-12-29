@@ -39,7 +39,7 @@ def test_verified_prefix_then_new_read_then_browser(native, monkeypatch):
     opening = Plan("open", "notepad")
     read = Plan("mcp", "list_apps", "{}")
     replacement = Plan("mcp", "system_status", "{}")
-    web = Plan("web", "outline")
+    web = Plan("web", "inspect")
     native.browser = Mock()
     native.browser.run.return_value = Outcome("page", True)
     perform = Mock(return_value=Outcome("window", True))

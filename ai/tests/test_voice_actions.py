@@ -58,13 +58,12 @@ def test_close_never_replays_or_confirms(monkeypatch, case):
     ("Search for jazz on YouTube in a new tab", True),
     ("Search on yt for jazz in a new tab", True)])
 def test_plain_search_routes_to_extension_without_playing(phrase,new):
-    step, = classify(addressed(phrase), 3).steps
-    assert step == Plan("search", "youtube", "jazz", new_tab=new)
-    request = Mock(return_value={"ok": True, "reused": not new})
+    from agent_web import make
+    site = "yt" if "yt" in phrase.lower() else "youtube"
+    step = make("search", {"site":site,"value":"jazz","newTab":new},phrase)
+    request = Mock(side_effect=[{"started":True},{"ticket":"once","host":"example.org","destination":"","target":"Lesson"}, {"applied":True},{"ok":True}])
     assert agent_browser.automate(step, lambda: True, request).verified
-    request.assert_called_once()
-    assert request.call_args.args[1] == "search"
-    assert request.call_args.kwargs.get("newTab", False) == new
+    assert request.call_args_list[0].kwargs["args"]["newTab"] == new
     runner = Runner()
     try:
         runner.browser = Mock()
@@ -77,16 +76,16 @@ def test_plain_search_routes_to_extension_without_playing(phrase,new):
 
 
 def test_rank_and_new_tab_are_separate_from_query():
-    step, = classify("Search YouTube for jazz and play the second video in a new tab", 3).steps
-    assert step == Plan("web", "youtube2", "jazz", new_tab=True)
+    from agent_web import make, arguments
+    text = "Search for jazz and play the second video in a new tab on example.org"
+    search = make("search",{"site":"example.org","value":"jazz","newTab":True},text)
+    play = make("play",{"role":"result","position":2},text)
+    assert arguments(search)["value"] == "jazz" and arguments(play)["position"] == 2
 
 
 def test_recent_session_commands():
     assert classify(addressed("Refresh app"), 4).steps == (Plan("refresh", ""),)
-    assert classify(addressed("search for Java course and play the first video"), 4).steps == (
-        Plan("web", "youtube", "Java course"),)
-    with pytest.raises(Refused):
-        classify("search for jazz on Google and play the first video", 4)
+    assert classify("search for Java course and play the first video",4,browser=True) == "planner"
 
 
 def test_native_resolution_and_local_grant(tmp_path, monkeypatch):

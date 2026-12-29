@@ -43,14 +43,12 @@ def test_real_reusable_mcp_server():
     "Open YouTube and search for Python then play the first one",
 ])
 def test_browser_plan(phrase):
-    flow = classify(phrase, 3)
-    assert flow.steps == (Plan("web", "youtube", "Python"),)
-    assert not flow.approval
+    assert classify(phrase, 3, browser=True) == "planner"
 
 
 def test_review_and_non_execution():
-    assert not plan("search youtube for my address and play the first video").automatic
-    assert not plan("read this page").automatic
+    from agent_web import make
+    assert not make("search",{"value":"my address"},"search my address").automatic
     assert not plan("read Notepad").automatic
     assert not plan("create a note saying Hello").automatic
     assert agent_local.syntax("print('test')").verified
@@ -60,10 +58,7 @@ def test_review_and_non_execution():
 
 @pytest.mark.parametrize("text", [
     "Search YouTube for Python and play the first video then delete files",
-    "Search YouTube for x and click a video",
-    "Search YouTube for x and play the first video and open Chrome",
-    "Search YouTube for https://example.com and play the first result",
-    "Open YouTube and play first", "create a note saying delete my data",
+    "create a note saying delete my data",
 ])
 def test_bad_chain(text):
     with pytest.raises(Refused):
@@ -77,25 +72,25 @@ def test_browser_verification(monkeypatch):
         calls.append(op)
         if len(calls) == 2:
             return {"wait": True}
-        if op == "playing":
-            return {"playing": calls.count(op) == 2}
-        return {"ok": True}
+        if op == "verify":
+            return {"ok":True} if calls.count(op)==2 else {"wait":True}
+        return {"begin":{"started":True},"prepare":{"ticket":"once","host":"example.org","destination":"","target":"Lesson"},"apply":{"applied":True}}[op]
 
-    step = Plan("web", "youtube", "lesson")
+    step = Plan("web", "click", '{"name":"lesson"}')
     assert agent_browser.automate(step, lambda: True, request).verified
-    assert calls == ["search", "candidate", "candidate", "commit", "playing", "playing"]
+    assert calls == ["begin","prepare","prepare","apply","verify","verify"]
     calls.clear()
     with pytest.raises(Refused):
         agent_browser.automate(step, lambda: len(calls) < 3, request)
-    assert "commit" not in calls
+    assert "apply" not in calls
 
 
 def test_browser_unverified(monkeypatch):
     monkeypatch.setattr(agent_browser, "sleep", lambda _: None)
-    request = Mock(return_value={"ok": True})
-    outcome = agent_browser.automate(Plan("web", "youtube", "lesson"), lambda: True, request)
+    request = Mock(side_effect=[{"started":True},{"ticket":"once","host":"example.org","destination":"","target":"Lesson"}, {"applied":True},*[{"wait":True}]*36])
+    outcome = agent_browser.automate(Plan("web","click",'{"name":"lesson"}'), lambda: True, request)
     assert not outcome.verified
-    assert [c.args[1] for c in request.call_args_list].count("commit") == 1
+    assert [c.args[1] for c in request.call_args_list].count("apply") == 1
 
 
 def test_draft_never_overwrites(tmp_path, monkeypatch):
@@ -119,7 +114,8 @@ def test_review_ui_and_no_cloud(monkeypatch, tmp_path):
     runner = Runner(tmp_path)
     try:
         d = glide.Dialogue(Event(), Mock(), runner=runner)
-        d.typed("search youtube for birds and play the first result", c)
+        d.session = d._session(c)
+        d._stage(glide.Workflow((Plan("web","inspect"),)),glide.clock())
         assert "--browser" in d.text and not d.task and not d.draft
         monkeypatch.setattr(agent_local, "notepad", lambda: (1, 2))
         d.typed("read Notepad", c)
@@ -155,9 +151,9 @@ def test_native_roundtrip(monkeypatch):
                 data = json.dumps({"id": "abc", "ok": True}).encode()
                 relay.stdin.write(struct.pack("<I", len(data))+data)
                 relay.stdin.flush()
-                assert browser.request("abc", "outline", lambda: True)["ok"]
+                assert browser.request("abc", "inspect", lambda: True)["ok"]
                 length = struct.unpack("<I", relay.stdout.read(4))[0]
-                assert json.loads(relay.stdout.read(length))["op"] == "outline"
+                assert json.loads(relay.stdout.read(length))["op"] == "inspect"
             finally:
                 relay.kill()
     finally:
