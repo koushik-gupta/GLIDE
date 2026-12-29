@@ -189,7 +189,10 @@ pub async fn run() -> Result<()> {
                     break;
                 };
                 let id = reader.bump_intent_generation() + 1;
-                if goals.try_send((text.to_string(), id)).is_err() {
+                if goals
+                    .try_send((text.to_string(), id, packet["reply_only"] == true))
+                    .is_err()
+                {
                     break;
                 }
                 continue;
@@ -242,7 +245,7 @@ pub async fn run() -> Result<()> {
     let mut active_session = None;
     let mut debug = (q["debug"] == true).then(|| agent.traces.subscribe());
     let result = async {
-    let (mut goal, mut utterance) = (goal.to_owned(), 1);
+    let (mut goal, mut utterance, mut reply_only) = (goal.to_owned(), 1, q["reply_only"] == true);
     loop {
         let window = agent.executor.uia.foreground_window_info().await?;
         ensure!(
@@ -250,6 +253,8 @@ pub async fn run() -> Result<()> {
             "excluded"
         );
         ensure!(!hub.is_cancelled(), "cancelled");
+        // Authority comes only from this utterance, never a prior task or screen content.
+        agent.executor.bind_voice_request(&goal, reply_only, hub.clone(), utterance - 1);
         let initial = SteerEvent::voice_final(&goal, goal.split_whitespace().count())
             .in_session(1)
             .in_utterance(utterance);
@@ -329,7 +334,7 @@ pub async fn run() -> Result<()> {
             biased;
             _ = hub.cancelled() => break,
             next = incoming.recv() => match next {
-                Some(next) => (goal, utterance) = next,
+                Some(next) => (goal, utterance, reply_only) = next,
                 None => break,
             },
             _ = tokio::time::sleep(Duration::from_secs(120)) => break,

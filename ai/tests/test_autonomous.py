@@ -231,3 +231,19 @@ def test_groq_passes_distinct_fast_model_to_rust(pipe, monkeypatch):
     assert DesktopSession("hello", 2, 30, lambda: True, Mock()).run() == "Ready"
     assert packets[0]["model"] == "primary"
     assert packets[0]["fast_model"] == "backup"
+
+
+def test_conversation_is_reply_only_even_when_reusing_a_chat_task(pipe):
+    _, packets, replies, spawn = pipe
+    spawn.return_value.poll.return_value = None
+    previous = None
+    for goal in ("how are you?", "Write hello in ChatGPT and send it", "Explain machine learning",
+                 "Can you please open notepad and write a poem?"):
+        replies.put(b'{"op":"end","success":true,"session":true,"summary":"Ready"}')
+        current = DesktopSession(goal, 2, 30, lambda: True, Mock(), previous)
+        assert current.run() == "Ready"
+        previous = current
+    assert [p.get("reply_only", False) for p in packets] == [True, False, True, False]
+    assert [p["op"] for p in packets] == ["run", "goal", "goal", "goal"]
+    spawn.return_value.poll.return_value = 0
+    previous.close_idle()

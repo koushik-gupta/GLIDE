@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import glide_assistant
 import glide_native
+from voice.questions import ordinary_question, small_talk
 
 
 class DesktopSession:
@@ -120,10 +121,12 @@ class DesktopSession:
             with self.lock:
                 if self.stop.is_set() or not self.authorized():
                     return "Task stopped."
+                # This flag can only restrict the Rust executor, never authorize a tool.
+                reply = {"reply_only": True} if small_talk(self.goal) or ordinary_question(self.goal) else {}
                 if reuse:
-                    self._send(proc.stdin, dict(op="goal", goal=self.goal))
+                    self._send(proc.stdin, dict(op="goal", goal=self.goal, **reply))
                 else:
-                    self._send(proc.stdin, dict(op="run", goal=self.goal, limit=self.limit, seconds=self.seconds,
+                    self._send(proc.stdin, dict(op="run", goal=self.goal, **reply, limit=self.limit, seconds=self.seconds,
                                                 provider=cfg.provider, key=key, model=cfg.reasoning, exclude=exclude,
                                                 **({"fast_model": cfg.fast} if cfg.provider == "groq"
                                                    and cfg.fast != cfg.reasoning else {}),

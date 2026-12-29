@@ -2506,6 +2506,13 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            if let Some(voice) = &self.executor.voice {
+                turn_prompt.push_str(if voice.reply_only {
+                    "Voice conversation. Answer the user directly in done.summary. Do not use desktop tools or enter the answer into any app.\n"
+                } else {
+                    "Respond to the speaker in done.summary. Never type an answer into an open chat. Draft only when the speaker requests that destination. Sending requires a separate explicit instruction in the request.\n"
+                });
+            }
             let spoken = cfg!(target_os = "linux")
                 && matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
             #[cfg(target_os = "linux")]

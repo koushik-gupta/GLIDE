@@ -93,6 +93,7 @@ impl ShotTransform {
 
 #[derive(Clone)]
 pub struct ToolExecutor {
+    pub(crate) voice: Option<crate::consent::VoiceRequest>,
     pub uia: UiaEngine,
     pub cursor: Option<CursorAnimator>,
     pub apps: AppCatalog,
@@ -232,6 +233,7 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
+            voice: None,
             uia,
             cursor,
             apps,
@@ -240,6 +242,23 @@ impl ToolExecutor {
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
             last_shot: Arc::new(parking_lot::Mutex::new(None)),
         }
+    }
+
+    pub fn bind_voice_request(&mut self, goal: &str, reply_only: bool, hub: SteeringHub, generation: u64) {
+        self.voice = Some(crate::consent::VoiceRequest::new(goal, reply_only, hub, generation));
+    }
+
+    // Focusing an editor can move input to another window or tab during a cursor
+    // animation. Recheck immediately before emitting text and before a separate Enter.
+    async fn check_voice_input(&self, tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> Result<()> {
+        if let Some(voice) = &self.voice {
+            let live = self.uia.observe_foreground(160).await?;
+            if let Some(old) = snap {
+                anyhow::ensure!(old.window.hwnd == live.window.hwnd, "Input window changed");
+            }
+            voice.check(tool, args, snap, &live)?;
+        }
+        Ok(())
     }
 
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
@@ -282,6 +301,12 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         #[cfg(not(target_os = "linux"))]
         let frame_follows_keys = false;
+        if let Some(voice) = &self.voice {
+            if voice.needs_check(tool, args)? {
+                let live = self.uia.observe_foreground(160).await?;
+                voice.check(tool, args, last_snap, &live)?;
+            }
+        }
         let independent = cfg.pointer_independent_mode;
         #[cfg(target_os = "linux")]
         let check_cancel = || -> Result<()> {
@@ -1287,6 +1312,7 @@ impl ToolExecutor {
                 } else {
                     #[cfg(target_os = "linux")]
                     check_cancel()?;
+                    self.check_voice_input(tool, args, last_snap).await?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
@@ -1297,6 +1323,7 @@ impl ToolExecutor {
                         type_unicode_text(text)?;
                     }
                     if press_enter {
+                        self.check_voice_input(tool, args, last_snap).await?;
                         #[cfg(target_os = "linux")]
                         check_cancel()?;
                         send_hotkey("enter")?;
@@ -1432,6 +1459,7 @@ impl ToolExecutor {
                 if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
+                if tool != "escape" { self.check_voice_input(tool, args, last_snap).await?; }
                 if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
@@ -1927,6 +1955,7 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
+                    self.check_voice_input(tool, args, last_snap).await?;
                     if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
@@ -3315,7 +3344,7 @@ fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
     site_key_from_url(trimmed)
 }
 
-fn site_key_from_url(url: &str) -> Option<String> {
+pub(crate) fn site_key_from_url(url: &str) -> Option<String> {
     let after_scheme = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
     let host = after_scheme
         .split(['/', '?', '#'])
@@ -3346,7 +3375,7 @@ fn site_key_from_url(url: &str) -> Option<String> {
         "linkedin.com" => Some("linkedin".into()),
         "chess.com" => Some("chess".into()),
         "krillion.io" => Some("krillion".into()),
-        "chatgpt.com" => Some("chatgpt".into()),
+        "chatgpt.com" | "chat.openai.com" => Some("chatgpt".into()),
         "claude.ai" => Some("claude".into()),
         "figma.com" => Some("figma".into()),
         "notion.so" => Some("notion".into()),

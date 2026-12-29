@@ -11,6 +11,128 @@ use glide_providers::{is_consequential_label, is_message_field};
 use glide_uia::{UiNode, UiSnapshot};
 use serde_json::Value;
 
+/// Bound by the voice bridge before planning. Neither screen content, previous
+/// messages nor model-generated arguments can grant a destination or permission.
+#[derive(Clone)]
+pub(crate) struct VoiceRequest {
+    pub reply_only: bool,
+    draft: bool,
+    send: bool,
+    hub: glide_core::SteeringHub,
+    generation: u64,
+}
+
+impl VoiceRequest {
+    pub fn new(goal: &str, reply_only: bool, hub: glide_core::SteeringHub, generation: u64) -> Self {
+        let lower = goal.to_lowercase().replace('’', "'").replace("chat gpt", "chatgpt");
+        let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|s| !s.is_empty()).collect();
+        let mut request = words.as_slice();
+        if let ["can" | "could" | "would", "you", rest @ ..] = request { request = rest; }
+        if let ["please", rest @ ..] = request { request = rest; }
+        let destination = request.windows(2).any(|pair| matches!(pair,
+            ["in" | "into" | "on" | "to", "chatgpt"]));
+        let negated = request.iter().any(|w| matches!(*w,
+            "don't" | "dont" | "not" | "never" | "without" | "avoid" | "unless" | "if"));
+        let direct = matches!(request, ["type" | "write" | "draft" | "paste" | "send", ..]);
+        let draft_only = matches!(request, [.., "don't" | "dont", "send"] |
+            [.., "don't" | "dont", "send", "it"] | [.., "do", "not", "send", "it"]);
+        let draft = !reply_only && direct && destination && (!negated || draft_only);
+        let send = draft && !negated && (request.starts_with(&["send"]) || matches!(request,
+            [.., "and" | "then", "send" | "submit"] |
+            [.., "and" | "then", "send" | "submit", "it"]));
+        Self { reply_only, draft, send, generation, hub }
+    }
+
+    pub fn needs_check(&self, tool: &str, args: &Value) -> anyhow::Result<bool> {
+        if matches!(tool, "done" | "inspect" | "wait" | "watch_dom" | "screenshot"
+            | "list_apps" | "list_windows" | "memory_read" | "memory_search") {
+            return Ok(false);
+        }
+        anyhow::ensure!(!self.reply_only, "Conversation only. Answer aloud using done.summary.");
+        // A prompt in a chat URL can submit without a keystroke.
+        for key in ["url", "fallback_url", "path"] {
+            if let Some(url) = args[key].as_str() {
+                anyhow::ensure!(!url.contains('?') || !chat_url(url), "Use the visible chat editor");
+            }
+        }
+        Ok(matches!(tool, "type_text" | "clipboard_write" | "clipboard_copy_files"
+            | "hotkey" | "press" | "press_key" | "keypress" | "key" | "hold_key"
+            | "click" | "click_number" | "toggle" | "select" | "expand"
+            | "drag" | "drag_drop" | "draw_strokes"))
+    }
+
+    pub fn check(&self, tool: &str, args: &Value, previous: Option<&UiSnapshot>, live: &UiSnapshot) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.hub.is_cancelled() && !self.hub.is_paused(), "Input interrupted");
+        anyhow::ensure!(!live.is_excluded_window, "Private foreground window");
+        let chat_target = args["name"].as_str().is_some_and(chat_editor_label);
+        if !chat_target && !chatgpt(live) && !previous.is_some_and(chatgpt) { return Ok(()); }
+        anyhow::ensure!(chatgpt(live) && previous.is_some_and(|s| chatgpt(s)
+            && s.window.hwnd == live.window.hwnd && s.window.title == live.window.title),
+            "Chat target changed. Observe again.");
+        anyhow::ensure!(self.draft && self.generation == self.hub.intent_generation(),
+            "No current request to write in ChatGPT. Answer the speaker directly.");
+        let target = live.find_node(args["id"].as_str(), args["name"].as_str());
+        let focused = live.nodes.iter().find(|n| n.has_focus);
+        if args.get("id").is_some() || args.get("name").is_some() {
+            let observed = previous.and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str()));
+            anyhow::ensure!(target.zip(observed).is_some_and(|(a, b)| a.id == b.id
+                && a.role == b.role && a.name == b.name && a.rect == b.rect), "Chat target moved");
+        }
+        let composer = |node: &UiNode| !node.is_protected && (chat_editor_label(&node.name)
+            || node.automation_id == "prompt-textarea"
+            || (is_text_box(node) && is_message_field(&node.name)));
+        let submits = match tool {
+            "type_text" => {
+                anyhow::ensure!(target.or(focused).is_some_and(composer), "Chat editor not verified");
+                let text = args["text"].as_str().unwrap_or_default();
+                anyhow::ensure!(!text.chars().any(char::is_control), "Use single-line chat text");
+                args["press_enter"] == true
+            }
+            "clipboard_write" if args["paste"] == true => {
+                anyhow::ensure!(focused.is_some_and(composer)
+                    && args["text"].as_str().is_some_and(|t| !t.chars().any(char::is_control)),
+                    "Chat paste target or text unclear");
+                false
+            }
+            "click" if args.get("x").is_none() && args.get("number").is_none()
+                && args.get("point").is_none() && args.get("visual").is_none() && args.get("xy").is_none()
+                && args.get("one_of").is_none() && args["right"] != true && args["double"] != true => {
+                let node = target.ok_or_else(|| anyhow::anyhow!("Unverified chat control"))?;
+                if composer(node) { return Ok(()); }
+                anyhow::ensure!(matches!(node.name.to_ascii_lowercase().as_str(), "send" | "send message" | "send prompt"),
+                    "Unverified chat submit button");
+                true
+            }
+            "hotkey" | "press" | "press_key" | "keypress" | "key"
+                if focused.is_some_and(composer) && matches!(extract_hotkey_string(args).to_ascii_lowercase().as_str(),
+                    "enter" | "return") => true,
+            _ => anyhow::bail!("Unverified chat action"),
+        };
+        anyhow::ensure!(!submits || self.send, "Draft only. Sending to ChatGPT was not requested.");
+        Ok(())
+    }
+}
+
+fn chat_url(url: &str) -> bool {
+    crate::executor::site_key_from_url(url).as_deref() == Some("chatgpt")
+}
+
+fn chat_editor_label(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(),
+        "work with chatgpt" | "message chatgpt" | "ask chatgpt" | "ask anything")
+}
+
+fn chatgpt(snap: &UiSnapshot) -> bool {
+    let named = |s: &str| s.to_ascii_lowercase().replace("chat gpt", "chatgpt")
+        .split(|c: char| !c.is_alphanumeric()).any(|w| w == "chatgpt");
+    named(&snap.window.process_name) || named(&snap.window.title)
+        || snap.browser_tabs.iter().any(|t| t.is_selected && named(&t.title))
+        || snap.nodes.iter().any(|n| n.automation_id == "prompt-textarea"
+            || chat_editor_label(&n.name)
+            || (is_text_box(n) && n.value.as_deref().is_some_and(chat_url)))
+}
+
 /// Shown when the control has no readable label, so nobody can tell what the click does.
 const UNLABELED: &str = "unlabeled control";
 
@@ -301,6 +423,78 @@ mod tests {
 
     fn ask(tool: &str, args: Value, snap: &UiSnapshot) -> Option<String> {
         approval_label(tool, &args, Some(snap), None)
+    }
+
+    fn chat() -> UiSnapshot {
+        let mut editor = node("e1", "edit", "Ask anything", 0);
+        editor.has_focus = true;
+        snap("ChatGPT - Browser", vec![editor, node("e2", "btn", "Send message", 100)])
+    }
+
+    #[test]
+    fn voice_answers_cannot_be_dispatched_as_chat_input() {
+        let hub = glide_core::SteeringHub::new();
+        let reply = VoiceRequest::new("how are you?", true, hub.clone(), 0);
+        let screen = chat();
+        for (tool, args) in [
+            ("type_text", json!({"text":"I am ready","press_enter":true})),
+            ("clipboard_write", json!({"text":"I am ready","paste":true})),
+            ("hotkey", json!({"keys":"ctrl+v"})),
+            ("press_key", json!({"key":"Enter"})),
+            ("click", json!({"id":"e2"})), ("click_number", json!({"number":1})),
+            ("click", json!({"x":105,"y":10})), ("key", json!({"key":"a"})),
+        ] {
+            assert!(reply.needs_check(tool, &args).is_err());
+            for goal in ["Hi GLIDE how are you", "Explain how to write in ChatGPT and send it",
+                "Write in Notepad", "Open ChatGPT", "send it", "Don't send to ChatGPT"] {
+                let request = VoiceRequest::new(goal, false, hub.clone(), 0);
+                assert!(request.needs_check(tool, &args).unwrap());
+                assert!(request.check(tool, &args, Some(&screen), &screen).is_err(), "{goal} {tool}");
+            }
+        }
+        let next = VoiceRequest::new("Open ChatGPT", false, hub, 0);
+        assert!(next.needs_check("open_url", &json!({"url":"https://chatgpt.com/?q=hello"})).is_err());
+    }
+
+    #[test]
+    fn voice_chatgpt_composer_in_a_custom_titled_window() {
+        let hub = glide_core::SteeringHub::new();
+        let page = snap("Project review - Edge", vec![node("e1", "edit", "Work with ChatGPT", 0)]);
+        let args = json!({"name":"Work with ChatGPT","press_enter":true,"text":"A spoken reply"});
+        // A missed conversation classification must not allow the observed tool call.
+        for goal in ["how are you?", "Open Notepad and write a poem", "Write a draft in ChatGPT"] {
+            let request = VoiceRequest::new(goal, false, hub.clone(), 0);
+            assert!(request.check("type_text", &args, Some(&page), &page).is_err(), "{goal}");
+        }
+        let send = VoiceRequest::new("Write a greeting in ChatGPT and send it", false, hub, 0);
+        assert!(send.check("type_text", &args, Some(&page), &page).is_ok());
+    }
+
+    #[test]
+    fn voice_chat_draft_and_send_are_separate_and_scoped() {
+        let hub = glide_core::SteeringHub::new();
+        let screen = chat();
+        let text = json!({"id":"e1","text":"hello"});
+        let enter = json!({"keys":"enter"});
+        let button = json!({"id":"e2"});
+        for goal in ["Write hello in ChatGPT", "Type hello into Chat GPT but don't send it"] {
+            let draft = VoiceRequest::new(goal, false, hub.clone(), 0);
+            assert!(draft.check("type_text", &text, Some(&screen), &screen).is_ok());
+            for (tool, args) in [("click", &button), ("hotkey", &enter),
+                ("type_text", &json!({"text":"hello\n"})), ("type_text", &json!({"text":"hello","press_enter":true}))] {
+                assert!(draft.check(tool, args, Some(&screen), &screen).is_err());
+            }
+        }
+        let send = VoiceRequest::new("Write hello in ChatGPT and send it", false, hub.clone(), 0);
+        assert!(send.check("click", &button, Some(&screen), &screen).is_ok());
+        assert!(send.check("hotkey", &enter, Some(&screen), &screen).is_ok());
+        let other = snap("Other chat - ChatGPT", vec![]);
+        assert!(send.check("click", &button, Some(&screen), &other).is_err());
+        hub.bump_intent_generation();
+        assert!(send.check("click", &button, Some(&screen), &screen).is_err());
+        let editor = snap("Notepad", vec![]);
+        let normal = VoiceRequest::new("Type hello in Notepad", false, hub, 1);
+        assert!(normal.check("type_text", &text, Some(&editor), &editor).is_ok());
     }
 
     #[test]
