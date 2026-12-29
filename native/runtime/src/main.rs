@@ -1,5 +1,6 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
 mod agent;
+mod autonomous;
 mod desktop;
 mod execution;
 #[allow(dead_code)]
@@ -147,6 +148,9 @@ async fn main() -> Result<()> {
             send(json!({"ids":ids,"site":site}))?;
         }
         return Ok(());
+    }
+    if args.get(1).is_some_and(|x| x == "autonomous") {
+        return autonomous::run().await.map_err(|_| anyhow::anyhow!("Desktop session stopped"));
     }
     if args.get(1).is_some_and(|x| x == "agent") {
         return agent::run().await;

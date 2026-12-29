@@ -87,6 +87,21 @@ The `--native` preset enables Rust voice, Windows UI Automation, streamed app pl
 > [!IMPORTANT]
 > The desktop launcher can move the real pointer and perform actions. Start with a harmless window and keep a physical mouse available. **Ctrl+Shift+Q** is the emergency stop.
 
+### Autonomous mode (Windows, experimental)
+
+Hosted mode remains the default. To opt in, rebuild the native helper and select `GLIDE_PROVIDER=openai` in your local environment. Set `OPENAI_API_KEY` privately and choose a model supporting images and JSON tool decisions with `GLIDE_LLM_MODEL`. An explicit `GLIDE_REASONING_MODEL` takes priority. Keep keys out of the command line and source control.
+
+~~~powershell
+& $py tools/build_native.py
+& $py tools/glide.py --enable-cursor --assistant --autonomous --voice-only --liquid --engine $engine
+~~~
+
+Say “Hey GLIDE” followed by the complete goal. **Before sharing, close private content.** After consent, OpenAI receives your goal, corrections, prior actions, foreground window title, visible control labels and a screenshot on each planning turn. GLIDE checks privacy exclusions and UI Automation password flags before sharing. Filtering cannot identify every secret in pixels or custom controls. Add app or title exclusions via `GLIDE_PRIVATE`. Use `--review-questions` for a new prompt on every model turn.
+
+Review each proposed pointer or keyboard input against the actual window. Every input needs separate approval, including clicks and Enter. Decline unexpected instructions from a page or document. A changed target invalidates approval. GLIDE checks for screen changes and asks the model to verify the intended effect. This can miss changes or mistake unrelated animation for progress. Unsupported controls or repeated uncertainty can stop a task.
+
+Say “pause”, “resume”, “actually…” with a correction, or “stop”. Stopping prevents further input and cannot undo completed actions. Pausing counts toward the deadline. Set `GLIDE_MAX_AGENT_STEPS` to 1–10 (default 10) and `--autonomous-timeout` to 10–300 seconds (default 120). Omit `--autonomous` to return to hosted mode.
+
 ## Try it
 
 | Say | What to look for |
@@ -199,7 +214,7 @@ sequenceDiagram
 
 **Tab choice** · The extension uses granted tabs in the paired window. For a named destination it prefers the active match, then a recent match. It opens a tab if needed or when the approved plan specifies a new tab. Reuse can replace a playing video. An unnamed action continues in the same task tab. Use `--foreground-browser` to bring targeted sites forward.
 
-**How it works** · The [browser action schema](ai/src/agent_web.py) gives the planner the available operations. Review the target, position and values before approving. The [DOM adapter](browser/dom.js) resolves the current controls locally, including open shadow roots. Try “Highlight the fifth result”, “Fill City with Kolkata” or “Go back and play the next result”. Page text stays outside the model prompt. [More examples and limits](docs/27_LIVE_AGENT.md).
+**How it works** · The [browser action schema](ai/src/agent_web.py) gives the planner the available operations. Review the target, position and values before approving. The [DOM adapter](browser/dom.js) resolves the current controls locally, including open shadow roots. Try “Highlight the fifth result”, “Fill City with Kolkata” or “Go back and play the next result”. The hosted browser adapter keeps page text outside the model prompt. Autonomous mode can share visible page text and images. [More examples and limits](docs/27_LIVE_AGENT.md).
 
 **ON** means the native messaging port opened. Page permissions, consent dialogs, ads and autoplay restrictions can still affect results. Reload the extension after browser code updates. Register again if its ID or build location changes.
 
@@ -231,7 +246,7 @@ To enable the bundled read-only MCP project tools, set `$env:GLIDE_PROJECT = (Ge
 | **Hold Ctrl** | Keep the folded logo still while approaching it |
 
 - **Audio** · Recognition runs locally. Accepted chat and planning requests can reach your chosen provider. Use `--review-questions` to review requests first.
-- **Screen** · Workspace watching uses window and accessibility metadata. It cannot interpret every pixel, diagram or PDF. Use `GLIDE_PRIVATE` for additional semicolon-separated app or title exclusions. Filtering is heuristic.
+- **Screen** · Workspace watching uses window and accessibility metadata. Autonomous mode separately shares foreground screenshots after consent. It cannot interpret every pixel, diagram or PDF. Use `GLIDE_PRIVATE` for additional semicolon-separated app or title exclusions. Filtering is heuristic.
 - **History** · Local conversation logs are enabled by default. Use `--no-conversation-log` to disable them. Drafts are saved under `%LOCALAPPDATA%\GLIDE\Drafts`.
 - **Reliability** · Recognition, display scaling, accessibility support and playback behavior vary by device and application. Test on your target Windows machine before relying on hands-free operation.
 

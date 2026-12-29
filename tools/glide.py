@@ -86,6 +86,8 @@ class Dialogue:
         self.voice_offline = False
         self.hands_free = False
         self.timing = self.warmup = None
+        self.autonomous_seconds = 0
+        self.desktop_session = None
         self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
@@ -184,7 +186,7 @@ class Dialogue:
     def prepare_launch(self, start, raw, control, now):
         phrase = launch_phrase(raw)
         # Warm OS metadata only. Never cache a path, grant, or plan for execution.
-        if (not self.live_voice or not self.hands_free or not self.ambient_ready
+        if (self.autonomous_seconds or not self.live_voice or not self.hands_free or not self.ambient_ready
                 or self.voice_offline or self.mic_paused or not control.assistant_active
                 or not self._session(control) or self.stopping.is_set() or self.review_questions
                 or self.agent or self.running or self.task or self.future or self.waiting
@@ -228,6 +230,10 @@ class Dialogue:
             return False
         final = getattr(turn, "final_ms", 0)
         self.record_input(turn.text, "hands_free", TurnTiming(turn.start, final) if final else None)
+        if self.autonomous_seconds:
+            self.session = session
+            self.review(turn.text, control, media)
+            return True
         if self.task_stack and turn.text.casefold() in RESUME | CLEAR | {"stop"}:
             self.session = session
             self.review(turn.text, control, media)
@@ -308,6 +314,8 @@ class Dialogue:
         if (self.mic_paused or not self.barge_in or not self.hands_free or not session or not control.assistant_active
                 or self.voice_offline or self.waiting or (self.draft and not self.task_stack) or self.stopping.is_set()):
             return None
+        if self.desktop_session and session == self.session:
+            return ("autonomous", self.desktop_session, session)
         # Keep a restricted target across the gap between planning and dispatch.
         # Approval still requires a key, even when a transcript arrives late.
         if self.agent and session == self.session and (self.task or self.agent_result is not None):
@@ -380,6 +388,21 @@ class Dialogue:
                 or not 0 <= now-action.end <= (3200 if self.live_voice and not action.local else 2200)):
             return False
         self.cut_reply = None
+        if kind == "autonomous" and action.target == current and self.desktop_session:
+            task = self.desktop_session
+            if action.pause:
+                task.steer(paused=True)
+                self.text = "Paused. Say resume to observe the screen again."
+            elif action.proceed:
+                task.steer(paused=False)
+            elif action.correction:
+                task.steer(edit=action.correction)
+                self.text = "Updating the goal."
+            else:
+                self.interrupt()
+                control.release()
+                self.text = "Autonomous task stopped."
+            return True
         if action.clear:
             self.task_stack.clear()
             self.interrupt()
@@ -552,6 +575,9 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
+        if self.desktop_session:
+            self.desktop_session.cancel()
+            self.desktop_session = None
         self.discard_launch()
         self.timing = None
         self.repairing = self.repair_prompt = False
@@ -1130,8 +1156,32 @@ class Dialogue:
         if total > 1:
             self.activity = f"{self.index+1}/{total} · {self.activity}"
 
+    def _desktop_task(self, goal, control):
+        from agent_autonomous import DesktopSession
+        session = self.session
+        if (not goal.strip() or not goal.isprintable() or len(goal) > 4000 or not control
+                or not self._authorized(control, session) or self.future):
+            self.text = "Autonomous request unavailable."
+            return
+
+        def authorized():
+            if (not self._authorized(control, session) or self.mic_paused or self.voice_offline
+                    or not control.assistant_active or not control.client.connected):
+                return False
+            info = control.hand.health()
+            return (info["bridge_epoch"] == session[0] and
+                    (info["bridge_active"] or info.get("assistant_active") is True))
+
+        self.desktop_session = DesktopSession(goal, self.limit, self.autonomous_seconds, authorized,
+                                              self.review_questions)
+        self.expiry = clock() + self.autonomous_seconds * 1000
+        self.text = self.desktop_session.progress
+        self.future = self.pool.submit(self.desktop_session.run)
+
     def review(self, text, control=None, media=None):
         self.waiting = False
+        if self.autonomous_seconds:
+            return self._desktop_task(text, control)
         # Wake-word dictation uses the same whole-phrase local commands.
         # Never turn a transcription into an unreviewed click or drag.
         self.planning = False
@@ -1364,6 +1414,22 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
+        if self.desktop_session:
+            task = self.desktop_session
+            if (key in (88, 120) or now >= self.expiry or not self._authorized(control, self.session)
+                    or self.mic_paused or self.voice_offline or not control.assistant_active):
+                self.interrupt()
+                control.release()
+                self.text = "Autonomous task stopped."
+            elif self.future.done():
+                self.text = self.future.result()
+                self.session = self.future = self.desktop_session = None
+                self.activity = ""
+                if self.speaker:
+                    self.speaker.say(self.text)
+            else:
+                self.activity = self.text = ("Paused · say resume or stop" if task.paused else task.progress)
+            return
         if self.timing and (self.draft or self.proposal) and key in (89, 121, 88, 120):
             self.timing.decision(now)
         if self.saved_answer and (self.saved_answer[0] != self._session(control) or now >= self.saved_answer[1]):
@@ -1596,7 +1662,7 @@ def run(args, link=None):
             provider_id = routing().provider
             provider = PROVIDERS[provider_id][0]
             cloud = True
-            if not getattr(args, "review_questions", False):
+            if not getattr(args, "review_questions", False) and not getattr(args, "autonomous", False):
                 print(f"GLIDE: Ordinary chat and planning requests go to {provider} automatically. Use --review-questions for manual review.")
         except AssistantError as exc:
             print(exc, "Continuing with local controls and tools.")
@@ -1644,14 +1710,14 @@ def run(args, link=None):
             stack.callback(args.speaker.close)
         runner = Runner(args.engine.resolve().parent, getattr(args, "browser", False))
         stack.callback(runner.close)
-        if getattr(args, "rust_uia", False):
+        if getattr(args, "rust_uia", False) and not getattr(args, "autonomous", False):
             from glide_native import Desktop
             runner.desktop = Desktop()
         runner.log = log
         if runner.browser:
             runner.browser.background = not getattr(args, "foreground_browser", False)
             runner.browser.log = log
-        if args.question:
+        if args.question and not getattr(args, "autonomous", False):
             runner.start_discovery()
         if args.hands_free and getattr(args, "watch_workspace", False):
             runner.watch = WorkspaceWatch(log=log)
@@ -1660,6 +1726,7 @@ def run(args, link=None):
                 runner.controls = ControlWatch()
         dialogue = Dialogue(args.question, pool, args.speaker, runner=runner, cloud=cloud,
                             stopping=link.stop if link else stop)
+        dialogue.autonomous_seconds = args.autonomous_timeout if getattr(args, "autonomous", False) else 0
         dialogue.provider = provider
         dialogue.log = log
         dialogue.live_voice = args.live_voice
@@ -1844,7 +1911,7 @@ def run(args, link=None):
                     event += 1
                 elif kind in ("onset", "head_onset") and not (dialogue.waiting or dialogue.draft):
                     control.onset(data[0])
-                elif kind == "result" and not dialogue.waiting:
+                elif kind == "result" and not dialogue.waiting and not dialogue.autonomous_seconds:
                     _, start, _, decision = data
                     # Calibration is local and independent of a cloud draft.
                     # Keep that draft untouched and never approve it by voice.
@@ -1940,6 +2007,9 @@ if __name__ == "__main__":
     parser.add_argument("--foreground-browser", action="store_true", help="Use foreground tabs for navigation with --browser")
     parser.add_argument("--browser", action="store_true", help="Enable the local GLIDE browser extension")
     parser.add_argument("--wake-word", action="store_true", help="Keep manual arming and Hey Glide mode")
+    parser.add_argument("--autonomous", action="store_true",
+                        help="Opt in to foreground desktop actions and screen sharing with OpenAI")
+    parser.add_argument("--autonomous-timeout", type=int, default=120, help="Task deadline in seconds (10–300)")
     parser.add_argument("--assistant", action="store_true", help="Enable local tools and automatic ordinary questions when a model is configured")
     parser.add_argument("--review-questions", action="store_true", help="Require Y before sharing any request with the model")
     parser.add_argument("--mode", choices=("head", "hand"), default="head")
@@ -1960,6 +2030,20 @@ if __name__ == "__main__":
         if args.native:
             args.assistant = args.rust_uia = args.live_captions = args.avoid_cursor = True
             args.voice_backend = "rust"
+        if args.autonomous:
+            from agent_autonomous import configuration
+            from glide_native import EXE
+            if args.wake_word or args.classic_voice or not EXE.is_file():
+                parser.error("--autonomous needs live voice and a rebuilt native runtime")
+            if not 10 <= args.autonomous_timeout <= 300:
+                parser.error("Choose an autonomous timeout of 10 to 300 seconds")
+            try:
+                configuration()
+            except (Refused, AssistantError) as exc:
+                parser.error(str(exc))
+            args.assistant = args.no_conversation_log = True
+            args.live_captions = args.watch_workspace = False
+            print("Autonomous mode: foreground screen text and images go to OpenAI after approval.")
         if args.rust_uia:
             from glide_native import EXE
             if not args.assistant or not EXE.is_file():

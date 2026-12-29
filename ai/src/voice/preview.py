@@ -117,6 +117,7 @@ def _listen_once(args, stop, events, recovering=False):
     owner = getattr(args, "owner", None)
     if getattr(args, "owner_only", False) and not owner:
         raise RuntimeError("Voice profile unavailable")
+    autonomous = getattr(args, "autonomous", False)
     strict = getattr(args, "addressed_only", False)
     language = getattr(args, "language", "en")
     mic_paused = getattr(args, "mic_paused", None) if live else None
@@ -208,14 +209,14 @@ def _listen_once(args, stop, events, recovering=False):
                     return
                 followup = start < args.follow_until
                 second = None
-                if retry_candidate(result, start, end, followup):
+                if not autonomous and retry_candidate(result, start, end, followup):
                     wave = retry_audio(clip.audio_samples)
                     second = whisper.transcribe(wave, round(wave.size / 16))
                     if ticket != generation or not args.ambient_enabled.is_set() or stop.is_set():
                         if log:
                             log.emit("decode_end", reason="superseded")
                         return
-                turn = turn_filter.accept(result, start, end, followup, second=second,
+                turn = turn_filter.accept(result, start, end, followup, second=second, autonomous=autonomous,
                                           paused=getattr(args, "tasks_paused", False),
                                           head=getattr(args, "head_tracking", False))
                 if log:

@@ -1,3 +1,5 @@
+#[path = "desktop_turn.rs"]
+mod desktop_turn;
 use crate::agenda::{self, Change, Paused};
 use crate::controller::{self, ControllerDecision, EvidenceNeed};
 use crate::executor::ToolExecutor;
@@ -461,6 +463,7 @@ impl AgentHarness {
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
+            _ if self.executor.desktop.is_some() => None,
             None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
                 self.preparer.fresh_snapshot(Duration::from_millis(350))
             }
@@ -731,7 +734,29 @@ impl AgentHarness {
         let mut progress = Progress::default();
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
         let app_notes = glide_core::AppNotesStore::load();
+        let mut desktop_turn = desktop_turn::Session::default();
         'planning: loop {
+            // This backend uses single, observed decisions only. Local intent shortcuts, games,
+            // streaming batches, background focus and pinned-window paths are unreachable.
+            if let Some(exchange) = self.executor.desktop {
+                use desktop_turn::Next;
+                match desktop_turn.step(self, &cfg, exchange, steps_taken).await? {
+                    Next::Replan => continue 'planning,
+                    Next::Action => {
+                        steps_taken += 1;
+                        model_executed_actions += 1;
+                        continue 'planning;
+                    }
+                    Next::Finish(ok, message) => {
+                        final_success = ok;
+                        final_summary = message.into();
+                        verification_state = if ok { VerificationState::Verified } else { VerificationState::Blocked };
+                        model_calls_count = desktop_turn.calls;
+                        used_provider = model_calls_count > 0;
+                        break 'planning;
+                    }
+                }
+            }
             if cfg.model.trim().is_empty() {
                 final_summary = "No model selected. Choose a model in Settings.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
@@ -4391,7 +4416,7 @@ impl AgentHarness {
         }
 
         // Persist a compact turn record to session-log.md for 1M+ token recall via memory_search!
-        if !input.text.trim().is_empty() && !final_summary.trim().is_empty() && !self.hub.is_cancelled() {
+        if self.executor.desktop.is_none() && !input.text.trim().is_empty() && !final_summary.trim().is_empty() && !self.hub.is_cancelled() {
             self.executor.memory.append_session_turn(&input.text, &final_summary);
         }
 

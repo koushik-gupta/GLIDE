@@ -93,8 +93,9 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         body = re.sub(r"^(?:(?:hey )?glide[, ]+)?(?:please )?", "", raw.strip(), flags=re.I)
         if body.casefold() in CLEAR:
             return Interruption(target, start, end, clear=True)
-        if target[0] in ("tool", "agent") or (target[0] == "request" and hasattr(target[1], "pausing")):
-            if target[0] == "agent" and body.casefold() in RESUME and getattr(target[1], "clarifying", False):
+        if target[0] in ("tool", "agent", "autonomous") or (target[0] == "request" and hasattr(target[1], "pausing")):
+            if body.casefold() in RESUME and (target[0] == "autonomous" or
+                    (target[0] == "agent" and getattr(target[1], "clarifying", False))):
                 return Interruption(target, start, end, proceed=True)
             if body.casefold() in {"pause", "pause task", "pause the task", "hold on", "wait"}:
                 return Interruption(target, start, end, pause=True)
@@ -113,7 +114,7 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
                 return None
     if STOP.fullmatch(text):
         return Interruption(target, start, end)
-    if live and target[0] in ("tool", "request", "agent") and result.transcript_raw.isprintable():
+    if live and target[0] in ("tool", "request", "agent", "autonomous") and result.transcript_raw.isprintable():
         edit = correction(raw)
         if edit:
             return Interruption(target, start, end, correction=edit)

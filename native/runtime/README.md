@@ -34,7 +34,7 @@ Rebuild with `python tools/build_native.py` after pulling this update. Run `pyth
 
 ### Autonomous tasks
 
-Native model-planned requests and recognized multi-step workflows enter `AgentHarness::run_task`. The hosted backend uses GLIDE’s provider gateway and approved tool runner. The standalone executor has no fallback path from this backend. Direct pointer commands and single local shortcuts keep their existing low-latency routes.
+By default, native model-planned requests and recognized multi-step workflows enter `AgentHarness::run_task`. The hosted backend uses GLIDE’s provider gateway and approved tool runner. The standalone executor has no fallback path from this backend. Direct pointer commands and single local shortcuts keep their existing low-latency routes.
 
 ```mermaid
 flowchart TD
@@ -56,7 +56,11 @@ flowchart TD
 
 For example, say “Prepare Chrome and Notepad.” Inspect the proposed steps. Press Y to approve or X to stop. Once GLIDE verifies the first window, the planner can keep the approved remainder, offer a revision, or stop. A changed plan needs fresh approval. The planner may explicitly request a further turn after an observation. Each newly proposed sequence is reviewed before dispatch. A local sequence such as “Open Notepad and Calculator” needs no model call.
 
-The agent process receives the goal locally. The provider receives the original request, currently available capabilities, request-derived arguments and outcome codes such as an empty read or a reused tab. Raw window titles, tool replies, screenshots and file contents are excluded from those turns. With `--review-questions`, each additional model request waits for approval. Results are shown locally. A model answer cannot mark an action verified.
+In hosted mode the agent process receives the goal locally. The provider receives the original request, currently available capabilities, request-derived arguments and outcome codes such as an empty read or a reused tab. Raw window titles, tool replies, screenshots and file contents are excluded from those turns. With `--review-questions`, each additional model request waits for approval. Results are shown locally. A model answer cannot mark an action verified.
+
+**Autonomous mode** · The explicit [Windows launch option](../../README.md#autonomous-mode-windows-experimental) starts a separate non-hosted harness worker. It uses the OpenAI BYOK provider with an image and one JSON tool decision per turn. Screen text and images are untrusted observations. The host asks for consent before sharing them, again on goal changes or resume, and on each turn with `--review-questions`. Credentials travel through inherited pipes. Keep private content off screen, including secrets in images that accessibility metadata may miss.
+
+This path routes `execute_observed` only to the desktop policy host. It disallows local shortcuts, shell tools, browser automation bypasses and action batches. Each input requires explicit approval and a fresh target check. Steering invalidates stale proposals. Completion requires a local change and subsequent visual confirmation. The console emits `autonomous_timing` with action count and elapsed milliseconds including reviews. Windows desktop behavior still needs live validation.
 
 The separate execution worker checks the session epoch, ordered step hashes, operation names and status codes. A mismatched receipt, cancellation or session change stops the sequence. An empty read can be replaced with another reviewed read. An absent window can lead to a proposal to launch that application. An uncertain launch, click or control change stops the task. Cancellation cannot undo actions already delivered to applications.
 
