@@ -125,6 +125,8 @@ class DesktopSession:
                 else:
                     self._send(proc.stdin, dict(op="run", goal=self.goal, limit=self.limit, seconds=self.seconds,
                                                 provider=cfg.provider, key=key, model=cfg.reasoning, exclude=exclude,
+                                                **({"fast_model": cfg.fast} if cfg.provider == "groq"
+                                                   and cfg.fast != cfg.reasoning else {}),
                                                 **({"debug": True} if self.log else {})))
                 self.pipe = proc.stdin
                 for packet in self.pending:

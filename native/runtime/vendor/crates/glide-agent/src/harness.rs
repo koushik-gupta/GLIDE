@@ -1681,7 +1681,7 @@ impl AgentHarness {
                             let (diag, msg) = diagnose_provider_error(
                                 &raw_err,
                                 &model_label,
-                                cfg.provider.display_name(),
+                                cfg.provider_label(),
                                 &net,
                             );
                             {
@@ -3826,7 +3826,7 @@ impl AgentHarness {
                     let (diag, msg) = diagnose_provider_error(
                         &error,
                         &model_label,
-                        cfg.provider.display_name(),
+                        cfg.provider_label(),
                         &net,
                     );
                     if matches!(
@@ -3897,7 +3897,7 @@ impl AgentHarness {
                 }
                 Err(e) => {
                     // ACP can return a quota warning as a successful text completion.
-                    if let Some(msg) = provider_limit(&resp.raw_text, cfg.provider.display_name()) {
+                    if let Some(msg) = provider_limit(&resp.raw_text, cfg.provider_label()) {
                         provider_blocked = true;
                         providers.invalidate_readiness(&cfg.provider);
                         self.traces.push_event(&run_id, TraceEvent::new(
@@ -3909,7 +3909,7 @@ impl AgentHarness {
                     parse_failures += 1;
                     escalation.record_stuck(strong_model);
                     if parse_failures >= 2 {
-                        final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider.display_name());
+                        final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider_label());
                         self.traces.push_event(&run_id, TraceEvent::new(
                             step, TraceEventKind::Error, "Invalid model response", &final_summary,
                         ).with_duration(resp.elapsed_ms));

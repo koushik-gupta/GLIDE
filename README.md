@@ -125,7 +125,7 @@ Local commands work without an API key. For conversation and planning, select on
 | `openai` or `gemini` | Set the matching `OPENAI_API_KEY` or `GEMINI_API_KEY` and `GLIDE_LLM_MODEL`. |
 | `ollama` or `lmstudio` | Start the local server on port 11434 or 1234 respectively. Set `GLIDE_LLM_MODEL` to an installed model. |
 
-The agent uses `GLIDE_REASONING_MODEL` when configured. Select a model supporting streaming, structured tool decisions and images. A text-only model can fail on visual tasks.
+The agent uses GLIDE_REASONING_MODEL when configured. On Groq, an HTTP 429 before streaming allows one attempt with a different GLIDE_FAST_MODEL on the same account. The defaults are openai/gpt-oss-120b and openai/gpt-oss-20b. Setting GLIDE_LLM_MODEL alone selects the same model for both roles and disables fallback. Select a model supporting streaming, structured tool decisions and images. A text-only model can fail on visual tasks.
 
 ## Privacy and control
 

@@ -220,3 +220,14 @@ def test_native_followup_starts_after_playback_and_clears_on_disconnect(live, pi
     d.refresh_followup(args, live.c, now+22000)
     assert args.follow_until == 0
     spawn.return_value.poll.return_value = 0
+
+
+def test_groq_passes_distinct_fast_model_to_rust(pipe, monkeypatch):
+    _, packets, replies, _ = pipe
+    monkeypatch.setenv("GLIDE_PROVIDER", "groq")
+    monkeypatch.setenv("GLIDE_REASONING_MODEL", "primary")
+    monkeypatch.setenv("GLIDE_FAST_MODEL", "backup")
+    replies.put(b'{"op":"end","success":true,"summary":"Ready"}')
+    assert DesktopSession("hello", 2, 30, lambda: True, Mock()).run() == "Ready"
+    assert packets[0]["model"] == "primary"
+    assert packets[0]["fast_model"] == "backup"

@@ -31,6 +31,7 @@ fn flush_debug(
                         | StreamAction
                         | RunCancelled
                         | RunCompleted
+                        | StatusUpdate
                         | ReadinessCheck
                 ) {
                     let packet = json!({"op":"trace", "run_id":run_id, "trace":trace});
@@ -107,15 +108,25 @@ fn settings(q: &Value) -> Result<AppConfig> {
 
         ..AppConfig::default()
     };
-    cfg.byok.openai_base_url = match q["provider"].as_str() {
-        Some("openai") => "https://api.openai.com/v1",
-        Some("groq") => "https://api.groq.com/openai/v1",
-        Some("gemini") => "https://generativelanguage.googleapis.com/v1beta/openai",
-        Some("ollama") => "http://127.0.0.1:11434/v1",
-        Some("lmstudio") => "http://127.0.0.1:1234/v1",
+    let (label, base) = match q["provider"].as_str() {
+        Some("openai") => ("OpenAI", "https://api.openai.com/v1"),
+        Some("groq") => {
+            cfg.byok.fallback_model = q["fast_model"]
+                .as_str()
+                .filter(|m| !m.is_empty() && *m != cfg.model)
+                .map(str::to_owned);
+            ("Groq", "https://api.groq.com/openai/v1")
+        }
+        Some("gemini") => (
+            "Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ),
+        Some("ollama") => ("Ollama", "http://127.0.0.1:11434/v1"),
+        Some("lmstudio") => ("LM Studio", "http://127.0.0.1:1234/v1"),
         _ => anyhow::bail!("unknown provider"),
-    }
-    .into();
+    };
+    cfg.byok.endpoint_label = Some(label);
+    cfg.byok.openai_base_url = base.into();
     cfg.byok.openai_api_key = if cfg.byok.openai_base_url.starts_with("http://127.0.0.1:") {
         "local".into()
     } else {
@@ -359,6 +370,18 @@ mod tests {
         control(&hub, &json!({"op":"stop"})).unwrap();
         assert!(control(&hub, &json!({"op":"resume"})).is_err());
         assert!(hub.is_cancelled());
+    }
+
+    #[test]
+    fn groq_has_its_own_label_and_same_endpoint_fallback() {
+        let mut q =
+            json!({"limit":4,"model":"large","fast_model":"small","key":"dummy","provider":"groq"});
+        let cfg = settings(&q).unwrap();
+        assert_eq!(cfg.provider_label(), "Groq");
+        assert!(cfg.model_pill_label().starts_with("Groq"));
+        assert_eq!(cfg.api().fallback_model.as_deref(), Some("small"));
+        q["provider"] = json!("openai");
+        assert!(settings(&q).unwrap().api().fallback_model.is_none());
     }
 
     #[test]

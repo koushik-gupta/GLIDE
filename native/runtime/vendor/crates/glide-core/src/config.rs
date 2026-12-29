@@ -606,6 +606,11 @@ pub struct ByokConfig {
     pub openai_api_key: String,
     #[serde(default)]
     pub openai_base_url: String,
+    /// Runtime-only routing for OpenAI-compatible endpoints.
+    #[serde(skip)]
+    pub endpoint_label: Option<&'static str>,
+    #[serde(skip)]
+    pub fallback_model: Option<String>,
     #[serde(default)]
     pub anthropic_api_key: String,
     #[serde(default)]
@@ -1081,8 +1086,12 @@ impl AppConfig {
         }
     }
 
+    pub fn provider_label(&self) -> &'static str {
+        self.api().endpoint_label.unwrap_or_else(|| self.provider.display_name())
+    }
+
     pub fn model_pill_label(&self) -> String {
-        format!("{} · {}", self.account(&self.provider).map_or(self.provider.short_name(), |a| a.name.as_str()), self.model_effort_label())
+        format!("{} · {}", self.account(&self.provider).map_or(self.api().endpoint_label.unwrap_or_else(|| self.provider.short_name()), |a| a.name.as_str()), self.model_effort_label())
     }
 }
 

@@ -41,9 +41,9 @@ pub struct WarmByokClient {
     http: reqwest::Client,
     sessions: Arc<Mutex<HashMap<ProviderKind, ByokSession>>>,
     cancel_notify: Arc<Notify>,
-    /// Gemini models that refused a request, and when to ask them again.
+    /// Models that refused a request, and when to ask them again.
     resting: std::sync::Mutex<HashMap<String, Instant>>,
-    /// Why another Gemini model took the last turn.
+    /// Why another model took the last turn.
     handover: std::sync::Mutex<Option<String>>,
     gemini_patience: Duration,
 }
@@ -257,6 +257,57 @@ impl WarmByokClient {
         session_id: &str,
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
+        // Only a rejected HTTP request is eligible. Once a stream starts, no
+        // retry can replay tool calls already emitted to the agent.
+        let mut alternate = byok.fallback_model.as_deref().filter(|m| *m != req.model);
+        let id = format!("{}|{}", byok.openai_base_url, req.model);
+        let resting = self.resting.lock().unwrap()
+            .get(&id).is_some_and(|until| *until > Instant::now());
+        let mut current = req;
+        let mut next;
+        let resp = loop {
+            if !resting || alternate.is_none() {
+                let resp = self.openai_request(byok, current, history, session_id)?.send().await?;
+                if resp.status().as_u16() != 429 || alternate.is_none() {
+                    break resp;
+                }
+                if let Some(until) = retry_after(&resp)
+                    .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)))
+                {
+                    self.resting.lock().unwrap().insert(id.clone(), until);
+                }
+            }
+            let Some(model) = alternate.take() else { unreachable!() };
+            next = req.clone();
+            next.model = model.to_owned();
+            if text_only(&req.model) && !next.images.is_empty() {
+                // A fallback must never disclose an image the primary would omit.
+                next.images.clear();
+                next.prompt.insert_str(0, NO_SCREENSHOT);
+            }
+            current = &next;
+        };
+        if resp.status().is_success() && current.model != req.model {
+            *self.handover.lock().unwrap() = Some(format!(
+                "{} rate limited. Using {}.", req.model, current.model
+            ));
+        }
+        if resp.status().as_u16() == 429 {
+            if let Some(seconds) = retry_after(&resp) {
+                return Err(anyhow!("HTTP 429 Too Many Requests. Resets in {seconds}s."));
+            }
+        }
+        let resp = ensure_success(resp, byok.openai_api_key.trim()).await?;
+        read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
+    }
+
+    fn openai_request(
+        &self,
+        byok: &ByokConfig,
+        req: &TurnRequest,
+        history: &[(String, String)],
+        session_id: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         let key = byok.openai_api_key.trim();
         if key.is_empty() {
             return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
@@ -277,13 +328,10 @@ impl WarmByokClient {
         }
         if req.images.is_empty() {
             messages.push(json!({ "role": "user", "content": req.prompt }));
-        } else if req.model.rsplit('/').next().is_some_and(|id| id.starts_with("gpt-oss-")) {
+        } else if text_only(&req.model) {
             // GPT-OSS accepts a text string only, including on warm follow-up turns.
             // Retain the accessibility context and make the missing visual evidence explicit.
-            messages.push(json!({ "role": "user", "content": format!(
-                "No screenshot is available to this text-only model. Use the supplied text and accessibility data. Do not guess visual targets.\n\n{}",
-                req.prompt
-            ) }));
+            messages.push(json!({ "role": "user", "content": format!("{NO_SCREENSHOT}{}", req.prompt) }));
         } else {
             let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
             for img in &req.images {
@@ -325,10 +373,7 @@ impl WarmByokClient {
         if is_opencode_gateway(base) {
             request = request.header("x-opencode-session", session_id);
         }
-        let resp = request.send().await?;
-        let resp = ensure_success(resp, key).await?;
-
-        read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
+        Ok(request)
     }
 
     async fn send_anthropic(
@@ -534,6 +579,16 @@ impl WarmByokClient {
 
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 const MAX_ERROR_SNIPPET_CHARS: usize = 320;
+
+const NO_SCREENSHOT: &str = "No screenshot is available. Use the supplied text and accessibility data. Do not guess visual targets.\n\n";
+
+fn text_only(model: &str) -> bool {
+    model.rsplit('/').next().is_some_and(|id| id.starts_with("gpt-oss-"))
+}
+
+fn retry_after(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.parse().ok()
+}
 
 /// Checks an HTTP response status without discarding the provider's error body,
 /// and redacts the request secret if a gateway ever echoes it back.
@@ -902,11 +957,17 @@ mod tests {
     async fn spawn_mock_http(
         responses: Vec<(&'static str, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        spawn_http_status(responses.into_iter().map(|(mime, body)| ("200 OK", mime, body)).collect()).await
+    }
+
+    async fn spawn_http_status(
+        responses: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let mut captured = Vec::new();
-            for (content_type, body) in responses {
+            for (status, content_type, body) in responses {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut req_bytes = Vec::new();
                 let mut tmp = [0u8; 4096];
@@ -939,7 +1000,7 @@ mod tests {
                 }
                 captured.push(String::from_utf8_lossy(&req_bytes).to_string());
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 sock.write_all(resp.as_bytes()).await.unwrap();
@@ -1142,6 +1203,50 @@ mod tests {
         assert!(reqs[1].contains("First turn"));
         assert!(reqs[1].contains("step1"));
         assert!(reqs[1].contains("Second turn"));
+    }
+
+    #[tokio::test]
+    async fn groq_rate_limit_uses_one_fallback_and_remembers_retry_after() {
+        let limited = ("429 Too Many Requests\r\nRetry-After: 42", "application/json", "{}".into());
+        let ok = ("200 OK", "application/json", r#"{"choices":[{"message":{"content":"Ready"}}]}"#.into());
+        let (base, server) = spawn_http_status(vec![limited.clone(), ok, limited]).await;
+        let cfg = ByokConfig {
+            openai_api_key: "mock".into(),
+            openai_base_url: base,
+            fallback_model: Some("small".into()),
+            ..Default::default()
+        };
+        let client = WarmByokClient::new();
+        let mut req = gemini_turn("openai/gpt-oss-120b", true);
+        req.images.push(ChatImage { mime_type: "image/jpeg".into(), base64_data: "XYZ".into() });
+        let kind = ProviderKind::OpenAiByok;
+        let result = client.send_turn(&kind, &cfg, &req, None).await.unwrap();
+        assert_eq!(result.raw_text, "Ready");
+        assert!(client.take_handover().unwrap().contains("small"));
+        req.new_session = false;
+        let error = client.send_turn(&kind, &cfg, &req, None).await.unwrap_err();
+        assert!(error.to_string().contains("42s"));
+        let sent = server.await.unwrap();
+        assert!(sent[0].contains("gpt-oss-120b"));
+        assert!(sent[1].contains("small") && sent[2].contains("small"));
+        assert!(sent[2].contains("Ready"));
+        assert!(sent.iter().all(|body| !body.contains("base64,XYZ")));
+    }
+
+    #[tokio::test]
+    async fn no_fallback_on_bad_credentials() {
+        let (base, server) = spawn_http_status(vec![("401 Unauthorized", "application/json", "{}".into())]).await;
+        let cfg = ByokConfig {
+            openai_api_key: "mock".into(),
+            openai_base_url: base,
+            fallback_model: Some("small".into()),
+            ..Default::default()
+        };
+        let err = WarmByokClient::new().send_turn(
+            &ProviderKind::OpenAiByok, &cfg, &gemini_turn("large", true), None,
+        ).await.unwrap_err();
+        assert!(err.to_string().contains("401"));
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1571,7 +1676,7 @@ mod tests {
                     gemini_api_key: "test".into(),
                     freebuff_api_key: String::new(),
                     gemini_base_url: base,
-                    gemini_free_key: false,
+                    ..Default::default()
                 };
                 let request = TurnRequest {
                     system_prompt: String::new(),
@@ -1659,7 +1764,7 @@ mod tests {
                 gemini_api_key: secret.into(),
                 freebuff_api_key: String::new(),
                 gemini_base_url: base,
-                gemini_free_key: false,
+                ..Default::default()
             };
             let request = TurnRequest {
                 system_prompt: String::new(),
