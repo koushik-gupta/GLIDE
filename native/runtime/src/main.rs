@@ -1,5 +1,6 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
 mod desktop;
+mod execution;
 #[allow(dead_code)]
 #[path = "../vendor/installer/install.rs"]
 mod install;
@@ -145,6 +146,9 @@ async fn main() -> Result<()> {
             send(json!({"ids":ids,"site":site}))?;
         }
         return Ok(());
+    }
+    if args.get(1).is_some_and(|x| x == "execution") {
+        return execution::run();
     }
     if args.get(1).is_some_and(|x| x == "planner") {
         return planner::run();

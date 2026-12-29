@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use glide_agent::{
     controller::{CandidateIntent, rank_candidates},
     gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding},
+    observer::Observation,
     plan_guard::{PlanStepVerdict, verify_step_postcondition},
     verify::verify_delayed_toggle,
 };
@@ -49,6 +50,7 @@ fn checked(s: &UiSnapshot, name: &str, want: bool) -> bool {
 async fn perform(
     ui: &UiaEngine,
     gate: &mut ExecutionGate,
+    watcher: Option<&glide_uia::UiaEventWatcher>,
     q: &Value,
     input: &mut impl io::BufRead,
 ) -> Result<Value> {
@@ -147,6 +149,7 @@ async fn perform(
         matches!(op, "focus" | "check" | "uncheck" | "switch") && !name.is_empty(),
         "unsupported"
     );
+    let mut observation = Observation::subscribe(watcher);
     let switching = op == "switch";
     let n = if switching {
         ensure!(
@@ -234,7 +237,7 @@ async fn perform(
     if switching {
         ensure!(ui.select(&n.id).await?.used_pattern, "no UIA selection");
         for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            observation.wait(Duration::from_millis(120)).await;
             let current = ui.foreground_window_info().await?;
             ensure!(
                 current.hwnd == w.hwnd && current.process_name == w.process_name,
@@ -257,8 +260,15 @@ async fn perform(
         ui.focus(&n.id).await?;
     }
     for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after = ui.snapshot_foreground(300).await?;
+        observation.wait(Duration::from_millis(100)).await;
+        ensure!(
+            binding(&ui.foreground_window_info().await?) == binding(&w),
+            "changed"
+        );
+        observation.refresh(ui, 300).await?;
+        let after = observation
+            .latest(Duration::from_millis(100))
+            .context("stale observation")?;
         ensure!(
             !after.is_excluded_window && binding(&after.window) == binding(&w),
             "changed"
@@ -285,10 +295,11 @@ async fn perform(
 pub async fn run() -> Result<()> {
     let ui = UiaEngine::start()?;
     let mut gate = ExecutionGate::new();
+    let watcher = glide_uia::UiaEventWatcher::signals_only().ok();
     let mut input = io::stdin().lock();
     send(json!({"ready":1}))?;
     while let Some(q) = receive(&mut input)? {
-        let answer = perform(&ui, &mut gate, &q, &mut input)
+        let answer = perform(&ui, &mut gate, watcher.as_ref(), &q, &mut input)
             .await
             .unwrap_or_else(|_| json!({"failed":true}));
         send(answer)?;

@@ -17,6 +17,7 @@ from glide_assistant import metric, routing
 class Runner:
     def __init__(self, folder=None, browser=False):
         self.desktop = None
+        self.execution = None
         self.native_run = None
         self.folder = folder
         self.log = None
@@ -38,6 +39,16 @@ class Runner:
         self.cancelled = Event()
         self.closed = False
         self.retries = routing().retries
+
+    def interactions(self):
+        from agent_policy import INTERACTIONS
+        for tool, backend in (("uia", self.desktop), ("web", self.browser)):
+            if backend is None:
+                continue
+            for target, description in INTERACTIONS[tool].items():
+                if target == "changes" and self.controls is None:
+                    continue
+                yield tool, target, description
 
     def start_discovery(self):
         self.scanning = True
@@ -121,7 +132,13 @@ class Runner:
             self.draft_session, self.versions = session, versions
         return outcome
 
+    def end_execution(self):
+        if self.execution:
+            execution, self.execution = self.execution, None
+            self.pool.submit(execution.close)
+
     def prepare(self, workflow):
+        self.end_execution()
         if self.draft_session != self.workspace_session:
             self.versions = ()
         self.native_run = None
@@ -151,11 +168,20 @@ class Runner:
                 raise Refused("Ask to read Notepad separately after opening it.")
             self.target = agent_local.notepad()
 
+        if self.desktop:
+            from agent_execution import Execution
+            if not self.workspace_session:
+                raise Refused("Missing native session.")
+            self.execution = Execution(workflow.check(10), self.workspace_session, self.retries)
+
     def submit(self, plan, authorized):
         if self.closed or (self.job and not self.job.done()):
             return False
         plan.validate()
         if plan.app and plan.app not in self.catalog:
+            return False
+        execution = self.execution
+        if self.desktop and (not execution or execution.closed):
             return False
         token = self.cancelled = Event()
         target, self.target = self.target, None
@@ -166,7 +192,9 @@ class Runner:
         self.deadline = deadline = monotonic() + {"uia": 14, "refresh": 14, "web": 22, "observe": 14 if plan.target == "watch" else 8}.get(plan.tool, 4)
 
         def valid():
-            return (not token.is_set() and monotonic() < deadline and authorized()
+            return (execution is self.execution
+                    and (not execution or execution.session == self.workspace_session)
+                    and not token.is_set() and monotonic() < deadline and authorized()
                     and not token.is_set() and not self.closed and monotonic() < deadline)
 
         queued = perf_counter()
@@ -176,6 +204,10 @@ class Runner:
             started = perf_counter()
             verified = False
             try:
+                if execution:
+                    execution.dispatch(step, check)
+                    if not check():
+                        raise Refused("Cancelled before dispatch.")
                 if step.tool == "mcp":
                     import agent_dynamic
                     outcome = agent_dynamic.execute(step, self.mcp, check)
@@ -223,11 +255,22 @@ class Runner:
                     try:
                         outcome = self.local(step, check)
                     except Exception:
-                        return Outcome("Local tool unavailable. No changes made.")
+                        outcome = Outcome("Local tool unavailable. No changes made.")
                 else:
                     outcome = perform(step, check, self.retries)
+                if execution:
+                    execution.result(step, outcome, check)
                 verified = outcome.verified
                 return outcome
+            except Refused:
+                if execution:
+                    execution.close()
+                raise
+            except Exception:
+                if execution:
+                    execution.close()
+                    raise Refused("Native task stopped. Check the result before retrying.") from None
+                raise
             finally:
                 self.preview = None
                 self.finished = perf_counter()
@@ -256,6 +299,7 @@ class Runner:
 
     def cancel(self):
         self.cancelled.set()
+        self.end_execution()
         self.preview = None
         if self.job:
             self.job.cancel()

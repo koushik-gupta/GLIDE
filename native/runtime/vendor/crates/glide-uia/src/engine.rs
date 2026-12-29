@@ -311,6 +311,10 @@ impl UiaEngine {
         self.capture_foreground(max_nodes, false).await
     }
 
+    pub async fn observe_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
+        self.capture_foreground(max_nodes, true).await
+    }
+
     // Watcher snapshots must never replace the agent's ID -> element bindings.
     pub(crate) async fn capture_foreground(&self, max_nodes: usize, observe_only: bool) -> Result<UiSnapshot> {
         let (tx, rx) = oneshot::channel();
@@ -778,7 +782,6 @@ pub fn is_self_window(info: &WindowInfo) -> bool {
     matches!(
         title_low.as_str(),
         "glide"
-            | "glide"
             | "glide cursor"
             | "glide dynamic notch"
             | "glide annotations"

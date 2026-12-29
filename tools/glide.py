@@ -423,6 +423,8 @@ class Dialogue:
         self.last_answer = None
         if self.running:
             self.runner.cancel()
+        if isinstance(self.runner, Runner):
+            self.runner.end_execution()
         self.cancel_request()
         if self.request:
             self.request.ticket = self.capture_ticket = None
@@ -578,6 +580,8 @@ class Dialogue:
         return True
 
     def _finish_tool(self, message):
+        if isinstance(self.runner, Runner):
+            self.runner.end_execution()
         self.repairing = self.repair_prompt = False
         self.attempts = ()
         self.pause_after_step = False

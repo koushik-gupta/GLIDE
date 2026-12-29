@@ -22,6 +22,29 @@ SITES = {"whatsapp web": "https://web.whatsapp.com/", "linkedin": "https://www.l
 SEARCH = {"youtube": ("https://www.youtube.com/results", "search_query"),
           "google": ("https://www.google.com/search", "q")}
 TOOLS = {"open": APPS, "focus": APPS, "folder": FOLDERS, "visit": SITES, "search": SEARCH}
+# The same descriptions drive confirmation previews and dynamic planning.
+INTERACTIONS = {
+    "uia": {
+        "switch": "Switch browser tab · {query}",
+        "changes": "Compare controls",
+        "guide": "Highlight control · {query}",
+        "controls": "List UI controls",
+        "find": "Find control · {query}",
+        "tabs": "Inspect browser tabs",
+        "focus": "Focus control · {query}",
+        "check": "Check box · {query}",
+        "uncheck": "Uncheck box · {query}",
+    },
+    "web": {
+        "heading": "Find in visible page headings locally · {query}",
+        "outline": "Read visible headings of the connected HTTPS tab locally",
+        "select": "Play YouTube result {query}",
+        "highlight": "Highlight first YouTube video",
+        "youtube2": "Play second YouTube result for {query}",
+        "youtube3": "Play third YouTube result for {query}",
+        "youtube": "Search YouTube and open the first video for “{query}”",
+    },
+}
 ALIASES = {"web browser": "browser", "default browser": "browser", "google chrome": "chrome",
            "microsoft edge": "edge", "mozilla firefox": "firefox", "file explorer": "explorer",
            "windows explorer": "explorer", "vs code": "code", "vscode": "code",
@@ -235,29 +258,22 @@ class Plan:
         if self.tool == "revision":
             return ("Save the previous draft as a new copy" if self.target == "undo"
                     else "Append to a new copy of the last draft · " + self.query)
-        if self.tool == "uia":
-            return {"switch": "Switch browser tab", "changes": "Compare controls", "guide": "Highlight control", "controls": "List UI controls", "find": "Find control", "tabs": "Inspect browser tabs",
-                    "focus": "Focus control", "check": "Check box", "uncheck": "Uncheck box"}[self.target] + (
-                        " · " + self.query if self.query else "")
+        if self.tool in INTERACTIONS:
+            template = INTERACTIONS[self.tool][self.target]
+            label = template.format(query=self.query)
+            if self.query and "{query}" not in template:
+                label += " · " + self.query
+            return ("In a new tab · " if self.new_tab else "") + label
         if self.tool == "workspace":
             return "Check visible windows locally · " + APPS.get(self.target, self.target)
         if self.tool == "ensure":
             return "Switch to or open " + APPS[self.target]
-        if self.tool == "web" and self.target == "heading":
-            return "Find in visible page headings locally · " + self.query
         if self.tool == "observe" and self.target == "errors":
             return "Scan visible Notepad text locally for common errors"
         if self.tool == "answer":
             if self.target == "save":
                 return "Save this answer as a new .txt in %LOCALAPPDATA%\\GLIDE\\Drafts?\n" + self.query
             return "Check the Python example locally"
-        if self.tool == "web":
-            return ("In a new tab · " if self.new_tab else "") + {"outline": "Read visible headings of the connected HTTPS tab locally",
-                    "select": "Play YouTube result " + self.query,
-                    "highlight": "Highlight first YouTube video",
-                    "youtube2": "Play second YouTube result for " + self.query,
-                    "youtube3": "Play third YouTube result for " + self.query,
-                    "youtube": "Search YouTube and open the first video for “" + self.query + "”"}[self.target]
         if self.tool == "observe":
             if self.target == "watch":
                 return "Read the visible Notepad window locally for 10 seconds"

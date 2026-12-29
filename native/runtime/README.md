@@ -26,7 +26,34 @@ Rebuild the helper after updating GLIDE. If the pack is already installed, run t
 
 ## Local installation check
 
-Run `python tools/check_native.py` from the configured environment. This checks the parser with a split message, matches the foreground window and sends silence to the selected recognizer. It makes no desktop changes or network requests. Add `--mic` to explicitly open the default microphone, discard samples, mute and reopen. Add `--model moonshine` or `--vulkan` to match your launch settings. A successful check does not establish recognition accuracy or latency.
+Run `python tools/check_native.py` from the configured environment. This checks the parser with a split message, simulates a two-step task through the execution worker, matches the foreground window and sends silence to the selected recognizer. It makes no desktop changes or network requests. Add `--mic` to explicitly open the default microphone, discard samples, mute and reopen. Add `--model moonshine` or `--vulkan` to match your launch settings. A successful check does not establish recognition accuracy or latency.
+
+## Native task execution
+
+Rebuild with `python tools/build_native.py` after pulling this update. Run `python tools/check_native.py` before opening GLIDE. A helper that lacks the execution protocol will stop native tasks before dispatch. The existing `--native` and `--rust-uia` modes use the new worker automatically. Python-only mode keeps its existing execution path.
+
+```mermaid
+flowchart TD
+    A[Voice or typed request] --> B[Local routing or dynamic planner]
+    B --> C[Validate complete workflow and review permissions]
+    C --> D[Rust execution gate]
+    D --> E[GLIDE tool runner]
+    E --> F[Verify outcome locally]
+    F -->|Verified| G[Record effect and advance]
+    G -->|Steps remain| D
+    G -->|Finished| H[Report result]
+    F -->|Empty read or absent focus target| I[Review bounded replacement]
+    I --> D
+    F -->|Uncertain or cancelled| J[Stop without replay]
+```
+
+The dynamic planner receives the available app and read tools, plus browser and UI Automation descriptions when their adapters are configured. Connection, foreground identity and permission checks still apply at execution. A UI control change needs its own request. Browser operations must be the last step. A verified launch means GLIDE found the window. It does not prove that a page loaded.
+
+The task worker receives the session epoch, ordered step hashes, operation names and status codes. It runs locally and receives no raw transcripts, screen content or tool results. A mismatch, lost acknowledgement or session change stops the task. The parent handles policy and binds each approved step to its actual arguments. The Rust worker tracks order and verification. It cannot run arbitrary commands. Cancellation cannot reverse an action already delivered to an application.
+
+During UI Automation verification, focus and foreground events can wake a waiting check early. A timed check covers missed events. Read-only snapshots leave the original element bindings intact. The observer runs only for the current action and sends no UI text to the planner.
+
+For development, run `cargo test --locked --manifest-path native/runtime/Cargo.toml` and `python -m pytest ai/tests/test_agent_execution.py`. The pipe tests need a built helper and simulate desktop and browser effects. Validate real Windows behavior separately with the examples below.
 
 ## Workflows to try
 

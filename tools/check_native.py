@@ -23,6 +23,24 @@ def check_planner():
         worker.close()
 
 
+def check_execution():
+    from agent_execution import Execution
+    from agent_policy import Plan
+    from agent_windows import Outcome
+    from agent_workflow import Workflow
+    # Exercise the protocol only. No tool is invoked.
+    workflow = Workflow((Plan("open", "notepad"), Plan("open", "calculator")))
+    task = Execution(workflow, (1, "check"), 0)
+    try:
+        for step in workflow.steps:
+            task.dispatch(step, lambda: True)
+            task.result(step, Outcome("simulated", True), lambda: True)
+        if task.index != len(workflow.steps) or not task.closed:
+            raise RuntimeError("Incomplete execution acknowledgement")
+    finally:
+        task.close()
+
+
 def check_desktop():
     from glide_native import foreground
     worker = Worker("desktop")
@@ -71,7 +89,7 @@ def main():
     args = parser.parse_args()
     if not EXE.is_file():
         parser.error("Build the native Windows helper first.")
-    tests = [("planner", check_planner), ("UIA", check_desktop),
+    tests = [("planner", check_planner), ("execution", check_execution), ("UIA", check_desktop),
              ("voice pack", lambda: check_voice(args.model, args.vulkan))]
     if args.mic:
         tests.append(("microphone and mute", check_mic))
