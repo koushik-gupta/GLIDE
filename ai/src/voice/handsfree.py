@@ -1,5 +1,5 @@
 """Local, whole-turn addressee heuristics. Never call a model or dispatch in this module."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 import numpy as np
@@ -44,6 +44,7 @@ class Turn:
     start: int
     end: int
     command: str
+    final_ms: int = field(default=0, compare=False)
 
 
 # An imperative must start the utterance. Never extract an action from narration.
@@ -205,4 +206,4 @@ class TurnFilter:
             return None
         self.reason = "accepted" if second is None else "confirmed_question"
         self.previous = identity, end
-        return Turn(text, start, end, command)
+        return Turn(text, start, end, command, (second or result).t_stt_complete_monotonic_ms)

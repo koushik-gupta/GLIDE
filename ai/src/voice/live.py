@@ -15,6 +15,19 @@ INCOMPLETE = re.compile(r"(?:^| )(?:please|can you|could you|i need you to|open|
 LOCAL = re.compile(r"(?:open|launch) (?:calculator|notepad|chrome|edge|firefox|file explorer|vs code)", re.I)
 
 
+WARM_APPS = frozenset({"notepad", "calculator", "chrome", "edge", "firefox"})
+
+
+def launch_phrase(raw):
+    words = raw.casefold().strip().rstrip(".!?").replace(",", " ").split()
+    if words[:1] == ["hey"]:
+        words = words[1:]
+    if (len(words) == 3 and words[0] == "glide" and words[1] in ("open", "launch")
+            and words[2] in WARM_APPS):
+        return " ".join(words[1:])
+    return ""
+
+
 @dataclass(frozen=True)
 class Hint:
     start: int
@@ -37,7 +50,8 @@ class LivePreview:
     def reset(self, start=None):
         self.start = start
         self.revision = self.words = 0
-        self.last = ""
+        self.last = self.candidate = ""
+        self.prepared = self.blocked = False
         self.next_ms = 512
         self.cut = self.stopped = False
 
@@ -48,6 +62,7 @@ class LivePreview:
                 result = job.result()
             except Exception:
                 # A missed preview must not kill the session or invalidate a final.
+                self.prepare("", False)
                 self.cooldown = monotonic() + 10
                 if self.log:
                     self.log.emit("partial_unavailable")
@@ -58,6 +73,8 @@ class LivePreview:
                 if (self.key == segment.active_utterance_id and segment.in_speech
                         and result is not None and self.target == target and now-self.sampled <= 800):
                     self.apply(result, cfg, self.sampled, target, spoken)
+                else:
+                    self.prepare("", False)
         if not segment.in_speech or self.start is None or self.stopped:
             return
         if self.headset and target and target[0] in ("speech", "stream") and segment.speech_ms >= 160:
@@ -79,12 +96,30 @@ class LivePreview:
             self.send("quiet_reply", target, self.start)
             self.cut = True
 
+    def prepare(self, raw, eligible):
+        # Examine raw speech before vocabulary repair and duplicate caption filtering.
+        words = raw.casefold().replace("’", "'").replace(",", " ").split()
+        if any(w.strip(".!?") in ("no", "not", "never", "don't", "dont", "actually",
+                                  "instead", "stop", "pause", "cancel", "wait") for w in words):
+            self.blocked = True
+        phrase = launch_phrase(raw) if eligible and not self.blocked else ""
+        if self.prepared and phrase != self.candidate:
+            self.send("discard_launch", self.start)
+            self.blocked, self.prepared = True, False
+        elif phrase and phrase == self.candidate and not self.prepared:
+            self.send("prepare_launch", self.start, raw)
+            self.prepared = True
+        self.candidate = phrase
+
     def apply(self, result, cfg, end, target, spoken):
         m = result.metrics
         if not getattr(result, "native", False) and not (-.65 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .32):
+            self.prepare(result.transcript_raw, False)
             return
         text = " ".join(correct(result.transcript_raw).split()).rstrip(" .!?,")
-        if not text or text == self.last or len(text) > 300 or echo(text, spoken):
+        ignored = not text or len(text) > 300 or echo(text, spoken)
+        self.prepare(result.transcript_raw, not target and not ignored)
+        if ignored or text == self.last:
             return
         if target:
             action = recognize(result, self.start, end, target, spoken, live=True)

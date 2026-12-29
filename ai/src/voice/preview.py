@@ -197,7 +197,7 @@ def _listen_once(args, stop, events, recovering=False):
                     action = recognize(result, start, end, interrupt, spoken, live=live,
                                      head=getattr(args, "head_tracking", False))
                     if action and ticket == generation and not stop.is_set():
-                        send("interrupt", action)
+                        send("interrupt", action, result.t_stt_complete_monotonic_ms)
                     if log:
                         log.emit("decode_end", reason="interrupt" if action else "busy_ignored",
                                  elapsed_ms=int(result.t_stt_complete_monotonic_ms-end))
@@ -241,7 +241,8 @@ def _listen_once(args, stop, events, recovering=False):
                         send("draft", "", ticket)
                         return
                     result = whisper.transcribe(clip.audio_samples, clip.audio_duration_ms)
-                    send("draft", result.transcript_raw.strip(), ticket)
+                    send("draft", result.transcript_raw.strip(),
+                         clip.t_speech_start_monotonic_ms, result.t_stt_complete_monotonic_ms, ticket)
                 except Exception:
                     send("draft", "", ticket)
 

@@ -175,7 +175,7 @@ class Runner:
                 raise Refused("Missing native session.")
             self.execution = Execution(workflow.check(10), self.workspace_session, self.retries)
 
-    def submit(self, plan, authorized):
+    def submit(self, plan, authorized, timing=None):
         if self.closed or (self.job and not self.job.done()):
             return False
         plan.validate()
@@ -198,6 +198,7 @@ class Runner:
                     and not token.is_set() and monotonic() < deadline and authorized()
                     and not token.is_set() and not self.closed and monotonic() < deadline)
 
+        dispatched = timing.clock() if timing else None
         queued = perf_counter()
         self.finished = None
 
@@ -278,7 +279,8 @@ class Runner:
                 if self.log:
                     self.log.emit("tool_timing", tool=step.tool, verified=verified,
                                   dispatch_ms=round((started-queued)*1000),
-                                  application_ms=round((self.finished-started)*1000))
+                                  application_ms=round((self.finished-started)*1000),
+                                  **(timing.receipt(dispatched) if timing else {}))
                 metric("tool", started, tool=step.tool, verified=verified)
 
         self.job = self.pool.submit(run, plan, valid)

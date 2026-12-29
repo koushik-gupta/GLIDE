@@ -38,7 +38,8 @@ from tracker import FrameStatus, HybridTracker, TrackerFrame
 from unified_control import UnifiedControl
 from voice.preview import listen
 import agent_discovery
-from voice.session_log import ConversationLog, protected
+from voice.session_log import ConversationLog, TurnTiming, protected
+from voice.live import launch_phrase
 from voice.schemas import now_monotonic_ms as clock
 
 TITLE = "GLIDE | Desktop"
@@ -65,6 +66,7 @@ class Dialogue:
         self.stream = self.completed_stream = self.saved_answer = None
         self.task_stack = []
         self.side_request = ""
+        self.side_timing = None
         self.pending_permission = None
         self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
@@ -82,6 +84,7 @@ class Dialogue:
         self.follow_session = None
         self.voice_offline = False
         self.hands_free = False
+        self.timing = self.warmup = None
         self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
@@ -134,7 +137,9 @@ class Dialogue:
                           and control.pointer.epoch == control.epoch
                           and control.since <= self.sent_at)))
 
-    def record_input(self, text, source):
+    def record_input(self, text, source, timing=None):
+        self.discard_launch()
+        self.timing = timing
         self.private_turn = protected(text)
         self.displayed = None
         if self.log:
@@ -170,6 +175,46 @@ class Dialogue:
             return control.message in ("Clicked", "Holding", "Released", "Scrolling up", "Scrolling down", "Scrolling stopped")
         return True
 
+    def discard_launch(self, start=None):
+        if self.warmup and (start is None or self.warmup[0] == start):
+            self.warmup[1].cancel()
+            self.warmup = None
+
+    def prepare_launch(self, start, raw, control, now):
+        phrase = launch_phrase(raw)
+        # Warm OS metadata only. Never cache a path, grant, or plan for execution.
+        if (not self.live_voice or not self.hands_free or not self.ambient_ready
+                or self.voice_offline or self.mic_paused or not control.assistant_active
+                or not self._session(control) or self.stopping.is_set() or self.review_questions
+                or self.agent or self.running or self.task or self.future or self.waiting
+                or self.proposal or self.draft or self.pending_permission or self.task_stack
+                or (self.speaker and self.speaker.muted()) or not isinstance(self.runner, Runner)
+                or self.runner.closed or not self.pool or start < max(control.armed_since, control.voice_since)
+                or not 0 <= now-start <= 7600 or (self.warmup and self.warmup[0] == start)
+                or not phrase or protected(phrase) or requires_disclosure_review(phrase)):
+            return
+        try:
+            plan = classify(phrase, self.limit, self.runner.catalog, browser=self.runner.browser is not None)
+            if not isinstance(plan, Workflow) or len(plan.steps) != 1 or plan.approval:
+                return
+            step = plan.steps[0]
+            if step.tool != "open" or step.app or step.query or step.target != phrase.split()[1]:
+                return
+        except Refused:
+            return
+
+        def warm():
+            from agent_windows import executable
+            try:
+                if executable(step.target).is_file():
+                    # First-use imports shared with find_window, without inspecting windows.
+                    import psutil, win32gui, win32process  # noqa: F401
+            except (ImportError, OSError, Refused):
+                pass  # Final dispatch always resolves and validates the executable again.
+
+        self.discard_launch()
+        self.warmup = start, self.pool.submit(warm)
+
     def ambient(self, turn, control, media, now):
         """Only finalized local requests may enter the existing session and approval flow."""
         session = self._session(control)
@@ -180,7 +225,8 @@ class Dialogue:
                 or turn.start < max(control.armed_since, control.voice_since)
                 or not 0 <= now - turn.end <= 2400):
             return False
-        self.record_input(turn.text, "hands_free")
+        final = getattr(turn, "final_ms", 0)
+        self.record_input(turn.text, "hands_free", TurnTiming(turn.start, final) if final else None)
         if self.task_stack and turn.text.casefold() in RESUME | CLEAR | {"stop"}:
             self.session = session
             self.review(turn.text, control, media)
@@ -303,7 +349,7 @@ class Dialogue:
                 (not self.hint or (hint.start, hint.revision) > (self.hint.start, self.hint.revision))):
             self.hint, self.hint_until = hint, now + 1600
 
-    def barge(self, action, control, now):
+    def barge(self, action, control, now, final_ms=None):
         if not action.target:
             return False
         kind = action.target[0]
@@ -373,6 +419,7 @@ class Dialogue:
             control.release()
             self.pause_after_step = True
             self.side_request = action.side
+            self.side_timing = TurnTiming(action.start, final_ms) if final_ms and action.side else None
             if self.agent:
                 self.agent.pausing = True
             self.activity = "Pausing after verification"
@@ -407,7 +454,7 @@ class Dialogue:
             self.interrupt()
             self.saved_answer = checkpoint
             self.session = session
-            self.record_input(phrase, "interrupt")
+            self.record_input(phrase, "interrupt", TurnTiming(action.start, final_ms) if final_ms else None)
             self._stage(flow, now)
         elif action.question:
             # Bypass all action routing. Only ordinary chat can supply context.
@@ -483,11 +530,14 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
+        self.discard_launch()
+        self.timing = None
         self.repairing = self.repair_prompt = False
         self.attempts = ()
         self.local_results = []
         self.saved_answer = self.completed_stream = self.pending_permission = None
         self.side_request = ""
+        self.side_timing = None
         self.pause_after_step = self.chat_only = False
         self.cut_reply = self.hint = None
         if self.speaker:
@@ -530,6 +580,16 @@ class Dialogue:
                 rest = spoken[offset:].strip()
             return (session, self.last_answer[1], self.history, "", self.last_answer[2], rest)
 
+    def _prompt(self, message):
+        if self.timing:
+            self.timing.prompt = clock() if message else None
+        return message
+
+    def _submit_plan(self, fn, *args):
+        if self.timing:
+            return self.pool.submit(self.timing.measure, fn, *args)
+        return self.pool.submit(fn, *args)
+
     def _stage(self, workflow, now):
         # A follow-on app launch can arrive after playback was already cut.
         # Keep ordinary conversation separate from tool output and approvals.
@@ -562,7 +622,7 @@ class Dialogue:
         self.activity = ""
         permission = agent_discovery.grant(workflow)
         trusted = permission and permission.is_file()
-        self.proposal = workflow.label if workflow.approval and not trusted else ""
+        self.proposal = self._prompt(workflow.label if workflow.approval and not trusted else "")
         self.pending_permission = permission if self.proposal else None
         if self.pending_permission:
             self.proposal += " · Remember this exact action on this PC"
@@ -577,10 +637,15 @@ class Dialogue:
 
     def _park(self, control, now, media, remaining=None, completed=False):
         session, agent, side = self.session, self.agent, self.side_request
+        side_timing = self.side_timing
         deadline = self.agent_deadline if agent else self.deadline
+        refused = False
         if agent and agent.corrections:
-            agent.private_history |= agent.revise()
-            completed = False
+            try:
+                agent.private_history |= agent.revise()
+                completed = False
+            except Refused:
+                refused = True
         control.release()
         # The pointer controller releases drags. Confirm keyboard release too.
         if not control.client.release_all(timeout=.35):
@@ -591,6 +656,9 @@ class Dialogue:
         # another request. Only a verified suffix can be resumed.
         self.interrupt()
         self.last_task_status = None
+        if refused:
+            self._announce("Correction refused. Task stopped without saving or starting another task.")
+            return
         if not completed and (not agent or agent.verified < agent.limit):
             self.task_stack.append(PausedTask(session, now, deadline-now, agent, remaining))
             count = len(self.task_stack)
@@ -601,7 +669,7 @@ class Dialogue:
         self.follow_session = session
         if side and self._session(control) == session and not self.stopping.is_set():
             self.session = session
-            self.record_input(side, "interrupt")
+            self.record_input(side, "interrupt", side_timing)
             self.review(side, control, media)
             self.text = notice + " " + self.text
 
@@ -612,11 +680,12 @@ class Dialogue:
         if not self.task_stack or not self._authorized(control, self.session):
             self._announce("No paused task available in this session.")
             return
-        frame = self.task_stack.pop()
-        if (frame.session != self.session or not 0 <= now-frame.paused_at < self.PAUSE_TTL
-                or frame.remaining_ms <= 0):
+        self.task_stack[:] = [f for f in self.task_stack if f.session == self.session
+                              and 0 <= now-f.paused_at < self.PAUSE_TTL and f.remaining_ms > 0]
+        if not self.task_stack:
             self._announce("Paused task expired or session changed.")
             return
+        frame = self.task_stack.pop()
         self.history = ()
         self.saved_answer = self.last_answer = self.pending_permission = None
         self.follow_session = self.last_task_status = None
@@ -635,7 +704,7 @@ class Dialogue:
                     self.private_turn = True
                     self.agent_result = CORRECT
                     self.expiry = min(self.agent_deadline, now+15000)
-                    self.proposal = f"Share the request and step history with {self.provider}?\n{agent.goal}"
+                    self.proposal = self._prompt(f"Share the request and step history with {self.provider}?\n{agent.goal}")
                     self.text = self.proposal + "\nY allows once. X stops."
                 else:
                     self._advance_agent(now)
@@ -645,7 +714,7 @@ class Dialogue:
                     return
                 self.deadline = now + frame.remaining_ms
                 self.pending_permission = None
-                self.proposal = frame.workflow.label
+                self.proposal = self._prompt(frame.workflow.label)
                 self.expiry = min(self.deadline, now+15000)
                 self.text = self.proposal + " — Y approves once. X stops."
             notice = "Resuming paused task."
@@ -679,6 +748,7 @@ class Dialogue:
         self.expiry = min(self.agent_deadline, now + 28000)
         self.activity = self.text = ("Reviewing the last step" if result is not None
                                      else "Discovering available tools")
+        self.agent.timing = self.timing
         self.future = self.pool.submit(self.agent.advance, result)
 
     def _agent_outcome(self, result, now):
@@ -694,7 +764,7 @@ class Dialogue:
             self.agent_result = result
             self.task = self.workflow.steps[self.index]
             self.expiry = min(self.agent_deadline, now + 15000)
-            self.proposal = f"Share the request and step status again with {self.provider}?"
+            self.proposal = self._prompt(f"Share the request and step status again with {self.provider}?")
             self.text = self.proposal + " Y continues. X stops."
             self.activity = ""
             return
@@ -732,7 +802,7 @@ class Dialogue:
                     self.private_turn = True
                     self.agent_result = CORRECT
                     self.expiry = min(self.agent_deadline, now + 15000)
-                    self.proposal = f"Share revised request and step history with {self.provider}?\n{agent.goal}"
+                    self.proposal = self._prompt(f"Share revised request and step history with {self.provider}?\n{agent.goal}")
                     self.text = self.proposal + "\nY allows once. X stops."
                 else:
                     expires = self.expiry
@@ -769,7 +839,7 @@ class Dialogue:
                     if agent.history or agent.more or agent.corrected or agent.resumed:
                         # A remembered single action does not authorize a new sequence.
                         self.pending_permission = None
-                        self.proposal = decision.label
+                        self.proposal = self._prompt(decision.label)
                         if agent.more:
                             self.proposal += "\nMore planning will follow this observation."
                         self.text = self.proposal + "\nY approves these steps. X stops."
@@ -788,7 +858,7 @@ class Dialogue:
         self.recoveries += 1
         self.expiry = min(self.deadline, now + 22000)
         self.activity = self.text = f"Finding an alternative for step {self.index+1}"
-        self.future = self.pool.submit(agent_dynamic.repair, self.workflow, self.index,
+        self.future = self._submit_plan(agent_dynamic.repair, self.workflow, self.index,
                                        self.attempts, self.runner, self.limit)
         if self.log:
             self.log.emit("repair_start", step=self.index+1, attempt=self.recoveries)
@@ -806,7 +876,7 @@ class Dialogue:
         if self.review_questions or requires_disclosure_review(self.workflow.goal):
             self.repair_prompt = True
             self.expiry = min(self.deadline, now + 15000)
-            self.proposal = f"Retry planning with {self.provider}?"
+            self.proposal = self._prompt(f"Retry planning with {self.provider}?")
             self.text = (result.message + " " + self.proposal +
                          " Y shares the original request and read status again. X stops.")
         else:
@@ -839,7 +909,7 @@ class Dialogue:
         self.pending_permission = None
         self.expiry = min(self.deadline, now + (1500 if trusted else 15000))
         if not trusted:
-            self.proposal = f"Replace {self.attempts[-1][0].label} with {self.task.label}?"
+            self.proposal = self._prompt(f"Replace {self.attempts[-1][0].label} with {self.task.label}?")
             self.text = self.proposal + " Y approves once. X stops."
         else:
             self.text = "Using a previously approved alternative."
@@ -859,8 +929,8 @@ class Dialogue:
         self.activity = ""
         remaining = revised.steps[self.index:]
         preview = "\n".join(f"{i}. {step.label}" for i, step in enumerate(remaining, self.index+1))
-        self.proposal = (f"No matching {APPS.get(self.task.target, self.task.target)} window. Open it instead?\n"
-                         f"{self.index} verified. Remaining steps\n{preview}")
+        self.proposal = self._prompt(f"No matching {APPS.get(self.task.target, self.task.target)} window. Open it instead?\n"
+                                     f"{self.index} verified. Remaining steps\n{preview}")
         self.text = self.proposal + "\nY to approve or X to cancel."
         return True
 
@@ -873,6 +943,7 @@ class Dialogue:
         self.attempts = ()
         self.pause_after_step = False
         self.side_request = ""
+        self.side_timing = None
         self.pending_permission = None
         private = self.workflow and self.workflow.steps[-1].tool in ("uia", "web", "observe", "draft", "answer", "files", "workspace", "project", "revision")
         if self.workflow and any(step.tool == "mcp" for step in self.workflow.steps):
@@ -972,7 +1043,10 @@ class Dialogue:
         if self.log:
             self.log.emit("tool_start", tool=task.tool, step=self.index + 1)
         self.tool_started = now
-        self.running = self.runner.submit(task, authorized)
+        if self.timing and isinstance(self.runner, Runner):
+            self.running = self.runner.submit(task, authorized, timing=self.timing)
+        else:
+            self.running = self.runner.submit(task, authorized)
         if not self.running:
             self._finish_tool("Another tool is still busy. No further steps started.")
             return
@@ -1124,7 +1198,7 @@ class Dialogue:
                     self.sent_at = clock()
                     self.expiry = self.sent_at + 12000
                     self.activity = self.text = "Checking installed apps and websites"
-                    self.future = self.pool.submit(agent_discovery.resolve, *lookup)
+                    self.future = self._submit_plan(agent_discovery.resolve, *lookup)
                     return
                 if (task is None and self.cloud and self.session and isinstance(self.runner, Runner)
                         and not ordinary_question(text) and not (self.history and refers_back(text))):
@@ -1167,7 +1241,7 @@ class Dialogue:
             if self.log:
                 self.log.emit("review_required", reason="manual_mode" if self.review_questions else "sensitive")
             self.private_turn = True
-            self.draft = text
+            self.draft = self._prompt(text)
             self.expiry = now + 30000
             self.text = f"Share this text with {self.provider}? Y allows once. X discards.\\n" + text
             return
@@ -1201,9 +1275,9 @@ class Dialogue:
         if getattr(self, "dynamic_request", False):
             import agent_dynamic
             self.activity = "Discovering available tools"
-            self.future = self.pool.submit(agent_dynamic.plan, text, self.limit, self.runner)
+            self.future = self._submit_plan(agent_dynamic.plan, text, self.limit, self.runner)
             return
-        self.future = self.pool.submit(propose, text, self.limit)
+        self.future = self._submit_plan(propose, text, self.limit)
 
     def _ask(self, question, now, *, automatic=False):
         self.answer_only = automatic
@@ -1230,6 +1304,8 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
+        if self.timing and (self.draft or self.proposal) and key in (89, 121, 88, 120):
+            self.timing.decision(now)
         if self.saved_answer and (self.saved_answer[0] != self._session(control) or now >= self.saved_answer[1]):
             self.saved_answer = None
         if self.task_stack and self.task_stack[-1].session != self._session(control):
@@ -1346,7 +1422,7 @@ class Dialogue:
                 elif reply.action and (self.answer_only or self.stream):
                     raise AssistantError("Expected an answer. No action taken.")
                 elif reply.action:
-                    self.proposal = reply.action
+                    self.proposal = self._prompt(reply.action)
                     if reply.action in COMMANDS and self._valid(control):
                         self.expiry = now + 10000
                         self.text = f"Proposed: {reply.action.upper()}   Y confirm / X cancel (10s)"
@@ -1648,6 +1724,7 @@ def run(args, link=None):
                     raise RuntimeError(data[0])
                 elif kind in ("notice", "offline"):
                     dialogue.hint = dialogue.cut_reply = None
+                    dialogue.discard_launch()
                     if kind == "offline":
                         dialogue.voice_offline = True
                         offline, ready, level = True, False, 0.
@@ -1662,16 +1739,21 @@ def run(args, link=None):
                 elif kind == "unclear" and dialogue.ambient_ready:
                     control.message = "Please repeat"
                     event += 1
+                elif kind == "prepare_launch":
+                    dialogue.prepare_launch(*data, control, clock())
+                elif kind == "discard_launch":
+                    dialogue.discard_launch(*data)
                 elif kind == "partial":
                     dialogue.update_hint(data[0], control, clock())
                 elif kind == "partial_end":
+                    dialogue.discard_launch(data[0])
                     if dialogue.hint and dialogue.hint.start == data[0]:
                         dialogue.hint = None
                 elif kind == "quiet_reply":
                     if key not in (88, 120):
                         dialogue.quiet_reply(*data, control, clock())
                 elif kind == "interrupt":
-                    if key not in (88, 120) and dialogue.barge(data[0], control, clock()):
+                    if key not in (88, 120) and dialogue.barge(data[0], control, clock(), *data[1:]):
                         key = -1
                         event += 1
                 elif kind == "turn":
@@ -1697,7 +1779,7 @@ def run(args, link=None):
                     if key in (88, 120) or clock() >= dialogue.capture_deadline:
                         continue
                     key = -1
-                    dialogue.record_input(data[0], "explicit")
+                    dialogue.record_input(data[0], "explicit", TurnTiming(*data[1:3]) if len(data) == 4 else None)
                     dialogue.review(data[0], control, media)
                     event += 1
                 elif kind in ("onset", "head_onset") and not (dialogue.waiting or dialogue.draft):

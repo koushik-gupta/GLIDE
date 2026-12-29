@@ -73,6 +73,7 @@ def corrected_goal(goal, edit, replacements=None):
 
 class Agent:
     def __init__(self, goal, runner, limit, retries, local=None):
+        self.timing = None
         self.local = local
         self.goal, self.runner = goal, runner
         self.limit, self.retries = limit, retries
@@ -234,7 +235,9 @@ class Agent:
                 previous_more = self.more
                 if self.local is None:
                     try:
-                        proposal = agent_dynamic.plan(self.goal, budget, self.runner, turn=self)
+                        args = self.goal, budget, self.runner
+                        proposal = (self.timing.measure(agent_dynamic.plan, *args, turn=self)
+                                    if self.timing else agent_dynamic.plan(*args, turn=self))
                     except AssistantError:
                         if (self.pausing or self.corrections) and self.valid():
                             return CORRECT

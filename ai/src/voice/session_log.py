@@ -10,9 +10,39 @@ from time import monotonic
 import unicodedata
 from uuid import uuid4
 
+from .schemas import now_monotonic_ms as clock
 from .languages import PRIVATE as LOCAL_PRIVATE
 from agent_privacy import excluded
 from agent_policy import SENSITIVE
+
+
+class TurnTiming:
+    """Cumulative planning and approvals, with a separate receipt for each tool."""
+    def __init__(self, start, final):
+        self.clock = clock
+        self.turn_id = uuid4().hex
+        self.start = start
+        self.asr = final - start
+        self.plan = self.wait = 0
+        self.prompt = None
+
+    def measure(self, fn, *args, **kwargs):
+        start = self.clock()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.plan += self.clock() - start
+
+    def decision(self, now):
+        if self.prompt is not None:
+            self.wait += now - self.prompt
+            self.prompt = None
+
+    def receipt(self, dispatched):
+        now = self.clock()
+        return dict(turn_id=self.turn_id, asr_final_ms=self.asr, plan_ms=self.plan,
+                    approval_wait_ms=self.wait, tool_exec_ms=now-dispatched,
+                    total_ms=now-self.start)
 
 
 PRIVATE = re.compile(
