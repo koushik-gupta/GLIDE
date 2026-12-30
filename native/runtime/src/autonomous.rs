@@ -159,7 +159,9 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
         cfg.dom_debounce_ms,
         tokio::runtime::Handle::current(),
     )?;
-    let voice = VoiceEngine::start(cfg.voice.clone(), hub.clone());
+    let log = crate::conversation::Conversation::open(&cfg.api().openai_api_key);
+    let voice = VoiceEngine::start_with_observer(cfg.voice.clone(), hub.clone(),
+        log.as_ref().map(|l| l.observer()));
     let corrector = voice.corrector().clone();
     corrector.set_installed_apps(apps.search(None, 200).into_iter().map(|a| a.name).collect());
     let mut executor =
@@ -255,14 +257,24 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
                 continue;
             }
             if hub.is_cancelled() || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            if let Some(log) = &log {
+                log.begin(initial.utterance.unwrap_or_default(), initial.raw_transcript.as_deref().unwrap_or(&initial.text), &initial.text);
+            }
             agent.executor.bind_voice_request(&initial.text, reply_only,
                                               hub.clone(), hub.intent_generation());
             let outcome = tokio::select! {
                 biased;
-                _ = &mut shutdown => break,
-                _ = hub.cancelled() => None,
+                _ = &mut shutdown => {
+                    if let Some(log) = &log { log.reply("Session closed", false); }
+                    break;
+                }
+                _ = hub.cancelled() => {
+                    if let Some(log) = &log { log.reply("Stopped", false); }
+                    None
+                }
                 _ = tokio::time::sleep(Duration::from_secs(seconds)) => {
                     stop(&hub);
+                    if let Some(log) = &log { log.reply("Task timed out", false); }
                     eprintln!("Task timed out");
                     None
                 }
@@ -271,6 +283,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
                         Ok(outcome) => Some(outcome),
                         Err(error) => {
                             let message = error.to_string();
+                            if let Some(log) = &log { log.reply(&message, false); }
                             let key = &cfg.api().openai_api_key;
                             eprintln!("Task failed: {}", message.replace(key, "[redacted]"));
                             None
@@ -278,7 +291,10 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
                     }
             };
             emergency_release_all_inputs();
-            if let Some(ref outcome) = outcome { println!("{}", outcome.summary); }
+            if let Some(ref outcome) = outcome {
+                if let Some(log) = &log { log.reply(&outcome.summary, outcome.success); }
+                println!("{}", outcome.summary);
+            }
             last_completed = std::time::Instant::now();
             active_session = outcome.filter(|o| o.success && !hub.is_cancelled());
         }

@@ -1615,6 +1615,7 @@ def run(args, link=None):
                 "GLIDE_REFLEX_MODEL", "GLIDE_LOCAL_NGL", "GLIDE_VISION_MODEL", "GLIDE_VISION_MMPROJ",
                 "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS"}}
             env.update(GLIDE_PROVIDER=config.provider, GLIDE_PROVIDER_KEY=key_value,
+                       GLIDE_CONVERSATION_LOG="0" if getattr(args, "no_conversation_log", False) else "1",
                        GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout),
                        GLIDE_REASONING_MODEL=config.reasoning, GLIDE_FAST_MODEL=config.fast)
             chord_down = muted = False

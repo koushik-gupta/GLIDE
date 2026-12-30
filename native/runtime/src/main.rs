@@ -1,5 +1,6 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
 mod autonomous;
+mod conversation;
 #[path = "../vendor/app/confirm.rs"]
 mod confirm;
 #[allow(dead_code)]

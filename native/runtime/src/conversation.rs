@@ -1,0 +1,242 @@
+//! Local, session-scoped speech diagnostics. No screen snapshots or provider requests.
+use glide_voice::capture::SpeechObserver;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+enum Event {
+    Speech(u64, String, String, Vec<f32>),
+    Begin(u64, String, String),
+    Reply(Value),
+    Close,
+}
+
+pub struct Conversation {
+    start: Instant,
+    tx: mpsc::Sender<(u64, Event)>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+impl Conversation {
+    pub fn open(key: &str) -> Option<Self> {
+        if std::env::var("GLIDE_CONVERSATION_LOG").as_deref() == Ok("0") {
+            return None;
+        }
+        let root = std::env::var_os("LOCALAPPDATA")?;
+        Self::create(&Path::new(&root).join("GLIDE/Conversations"), key)
+            .map_err(|e| eprintln!("GLIDE conversation logging unavailable: {e}"))
+            .ok()
+    }
+
+    fn create(root: &Path, key: &str) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let name = format!("glide_debug_{stamp}_{}", std::process::id());
+        let path = root.join(format!("{name}.jsonl"));
+        let mut file = File::create_new(&path)?;
+        let clips = root.join(&name);
+        let key = key.to_owned();
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let writer = thread::Builder::new().name("conversation-log".into()).spawn(move || {
+            let mut pending = VecDeque::new();
+            let mut turn = None;
+            while let Ok((ms, event)) = rx.recv() {
+                let mut pcm = None;
+                let mut item = match event {
+                    Event::Speech(id, source, text, samples) => {
+                        if turn.is_none() && source == "voice" {
+                            // Wait for wake, audience and foreground privacy checks before persisting.
+                            if pending.len() == 4 { pending.pop_front(); }
+                            pending.push_back((id, samples));
+                            continue;
+                        }
+                        pcm = Some((id, samples));
+                        json!({"event":"user","source":source,"text":text,"utterance_id":id})
+                    }
+                    Event::Begin(id, text, goal) => {
+                        turn = Some(id);
+                        pcm = pending.iter().position(|(n,_)| *n == id).and_then(|i| pending.remove(i));
+                        json!({"event":"user","source":"voice","text":text,"goal":goal,"utterance_id":id})
+                    }
+                    Event::Reply(value) => value,
+                    Event::Close => json!({"event":"end"}),
+                };
+                item["ms"] = json!(ms);
+                item["turn_id"] = json!(turn);
+                let secret = !key.is_empty() && key != "local" && ["text","goal"].iter()
+                    .any(|k| item[*k].as_str().is_some_and(|s| s.contains(&key)));
+                if secret {
+                    for field in ["text","goal"] {
+                        if let Some(text) = item[field].as_str() {
+                            item[field] = json!(text.replace(&key, "[redacted]"));
+                        }
+                    }
+                } else if let Some((id, samples)) = pcm {
+                    match save_wav(&clips, id, &samples) {
+                        Ok(()) => {
+                            item["audio"] = json!(format!("{name}/{id}.wav"));
+                            item["duration_ms"] = json!(samples.len()/16);
+                        }
+                        Err(e) => eprintln!("GLIDE voice clip unavailable: {e}"),
+                    }
+                }
+                if let Err(e) = writeln!(file, "{item}") {
+                    eprintln!("GLIDE conversation log write failed: {e}");
+                    break;
+                }
+                if item["event"] == "assistant" { turn = None; }
+                if item["event"] == "end" { break; }
+            }
+        })?;
+        eprintln!(
+            "GLIDE recording speech clips and conversation text locally at {} (--no-conversation-log to disable)",
+            path.display()
+        );
+        let log = Self {
+            start,
+            tx,
+            writer: Some(writer),
+        };
+        log.send(Event::Reply(
+            json!({"event":"start","full":true,"unix_ms":stamp}),
+        ));
+        Ok(log)
+    }
+
+    fn send(&self, event: Event) {
+        let _ = self
+            .tx
+            .send((self.start.elapsed().as_millis() as u64, event));
+    }
+
+    pub fn observer(&self) -> SpeechObserver {
+        let (tx, start) = (self.tx.clone(), self.start);
+        Box::new(move |id, source, text, pcm| {
+            let _ = tx.send((
+                start.elapsed().as_millis() as u64,
+                Event::Speech(id, source.into(), text.into(), pcm),
+            ));
+        })
+    }
+
+    pub fn begin(&self, id: u64, text: &str, goal: &str) {
+        self.send(Event::Begin(id, text.into(), goal.into()));
+    }
+
+    pub fn reply(&self, text: &str, success: bool) {
+        self.send(Event::Reply(
+            json!({"event":"assistant","source":"native","text":text,"success":success}),
+        ));
+    }
+}
+
+impl Drop for Conversation {
+    fn drop(&mut self) {
+        self.send(Event::Close);
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+fn save_wav(folder: &Path, id: u64, samples: &[f32]) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let mut file = File::create_new(folder.join(format!("{id}.wav")))?;
+    let bytes = (samples.len() * 2) as u32;
+    file.write_all(b"RIFF")?;
+    file.write_all(&(36 + bytes).to_le_bytes())?;
+    file.write_all(b"WAVEfmt ")?;
+    // PCM, mono, 16 kHz, signed 16-bit little endian.
+    for value in [16u32, 0x00010001, 16000, 32000, 0x00100002] {
+        file.write_all(&value.to_le_bytes())?;
+    }
+    file.write_all(b"data")?;
+    file.write_all(&bytes.to_le_bytes())?;
+    let pcm: Vec<u8> = samples
+        .iter()
+        .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+        .collect();
+    file.write_all(&pcm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_only_admitted_turns_and_drains_clips_on_close() {
+        let root = std::env::temp_dir().join(format!(
+            "glide-log-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let log = Conversation::create(&root, "example-secret").unwrap();
+            let observe = log.observer();
+            observe(1, "voice", "background speech", vec![0.; 32]);
+            observe(2, "voice", "Hey GLIDE, search cats", vec![0.5; 64000]);
+            log.begin(2, "Hey GLIDE, search cats", "search cats");
+            observe(3, "voice", "actually dogs", vec![0.; 16000]);
+            observe(4, "confirmation", "yes", vec![0.; 1600]);
+            log.reply("Found dogs\nহ্যাঁ", true);
+            observe(5, "voice", "private window", vec![0.; 32]);
+            log.begin(6, "Hey GLIDE, try again", "try again");
+            log.reply("Error example-secret", false);
+        }
+        let path = fs::read_dir(&root)
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .find(|p| p.is_file())
+            .unwrap();
+        let raw = fs::read_to_string(path).unwrap();
+        assert!(
+            !raw.contains("example-secret")
+                && !raw.contains("private window")
+                && !raw.contains("background speech")
+        );
+        let rows: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["event"], "start");
+        assert_eq!(rows[1]["text"], "Hey GLIDE, search cats");
+        assert_eq!(rows[2]["text"], "actually dogs");
+        assert_eq!(rows[3]["source"], "confirmation");
+        assert!(rows[1..5].iter().all(|r| r["turn_id"] == 2));
+        assert_eq!(rows[4]["text"], "Found dogs\nহ্যাঁ");
+        assert_eq!(rows[6]["success"], false);
+        assert_eq!(rows[6]["text"], "Error [redacted]");
+        assert_eq!(rows[7]["event"], "end");
+        let audio = fs::read(root.join(rows[1]["audio"].as_str().unwrap())).unwrap();
+        assert_eq!(&audio[..4], b"RIFF");
+        assert_eq!(&audio[8..16], b"WAVEfmt ");
+        assert_eq!(&audio[24..28], &16000u32.to_le_bytes());
+        assert_eq!(audio.len(), 44 + 64000 * 2);
+        assert_eq!(rows[1]["duration_ms"], 4000);
+        assert_eq!(
+            fs::read_dir(
+                root.join(rows[1]["audio"].as_str().unwrap())
+                    .parent()
+                    .unwrap()
+            )
+            .unwrap()
+            .count(),
+            3
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

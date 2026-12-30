@@ -99,8 +99,15 @@ pub struct VoiceEngine {
     speech_guard: SpeechFeedbackGuard,
 }
 
+/// Optional observer of final speech only. Keep disk I/O off the capture thread.
+pub type SpeechObserver = Box<dyn Fn(u64, &str, &str, Vec<f32>) + Send>;
+
 impl VoiceEngine {
     pub fn start(cfg: VoiceConfig, hub: SteeringHub) -> Self {
+        Self::start_with_observer(cfg, hub, None)
+    }
+
+    pub fn start_with_observer(cfg: VoiceConfig, hub: SteeringHub, observer: Option<SpeechObserver>) -> Self {
         let (tx, rx) = mpsc::channel::<VoiceCmd>();
         let ui_state = Arc::new(RwLock::new(VoiceUiState {
             backend_label: "Initializing local STT...".into(),
@@ -131,6 +138,7 @@ impl VoiceEngine {
                     confirm_text_bg,
                     corr_bg,
                     guard_bg,
+                    observer,
                 );
             })
             .ok();
@@ -219,6 +227,7 @@ fn run_voice_worker(
     confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
+    observer: Option<SpeechObserver>,
 ) {
     let mut cfg = cfg;
     // Automatic listening on startup is distinct from turning on the mic.
@@ -236,6 +245,7 @@ fn run_voice_worker(
             &confirm_transcript,
             &corrector,
             &speech_guard,
+            &observer,
             #[cfg(any(windows, target_os = "linux"))]
             &mut user_activated,
         ) else {
@@ -256,6 +266,7 @@ fn run_with_config(
     confirm_transcript: &Arc<RwLock<String>>,
     corrector: &ContextSpeechCorrector,
     speech_guard: &SpeechFeedbackGuard,
+    observer: &Option<SpeechObserver>,
     #[cfg(any(windows, target_os = "linux"))] user_activated: &mut bool,
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
@@ -401,6 +412,7 @@ fn run_with_config(
                 corrector,
                 &speaker_verifier,
                 speech_guard,
+                observer,
                 #[cfg(any(windows, target_os = "linux"))]
                 user_activated,
                 #[cfg(target_os = "macos")]
@@ -680,6 +692,7 @@ fn run_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    observer: &Option<SpeechObserver>,
     #[cfg(any(windows, target_os = "linux"))] user_activated: &mut bool,
     #[cfg(target_os = "macos")] quiet_mic: &mut Option<crate::echo::QuietMic>,
 ) -> Result<ListenExit> {
@@ -703,6 +716,7 @@ fn run_continuous_listening(
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
+    let mut recording = Vec::new();
     let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
     let session_clock = Instant::now();
     let session = crate::steerer::next_session();
@@ -811,6 +825,7 @@ fn run_continuous_listening(
                     utterance_onset_ms = Some(now_ms);
                     last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
+                    recording.clear();
                     speech_epoch = hub.cancel_epoch();
                     #[cfg(any(windows, target_os = "linux"))]
                     {
@@ -829,6 +844,7 @@ fn run_continuous_listening(
                         if utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
                         }
+                        if observer.is_some() { recording.extend_from_slice(&lead); }
                         let _ = stt.feed_voiced(&lead, true);
                         // Current frame was included in `lead`, skip feeding it twice!
                         speech_frames += 1;
@@ -847,6 +863,7 @@ fn run_continuous_listening(
                 quiet_frames += 1;
             }
             ring.mark_consumed(frame_seq);
+            if observer.is_some() { recording.extend_from_slice(&frame); }
             if voiced && utterance_pcm.len() < 48_000 {
                 utterance_pcm.extend_from_slice(&frame);
             }
@@ -1042,8 +1059,14 @@ fn run_continuous_listening(
                 #[cfg(not(any(windows, target_os = "linux")))]
                 let in_audience = |_: &str| true;
 
+                let mut observe = |source: &str| {
+                    if let Some(callback) = observer {
+                        callback(utterance, source, &chosen_raw, std::mem::take(&mut recording));
+                    }
+                };
                 if confirm_intercept.load(Ordering::Relaxed) {
                     if !chosen_raw.is_empty() {
+                        observe("confirmation");
                         *confirm_transcript.write() = chosen_raw.clone();
                         let mut st = ui.write();
                         st.last_heard = chosen_raw;
@@ -1053,6 +1076,7 @@ fn run_continuous_listening(
                     }
                 } else if cfg!(any(windows, target_os = "linux")) && is_cancel_command(&chosen_raw) {
                     if speech_epoch == hub.cancel_epoch() { hub.request_cancel(); }
+                    observe("stop");
                 } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) && in_audience(&chosen_raw) {
                     let is_stop = !cfg!(any(windows, target_os = "linux")) && is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
@@ -1088,10 +1112,12 @@ fn run_continuous_listening(
                     {
                         // Before the check for a cancel, because "Stop" may be heard before "listening".
                         tracing::info!("App commands: {commands:?}");
+                        observe("control");
                         hub.send_app_commands(&commands);
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Stop must also suppress a late confirmation after cancellation.
                     } else if let Some(fin) = steerer.finalize_utterance(&chosen) {
+                        observe("voice");
                         #[cfg(any(windows, target_os = "linux"))]
                         { ui.write().last_heard = chosen.clone(); }
                         let mut ev = final_event(fin)
