@@ -96,34 +96,22 @@ fn settings(
     Ok(cfg)
 }
 
-// Bind the original dictation to the audience decision. Only the normalized
-// copy goes through the classifier, never through a text-entry action.
 fn prepare(event: &mut glide_core::SteerEvent, continuing: bool) -> Option<bool> {
-    let words = audience::words(&event.text);
-    let body = audience::payload(&words);
-    if body.is_none() && !(continuing && audience::follow_up(&event.text)) {
-        return None;
-    }
-    let goal = body.unwrap_or(&words);
-    if goal.is_empty() {
-        return None;
-    }
-    if body.is_some() {
-        let prefix = words.split_whitespace().count() - goal.split_whitespace().count();
-        let mut raw = event.text.as_str();
-        let separator = |c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’');
-        for _ in 0..prefix {
-            raw = raw
-                .trim_start_matches(separator)
-                .trim_start_matches(|c| !separator(c));
+    use glide_voice::steerer::{
+        DormantWakeDecision, classify_dormant_wake, classify_speech_signal,
+    };
+    match classify_dormant_wake(&event.text, "GLIDE") {
+        DormantWakeDecision::Direct { command } => {
+            event.text = command;
+            event.word_count = event.text.split_whitespace().count();
+            event.stable_prefix = event.text.clone();
         }
-        event.text = raw.trim_start_matches(separator).to_string();
-        event.word_count = event.text.split_whitespace().count();
-        event.stable_prefix = event.text.clone();
+        DormantWakeDecision::None if continuing && audience::follow_up(&event.text) => {}
+        _ => return None,
     }
-    event.signal = glide_voice::steerer::classify_speech_signal(&event.text);
+    event.signal = classify_speech_signal(&event.text);
     event.text_changed = true;
-    Some(!audience::instruction(goal))
+    Some(!audience::can_steer_early(&event.text, true))
 }
 
 pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> Result<()> {
@@ -155,6 +143,9 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
             "Missing voice pack file: {path}"
         );
     }
+    std::panic::set_hook(Box::new(|_| {
+        emergency_release_all_inputs();
+    }));
     let hub = SteeringHub::new();
     let _cleanup = Cleanup(hub.clone());
     let mut events = hub.subscribe();
@@ -252,10 +243,11 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
             if active_session.is_some() && last_completed.elapsed() >= Duration::from_secs(120) {
                 active_session = None;
             }
-            let Some(reply_only) = prepare(&mut initial, active_session.is_some()) else {continue};
-            hub.reset_for_run();
             if super::voice_route::skip(&initial, &hub, cfg.onejev_enabled,
                     glide_providers::jev::is_aside(&initial.text)).await { continue; }
+            let Some(reply_only) = prepare(&mut initial, active_session.is_some()) else { continue };
+            if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            hub.reset_for_run();
             let window = uia.foreground_window_info().await?;
             if cfg.is_app_excluded(&window.process_name, &window.title) {
                 active_session = None;
@@ -277,7 +269,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
                 result = agent.run_with_events(initial, cfg.clone(), None, active_session.as_ref(), &mut events) =>
                     match result {
                         Ok(outcome) => Some(outcome),
-                        Err(error) => { eprintln!("Task failed: {error}"); None }
+                        Err(error) => {
+                            let message = error.to_string();
+                            let key = &cfg.api().openai_api_key;
+                            eprintln!("Task failed: {}", message.replace(key, "[redacted]"));
+                            None
+                        }
                     }
             };
             emergency_release_all_inputs();

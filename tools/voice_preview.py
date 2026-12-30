@@ -68,6 +68,8 @@ def main():
     profile.add_argument("--enroll-voice", action="store_true", help="Record three samples for a local voice profile")
     profile.add_argument("--forget-voice", action="store_true", help="Delete the current Windows voice profile")
     args = parser.parse_args()
+    if args.voice_backend == "rust":
+        parser.error("For native microphone diagnostics use tools/check_native.py --mic")
     if args.enroll_voice or args.forget_voice:
         from voice.owner import Owner, PROFILE
         if args.forget_voice:

@@ -5,10 +5,9 @@ from dataclasses import dataclass
 import os
 import re
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Queue
 import subprocess
 import sys
-import textwrap
 from threading import Condition, Event, Thread
 from time import perf_counter
 import uuid
@@ -18,18 +17,17 @@ import numpy as np
 
 # Bootstrap ai/src for the documented direct launcher as well as pytest.
 from head_desktop import ROOT, close_session, stop_engine
-from concurrent.futures import ThreadPoolExecutor
 from agent_policy import APPS, FOLDERS, Plan, Refused, normalize_request
 from agent_windows import Outcome
 from agent_workflow import Workflow, classify, propose
 from glide_assistant import routing, route
 from agent_runner import Runner
-from glide_assistant import settings, AssistantError
+from glide_assistant import AssistantError
 from voice.intent import resolve, Reply
-from voice.interruption import CLEAR, RESUME, emergency_stop
+from voice.interruption import CLEAR, RESUME
 from voice import languages, streaming
 from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
-from desktop_audio import Media, Speaker
+from desktop_audio import Media
 from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
 from island.state import View
@@ -37,7 +35,7 @@ from tracker import FrameStatus, HybridTracker, TrackerFrame
 from unified_control import UnifiedControl
 from voice.preview import listen
 import agent_discovery
-from voice.session_log import ConversationLog, TurnTiming, protected
+from voice.session_log import TurnTiming, protected
 from voice.live import launch_phrase
 from voice.schemas import now_monotonic_ms as clock
 
@@ -90,7 +88,6 @@ class Dialogue:
         self.cloud = cloud
         self.provider = "Groq"
         self.agent = self.agent_result = None
-        self.native_plan = None
         self.review_questions = False
         self.answer_only = False
         self.stopping = stopping or Event()
@@ -765,7 +762,6 @@ class Dialogue:
 
     def _start_agent(self, text, now, local=None):
         from agent_autonomy import Agent
-        self.native_plan = None
         self.answer_only = False
         self.agent = Agent(text, self.runner, self.limit, self.retry_limit, local=local)
         self.agent_deadline = now + 120000
@@ -1254,7 +1250,6 @@ class Dialogue:
                     if not lookup:
                         raise
                     self.planning = True
-                    self.native_plan = None
                     self.answer_only = False
                     self.sent_at = clock()
                     self.expiry = self.sent_at + 12000
@@ -1329,7 +1324,6 @@ class Dialogue:
         self.expiry = now + 20000
         self.text = f"Asking {self.provider}..."
         self.activity = "Planning steps"
-        self.native_plan = None
         if isinstance(self.runner, Runner) and self.runner.desktop and self.session:
             self._start_agent(text, now)
             return
@@ -1441,8 +1435,6 @@ class Dialogue:
             self.interrupt()
             self.text = "Session changed. Answer discarded."
             return
-        if self.future and self.planning and self.native_plan:
-            self.activity = self.native_plan.progress
         if self.future and self.stream and not self.future.done():
             first = not self.stream.shown
             partial = self.stream.drain(self.speaker)
@@ -1619,7 +1611,9 @@ def run(args, link=None):
             key_value, config = _credentials(ROOT / ".env")
             env = {k: v for k, v in os.environ.items() if k.upper() in {
                 "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATH",
-                "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"}}
+                "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
+                "GLIDE_REFLEX_MODEL", "GLIDE_LOCAL_NGL", "GLIDE_VISION_MODEL", "GLIDE_VISION_MMPROJ",
+                "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS"}}
             env.update(GLIDE_PROVIDER=config.provider, GLIDE_PROVIDER_KEY=key_value,
                        GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout),
                        GLIDE_REASONING_MODEL=config.reasoning, GLIDE_FAST_MODEL=config.fast)
@@ -1632,6 +1626,7 @@ def run(args, link=None):
             worker.start()
             stack.callback(worker.join, timeout=1)
             stack.callback(stop.set)
+        session = stack.enter_context(ExitStack())
         stack.callback(control.release)
         if link is None:
             cv2.namedWindow(TITLE, cv2.WINDOW_AUTOSIZE)
@@ -1670,16 +1665,15 @@ def run(args, link=None):
                 if runtime and runtime.poll() is not None:
                     raise RuntimeError(f"Native runtime exited ({runtime.returncode}). Check the console.")
                 if runtime and (not enabled or env["GLIDE_ALLOW_MOUSE"] != mouse or key in (88, 120)):
-                    runtime.stdin.close()
-                    runtime.wait(timeout=5)
+                    session.close()
                     runtime = None
                 if enabled and runtime is None:
                     env["GLIDE_ALLOW_MOUSE"] = mouse
                     runtime = subprocess.Popen([str(EXE), "resident", args.rust_model,
                                                 "vulkan" if args.rust_vulkan else "cpu"],
                                                env=env, stdin=subprocess.PIPE)
-                    stack.callback(runtime.wait, timeout=5)
-                    stack.callback(runtime.stdin.close)
+                    session.callback(runtime.wait, timeout=5)
+                    session.callback(runtime.stdin.close)
                 ready = runtime is not None
                 if link and typed:
                     control.message = "Use the microphone for native commands."

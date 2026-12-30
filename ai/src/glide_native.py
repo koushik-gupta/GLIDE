@@ -37,18 +37,18 @@ class Worker:
         self.proc = spawn(*args)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GLIDE pipe")
         try:
-            if self.call(None, timeout=45 if args[0] == "voice" else 4).get("ready") != 1:
+            if self.call(None, timeout=4).get("ready") != 1:
                 raise RuntimeError("Native startup failed")
         except Exception:
             self.close()
             raise
 
-    def _exchange(self, header, payload):
+    def _exchange(self, header):
         if header is not None:
             packet = json.dumps(header, allow_nan=False).encode()
             if len(packet) > 8191:
                 raise ValueError("Message too long")
-            self.proc.stdin.write(packet + b"\n" + payload)
+            self.proc.stdin.write(packet + b"\n")
             self.proc.stdin.flush()
         raw = self.proc.stdout.readline(65537)
         if not raw.endswith(b"\n") or len(raw) > 65536:
@@ -58,10 +58,10 @@ class Worker:
             raise ValueError("Malformed native reply")
         return reply
 
-    def call(self, header, payload=b"", *, timeout=5, valid=lambda: True):
+    def call(self, header, *, timeout=5, valid=lambda: True):
         if not valid():
             raise Refused("Cancelled.")
-        job = self.pool.submit(self._exchange, header, payload)
+        job = self.pool.submit(self._exchange, header)
         deadline = monotonic() + timeout
         try:
             while valid() and monotonic() < deadline:

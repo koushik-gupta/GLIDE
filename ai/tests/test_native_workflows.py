@@ -1,7 +1,6 @@
 """GLIDE's native boundaries, independent of physical devices and API credentials."""
 import sys
 from time import monotonic
-import os
 from pathlib import Path
 from threading import Condition
 from types import SimpleNamespace as NS
@@ -12,7 +11,6 @@ import pytest
 import agent_browser
 import agent_local
 import agent_mcp
-import agent_workflow
 import glide_native
 import glide_assistant as gateway
 from agent_policy import Plan, plan
@@ -115,38 +113,6 @@ def test_ranked_background_search(monkeypatch):
     assert agent_browser.automate(step, lambda: True, request, background=True).verified
     first = request.call_args_list[0]
     assert first.kwargs["background"] and first.kwargs["args"]["position"] == 7
-
-
-@pytest.mark.parametrize("extra", ["", ',"arg":"unexpected"'])
-def test_streamed_app_plan(monkeypatch, extra):
-    def ask(*args, publish, **kw):
-        raw = '{"seq":1,"op":"open_app","app":"chrome"}\n{"seq":2,"op":"open_app","app":"notepad"' + extra + '}'
-        for i in range(1, len(raw), 8):
-            publish(raw[:i])
-        publish(raw)
-        return raw
-    binary = Path(os.getenv("GLIDE_TEST_PLANNER", str(glide_native.EXE)))
-    if binary.is_file():
-        monkeypatch.setattr(glide_native, "EXE", binary)
-    else:
-        worker = Mock()
-        worker.call.return_value = {"rows": []}
-        def feed(packet, **kwargs):
-            if packet.get("finish"):
-                return {"rows":[{"seq":i, "op":"open_app", "app":app}
-                                for i, app in enumerate(("chrome", "notepad"), 1)]}
-            return {"rows":[]}
-        worker.call.side_effect = feed
-        monkeypatch.setattr(glide_native, "Worker", lambda *a: worker)
-    monkeypatch.setattr(agent_workflow, "ask", ask)
-    planner = agent_workflow.NativePlan()
-    request = "Prepare Chrome and Notepad"
-    if extra:
-        with pytest.raises(gateway.AssistantError):
-            planner.propose(request, 5)
-    else:
-        workflow = planner.propose(request, 5)
-        assert workflow.approval and [s.target for s in workflow.steps] == ["chrome","notepad"]
 
 
 def test_tab_requires_confirmation_and_public_unique_title(monkeypatch):

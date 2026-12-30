@@ -10,7 +10,6 @@ mod execution;
 mod install;
 #[path = "../vendor/app/mcp.rs"]
 pub mod mcp;
-mod planner;
 #[path = "../vendor/app/voice_route.rs"]
 mod voice_route;
 
@@ -101,9 +100,6 @@ async fn start(key: String) -> Result<()> {
     }
     if args.get(1).is_some_and(|x| x == "execution") {
         return execution::run();
-    }
-    if args.get(1).is_some_and(|x| x == "planner") {
-        return planner::run();
     }
     if args.get(1).is_some_and(|x| x == "desktop") {
         return desktop::run().await;

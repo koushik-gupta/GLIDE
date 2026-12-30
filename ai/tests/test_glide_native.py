@@ -126,7 +126,7 @@ def test_workflow_binds_named_application(desktop):
         runner.close()
 
 
-def test_private_pipe_binary_audio_and_timeout(monkeypatch):
+def test_private_pipe_timeout(monkeypatch):
     import sys
     # Launch a real subprocess speaking the same framed protocol.
     monkeypatch.setattr(glide_native, "EXE", sys.executable)
@@ -134,16 +134,14 @@ def test_private_pipe_binary_audio_and_timeout(monkeypatch):
 import json, sys, time
 print('{"ready":1}', flush=True)
 header = json.loads(sys.stdin.buffer.readline())
-pcm = sys.stdin.buffer.read(header["samples"]*4)
-print(json.dumps({"received": list(pcm)}), flush=True)
+print(json.dumps(header), flush=True)
 time.sleep(10)
 """
     worker = glide_native.Worker("-c", child)
     try:
-        payload = bytes([0, 10, 13, 255])*2048
-        assert worker.call({"samples": 2048}, payload)["received"] == list(payload)
+        assert worker.call({"op": "window"}) == {"op": "window"}
         with pytest.raises(Refused):
-            worker.call({"samples": 0}, timeout=.1)
+            worker.call({"op": "window"}, timeout=.1)
         assert worker.proc.poll() is not None
     finally:
         worker.close()
