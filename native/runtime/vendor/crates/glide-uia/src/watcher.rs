@@ -73,34 +73,6 @@ pub struct UiaEventWatcher {
 }
 
 impl UiaEventWatcher {
-    /// The foreground worker captures its own postcondition. Forward notifications
-    /// without starting a second snapshot loop or routing page text to steering.
-    pub fn signals_only() -> Result<Self> {
-        let active_task = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let signal = UiaChangeSignal::new();
-        let (tx, rx) = mpsc::channel();
-        platform::spawn(active_task.clone(), shutdown.clone(), tx)?;
-        let changes = signal.clone();
-        let stop = shutdown.clone();
-        if let Err(err) = std::thread::Builder::new()
-            .name("glide-uia-events".into())
-            .spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(150)) {
-                        Ok(_) => { changes.notify_change(); }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
-        {
-            shutdown.store(true, Ordering::Release);
-            return Err(err.into());
-        }
-        Ok(Self { active_task, shutdown, signal })
-    }
-
     pub fn start(
         uia: UiaEngine,
         hub: SteeringHub,

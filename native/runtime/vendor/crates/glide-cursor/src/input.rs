@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 #[path = "input/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub use platform::monitor_takeover;
 #[cfg(target_os = "macos")]
 #[path = "input/macos.rs"]
 mod platform;

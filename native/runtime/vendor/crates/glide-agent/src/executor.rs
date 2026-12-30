@@ -93,8 +93,7 @@ impl ShotTransform {
 
 #[derive(Clone)]
 pub struct ToolExecutor {
-    pub voice_prompt: Option<Arc<dyn Fn(String) -> Result<tokio::sync::oneshot::Receiver<()>> + Send + Sync>>,
-    pub(crate) voice: Option<crate::consent::VoiceRequest>,
+    pub reply_only: bool,
     pub uia: UiaEngine,
     pub cursor: Option<CursorAnimator>,
     pub apps: AppCatalog,
@@ -234,8 +233,7 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
-            voice: None,
-            voice_prompt: None,
+            reply_only: false,
             uia,
             cursor,
             apps,
@@ -244,23 +242,6 @@ impl ToolExecutor {
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
             last_shot: Arc::new(parking_lot::Mutex::new(None)),
         }
-    }
-
-    pub fn bind_voice_request(&mut self, goal: &str, reply_only: bool, hub: SteeringHub, generation: u64) {
-        self.voice = Some(crate::consent::VoiceRequest::new(goal, reply_only, hub, generation));
-    }
-
-    // Focusing an editor can move input to another window or tab during a cursor
-    // animation. Recheck immediately before emitting text and before a separate Enter.
-    async fn check_voice_input(&self, tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> Result<()> {
-        if let Some(voice) = &self.voice {
-            let live = self.uia.observe_foreground(160).await?;
-            if let Some(old) = snap {
-                anyhow::ensure!(old.window.hwnd == live.window.hwnd, "Input window changed");
-            }
-            voice.check(tool, args, snap, &live)?;
-        }
-        Ok(())
     }
 
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
@@ -303,89 +284,13 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         #[cfg(not(target_os = "linux"))]
         let frame_follows_keys = false;
-        if matches!(tool, "drag" | "drag_drop" | "draw_strokes") {
-            ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
-        }
-        let mut closing = None;
-        let mut approved_tabs = Vec::new();
-        if let Some(voice) = &self.voice {
-            let generation = voice.hub.intent_generation();
-            let input = voice.needs_check(tool, args)?;
-            if input || self.approval_label(tool, args, last_snap).is_some() || tool == "open_app" {
-                let live = self.uia.observe_foreground(160).await?;
-                // Resolve image coordinates and numbered badges for policy using the same
-                // transform and overlay as dispatch. Never trust a planner's display label.
-                let mut checked = args.clone();
-                if matches!(tool, "click" | "click_number") {
-                    if let Some((_, badge)) = args["number"].as_u64().and_then(|n| self.numbers.resolve(n as usize)) {
-                        checked["id"] = serde_json::json!(badge.element_id);
-                        checked["name"] = Value::Null;
-                    } else if args["x"].is_null() {
-                        if let (Some(x), Some(y), Some(shot)) = (args["ix"].as_f64(), args["iy"].as_f64(), *self.last_shot.lock()) {
-                            let (cx, cy) = shot.to_screen_point(x, y);
-                            checked["x"] = cx.into();
-                            checked["y"] = cy.into();
-                        }
-                    }
-                }
-                let args = &checked;
-                voice.check(tool, args, last_snap, &live)?;
-                let effect = |s: &UiSnapshot| crate::consent::voice_label(tool, args, s,
-                    self.approval_label(tool, args, Some(s)));
-                let identity = |s: &UiSnapshot| {
-                    let node = crate::consent::hit(s, args);
-                    let focused = s.nodes.iter().find(|n| n.has_focus);
-                    let signature = |n: &glide_uia::UiNode| (n.id.clone(), n.role.clone(), n.name.clone(),
-                        n.automation_id.clone(), n.rect, n.is_protected, n.ancestor.clone(), n.help.clone());
-                    (s.window.hwnd, s.window.title.clone(), s.browser_tabs.clone(),
-                        node.map(signature), focused.map(signature))
-                };
-                if input && last_snap.is_some_and(|s| identity(s) != identity(&live)) {
-                    anyhow::bail!("Target changed. Observe again.");
-                }
-                let label = effect(&live);
-                if matches!(tool, "window_control" | "focus_window") && args["action"] == "close" {
-                    if let Some(title) = args["title"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
-                        anyhow::ensure!(window_matches_query(&live.window, &title.to_lowercase()),
-                            "Focus the intended window before closing it");
-                    }
-                }
-                let mut before = live.clone();
-                if input && (label.is_some() || args["action"] == "close") {
-                    before.browser_tabs = self.uia.list_browser_tabs(live.window.hwnd).await?;
-                    closing = crate::consent::CloseTarget::resolve(tool, args, &before, label.as_deref())?;
-                }
-                if let Some(label) = closing.as_ref().map(|c| c.description.clone()).or(label) {
-                    let grant = (generation, live.window.hwnd,
-                        crate::consent::VoiceRequest::risk_class(tool, args, &live, &label));
-                    if voice.approved.lock().unwrap().as_ref() != Some(&grant) {
-                        let ask = self.voice_prompt.as_ref().ok_or_else(|| anyhow!("Confirmation unavailable"))?;
-                        let prompt = format!("{} · {}", short_label(&label, 90), short_label(&live.window.title, 70));
-                        let response = ask(prompt)?;
-                        tokio::select! {
-                            biased;
-                            _ = voice.hub.cancelled() => anyhow::bail!("Stopped"),
-                            result = response => result.map_err(|_| anyhow!("Confirmation cancelled"))?,
-                        }
-                    }
-                    let fresh = self.uia.observe_foreground(160).await?;
-                    voice.check(tool, args, last_snap, &fresh)?;
-                    anyhow::ensure!(identity(&live) == identity(&fresh) && effect(&fresh) == effect(&live),
-                        "Confirmation expired. Target changed.");
-                    if closing.is_some() {
-                        anyhow::ensure!(self.uia.list_browser_tabs(fresh.window.hwnd).await? == before.browser_tabs,
-                            "Confirmation expired. Tabs changed.");
-                        approved_tabs = before.browser_tabs;
-                        anyhow::ensure!(!voice.close_attempted.swap(true, std::sync::atomic::Ordering::AcqRel),
-                            "A close was already attempted. Check the result.");
-                    }
-                    *voice.approved.lock().unwrap() = Some(grant);
-                }
-                anyhow::ensure!(generation == voice.hub.intent_generation() && !voice.hub.is_cancelled()
-                    && !voice.hub.is_paused(), "Input interrupted");
-            }
-        }
+        anyhow::ensure!(!self.reply_only || matches!(tool, "inspect" | "screenshot" | "list_windows" | "list_apps" | "done"),
+            "Conversational replies cannot control the desktop");
+        anyhow::ensure!(!last_snap.is_some_and(|s| s.is_excluded_window
+            || cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+            || s.nodes.iter().any(|n| n.has_focus && n.is_protected)), "Protected foreground");
         let independent = cfg.pointer_independent_mode;
+        #[cfg(target_os = "linux")]
         let check_cancel = || -> Result<()> {
             anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
             Ok(())
@@ -398,7 +303,6 @@ impl ToolExecutor {
         };
         #[cfg(target_os = "linux")]
         check_cancel()?;
-        anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|h| h.is_cancelled() || h.is_paused()), "Input interrupted");
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         #[cfg(target_os = "linux")]
@@ -430,7 +334,7 @@ impl ToolExecutor {
         let mut dom_watch_hit = false;
         let mut scroll_panel_rect: Option<glide_uia::Rect> = None;
         let mut scroll_point: Option<(i32, i32)> = None;
-        let mut summary: String;
+        let summary: String;
         let mut output: String;
         // Subscribe BEFORE dispatch so event-driven DOM waits wake immediately on real WinEvents!
         let mut uia_rev_rx = self.uia_signal.as_ref().map(|s| s.subscribe());
@@ -538,21 +442,19 @@ impl ToolExecutor {
         // Record exact monotonic offset right before the native tool operation runs (D4.0).
         #[cfg(target_os = "linux")]
         check_cancel()?;
+        anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()), "Cancelled by user");
         let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
-        match tool {
-            _ if closing.as_ref().is_some_and(|c| c.is_tab()) => {
-                let close = closing.as_ref().unwrap();
-                anyhow::ensure!(self.uia.list_browser_tabs(close.hwnd).await? == approved_tabs,
-                    "Confirmation expired. Tabs changed.");
-                let live = self.uia.foreground_window_info().await?;
-                anyhow::ensure!(live.hwnd == close.hwnd && !cfg.is_app_excluded(&live.process_name, &live.title),
-                    "Active window changed before closing tab");
-                check_cancel()?;
-                send_hotkey("ctrl+w")?;
-                summary = close.description.clone();
-                output = summary.clone();
-                need_dom_refresh = true;
+        struct ExecutionTime(Instant);
+        impl Drop for ExecutionTime {
+            fn drop(&mut self) {
+                glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Execution(self.0.elapsed()));
             }
+        }
+        let _execution = ExecutionTime(started);
+        if !matches!(tool, "done" | "wait" | "watch_dom" | "memory_read" | "memory_save" | "memory_search") {
+            glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Dispatch);
+        }
+        match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if url.is_empty() {
@@ -973,13 +875,40 @@ impl ToolExecutor {
                         "close" => WindowAction::Close,
                         _ => WindowAction::Focus,
                     };
-                    if matches!(action, WindowAction::Close) {
-                        if self.voice.is_some() {
-                            anyhow::ensure!(closing.as_ref().is_some_and(|c| c.hwnd == target.hwnd),
-                                "Focus the intended window before closing it");
+                    // Guard against accidentally closing an entire multi-tab browser window on an
+                    // ambiguous ASR typo (e.g. "close main" misheard from "close paint" matching
+                    // Dia's "Main: ..." title!). Require an explicit browser name when >1 tab is open.
+                    if matches!(action, WindowAction::Close)
+                        && glide_uia::is_browser_process(&target.process_name)
+                        && !title_q.is_empty()
+                    {
+                        let proc_stem = target
+                            .process_name
+                            .trim_end_matches(".exe")
+                            .to_ascii_lowercase();
+                        let explicit_browser = is_generic_browser
+                            || [
+                                "dia", "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
+                                "arc", "browser", "window",
+                            ]
+                            .iter()
+                            .any(|b| title_q.contains(b))
+                            || (!proc_stem.is_empty() && title_q.contains(&proc_stem));
+                        if !explicit_browser {
+                            let tab_count = self
+                                .uia
+                                .list_browser_tabs(target.hwnd)
+                                .await
+                                .map(|t| t.len())
+                                .unwrap_or(0);
+                            if tab_count > 1 {
+                                return Err(anyhow!(
+                                    "Blocked closing multi-tab browser '{}' ({tab_count} open tabs) on ambiguous query '{}'. Name the browser explicitly or close a specific tab/app instead.",
+                                    target.title,
+                                    title_q
+                                ));
+                            }
                         }
-                        let tabs = self.uia.list_browser_tabs(target.hwnd).await?;
-                        anyhow::ensure!(tabs.len() <= 1, "Window contains other tabs");
                     }
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
                         action_label(tool), false)?;
@@ -1375,7 +1304,6 @@ impl ToolExecutor {
                 } else {
                     #[cfg(target_os = "linux")]
                     check_cancel()?;
-                    self.check_voice_input(tool, args, last_snap).await?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
@@ -1386,7 +1314,6 @@ impl ToolExecutor {
                         type_unicode_text(text)?;
                     }
                     if press_enter {
-                        self.check_voice_input(tool, args, last_snap).await?;
                         #[cfg(target_os = "linux")]
                         check_cancel()?;
                         send_hotkey("enter")?;
@@ -1522,7 +1449,6 @@ impl ToolExecutor {
                 if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
-                if tool != "escape" { self.check_voice_input(tool, args, last_snap).await?; }
                 if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
@@ -1640,6 +1566,7 @@ impl ToolExecutor {
             }
 
             "drag" => {
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag")?;
                 let req = parse_drag_request(args, last_snap)?;
                 let mod_prefix = req
                     .modifiers
@@ -1739,6 +1666,7 @@ impl ToolExecutor {
             }
 
             "drag_drop" => {
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag_drop")?;
                 // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
                 let mut src_points: Vec<(i32, i32)> = Vec::new();
                 let mut src_labels: Vec<String> = Vec::new();
@@ -1966,16 +1894,15 @@ impl ToolExecutor {
             }
 
             "draw_strokes" => {
-                let interrupted = |err: anyhow::Error| anyhow!("Drawing interrupted: {err:#}");
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "draw_strokes")?;
                 let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
-                let strokes = parse_draw_strokes_args(args).map_err(interrupted)?;
+                let strokes = parse_draw_strokes_args(args)?;
                 summary = format!("Drawing {} stroke(s)", strokes.len());
-                cue(strokes.iter().flatten().next().copied(), "Drawing", false).map_err(interrupted)?;
+                cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
                 let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 let drawn = draw_paced(window, &strokes, smooth, cursor, browser,
-                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))
-                    .map_err(interrupted)?;
-                output = format!("Drew {drawn} stroke(s) on canvas.");
+                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))?;
+                output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;
             }
@@ -2017,7 +1944,6 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    self.check_voice_input(tool, args, last_snap).await?;
                     if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
@@ -3064,23 +2990,8 @@ impl ToolExecutor {
                 | "show_numbers"
                 | "hide_numbers"
         );
-        if let Some(close) = &closing {
-            let until = Instant::now() + Duration::from_millis(1200);
-            loop {
-                check_cancel()?;
-                let present = self.uia.list_windows().await?.iter().any(|w| w.hwnd == close.hwnd);
-                let tabs = if present { self.uia.list_browser_tabs(close.hwnd).await? } else { vec![] };
-                if close.verified(present, &tabs) {
-                    output = format!("Verified: {}", close.description);
-                    summary = output.clone();
-                    break;
-                }
-                anyhow::ensure!(Instant::now() < until, "Could not verify: {}. Do not repeat.", close.description);
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
         let observed_effect = !aborted_by_user
-            && (closing.is_some() || is_read_only_tool
+            && (is_read_only_tool
                 || dom_watch_hit
                 || dom_changed
                 || cv_saw_change);
@@ -3452,7 +3363,7 @@ fn site_key_from_url(url: &str) -> Option<String> {
         "linkedin.com" => Some("linkedin".into()),
         "chess.com" => Some("chess".into()),
         "krillion.io" => Some("krillion".into()),
-        "chatgpt.com" | "chat.openai.com" => Some("chatgpt".into()),
+        "chatgpt.com" => Some("chatgpt".into()),
         "claude.ai" => Some("claude".into()),
         "figma.com" => Some("figma".into()),
         "notion.so" => Some("notion".into()),

@@ -14,10 +14,6 @@ pub fn addressed(raw: &str) -> bool {
     payload(&words(raw)).is_some()
 }
 
-pub fn greeting(raw: &str) -> bool {
-    matches!(payload(&words(raw)), Some("" | "how are you" | "how are you doing"))
-}
-
 pub fn follow_up(raw: &str) -> bool {
     let line = words(raw);
     if !instruction(&line) {
@@ -61,22 +57,10 @@ pub fn follow_up(raw: &str) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
-// Apply the steerer to the request itself. A wake word otherwise counts as
-// meaningful content and turns a bare verb into an apparent instruction.
-fn wake_fragment(raw: &str) -> bool {
-    use crate::steerer::{classify_dormant_wake, classify_speech_signal, DormantWakeDecision};
-    match classify_dormant_wake(raw, "GLIDE") {
-        DormantWakeDecision::AmbiguousBare => true,
-        DormantWakeDecision::Direct { command } =>
-            classify_speech_signal(&command) == glide_core::SteerSignal::PrepareSession,
-        DormantWakeDecision::None => false,
-    }
-}
-
 pub fn can_steer_early(raw: &str, active: bool) -> bool {
     let line = words(raw);
     if let Some(request) = payload(&line) {
-        return request.split_whitespace().count() >= 2 && !wake_fragment(raw);
+        return request.split_whitespace().count() >= 2;
     }
     let eligible = if active { instruction(&line) } else { site_clause(&line).is_some() };
     eligible && !side_conversation(raw)
@@ -84,15 +68,13 @@ pub fn can_steer_early(raw: &str, active: bool) -> bool {
 
 // Display an intended request even when its destination is incomplete or
 // the action must wait for final speech. Never display a bystander's aside.
-pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> bool {
+pub fn show_partial(raw: &str, active: bool, user_activated: bool) -> bool {
     addressed(raw) || ((active || user_activated) && instruction(&words(raw)) && !side_conversation(raw))
 }
 
 /// Check the final text independently. A rejected partial can otherwise
 /// interrupt a task as soon as the recognizer finishes the same sentence.
-pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
-    if !active && greeting(raw) { return true; }
-    if wake_fragment(raw) { return false; }
+pub fn accept_final(raw: &str, active: bool) -> bool {
     if !active {
         return !side_conversation(raw);
     }
@@ -191,7 +173,7 @@ fn site_clause(line: &str) -> Option<&str> {
 
 /// Require agreement across distinct recognizer updates and an explicit
 /// clause break. Only the first clause may be dispatched before finalization.
-pub(crate) fn navigation_head(previous: &str, current: &str, user_activated: bool) -> Option<String> {
+pub fn navigation_head(previous: &str, current: &str, user_activated: bool) -> Option<String> {
     if current.contains(['-', '+']) || previous.contains(['-', '+']) {
         return None; // Never normalize a relative workspace number to an absolute one.
     }

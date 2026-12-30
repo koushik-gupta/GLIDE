@@ -986,3 +986,19 @@ fn trace_store_caps_events_and_renders_linearly_for_1k_tool_results() {
     assert!(appended_bytes < 512 * 1024, "unexpectedly huge linear trace: {appended_bytes}");
     assert!(run.to_markdown().contains("Compacted Older Events"));
 }
+
+/// Optional, turn-scoped observer. Never carries prompts, tool arguments or credentials.
+pub enum VoiceStage {
+    Request(bool),
+    Delta,
+    Dispatch,
+    Execution(std::time::Duration),
+}
+
+tokio::task_local! {
+    pub static VOICE_STAGE: Arc<dyn Fn(VoiceStage) + Send + Sync>;
+}
+
+pub fn voice_stage(stage: VoiceStage) {
+    let _ = VOICE_STAGE.try_with(|record| record(stage));
+}

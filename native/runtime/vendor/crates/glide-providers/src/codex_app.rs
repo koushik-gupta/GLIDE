@@ -596,6 +596,7 @@ impl WarmCodexClient {
             let need_new =
                 force_new_thread || model_changed || self.active_thread_id.lock().await.is_none();
 
+            let mut warm = !need_new;
             let (thread_id, inline_sys_override) = if need_new {
                 let popped = {
                     let mut guard = self.standby_thread.lock().await;
@@ -608,6 +609,7 @@ impl WarmCodexClient {
                     }
                 };
                 let tid = if let Some(ready_tid) = popped {
+                    warm = true;
                     tracing::debug!(
                         "Using pre-warmed standby Codex thread {} (0ms setup!)",
                         ready_tid
@@ -680,6 +682,7 @@ impl WarmCodexClient {
             }
             apply_codex_fast(&mut turn_params, req.codex_fast);
 
+            glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Request(warm));
             let start_res = self
                 .request("turn/start", turn_params, Duration::from_secs(15))
                 .await;

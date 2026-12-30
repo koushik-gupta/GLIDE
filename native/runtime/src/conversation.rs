@@ -11,6 +11,53 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use glide_core::trace::VoiceStage;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct Stages {
+    request: Option<Instant>,
+    warm: Option<bool>,
+    ttft: Option<u64>,
+    first_action: Option<u64>,
+    execution: std::time::Duration,
+}
+
+pub struct Turn {
+    start: Instant,
+    stt: Option<u64>,
+    stages: Arc<parking_lot::Mutex<Stages>>,
+}
+
+impl Turn {
+    pub fn new(stt: Option<u64>) -> Self {
+        Self { start: Instant::now(), stt, stages: Default::default() }
+    }
+
+    pub fn observer(&self) -> Arc<dyn Fn(VoiceStage) + Send + Sync> {
+        let stages = self.stages.clone();
+        let start = self.start;
+        Arc::new(move |stage| {
+            let now = Instant::now();
+            let mut s = stages.lock();
+            match stage {
+                VoiceStage::Request(warm) if s.ttft.is_none() => {
+                    s.request = Some(now);
+                    s.warm = Some(warm);
+                }
+                VoiceStage::Delta if s.ttft.is_none() => {
+                    s.ttft = s.request.map(|at| now.duration_since(at).as_millis() as u64);
+                }
+                VoiceStage::Dispatch if s.first_action.is_none() => {
+                    s.first_action = Some(now.duration_since(start).as_millis() as u64);
+                }
+                VoiceStage::Execution(d) => s.execution += d,
+                _ => {}
+            }
+        })
+    }
+}
+
 enum Event {
     Speech(u64, String, String, Vec<f32>),
     Begin(u64, String, String),
@@ -25,17 +72,17 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    pub fn open(key: &str) -> Option<Self> {
+    pub fn open(key: &str, vision: &str) -> Option<Self> {
         if std::env::var("GLIDE_CONVERSATION_LOG").as_deref() == Ok("0") {
             return None;
         }
         let root = std::env::var_os("LOCALAPPDATA")?;
-        Self::create(&Path::new(&root).join("GLIDE/Conversations"), key)
+        Self::create(&Path::new(&root).join("GLIDE/Conversations"), key, vision)
             .map_err(|e| eprintln!("GLIDE conversation logging unavailable: {e}"))
             .ok()
     }
 
-    fn create(root: &Path, key: &str) -> io::Result<Self> {
+    fn create(root: &Path, key: &str, vision: &str) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -45,7 +92,7 @@ impl Conversation {
         let path = root.join(format!("{name}.jsonl"));
         let mut file = File::create_new(&path)?;
         let clips = root.join(&name);
-        let key = key.to_owned();
+        let keys = [key.to_owned(), vision.to_owned()];
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
         let writer = thread::Builder::new().name("conversation-log".into()).spawn(move || {
@@ -74,15 +121,16 @@ impl Conversation {
                 };
                 item["ms"] = json!(ms);
                 item["turn_id"] = json!(turn);
-                let secret = !key.is_empty() && key != "local" && ["text","goal"].iter()
-                    .any(|k| item[*k].as_str().is_some_and(|s| s.contains(&key)));
-                if secret {
-                    for field in ["text","goal"] {
-                        if let Some(text) = item[field].as_str() {
-                            item[field] = json!(text.replace(&key, "[redacted]"));
+                for key in &keys {
+                    if key.is_empty() || key == "local" { continue; }
+                    for field in ["text", "goal"] {
+                        if let Some(text) = item[field].as_str().filter(|t| t.contains(key.as_str())) {
+                            item[field] = json!(text.replace(key.as_str(), "[redacted]"));
+                            pcm = None;
                         }
                     }
-                } else if let Some((id, samples)) = pcm {
+                }
+                if let Some((id, samples)) = pcm {
                     match save_wav(&clips, id, &samples) {
                         Ok(()) => {
                             item["audio"] = json!(format!("{name}/{id}.wav"));
@@ -134,9 +182,13 @@ impl Conversation {
         self.send(Event::Begin(id, text.into(), goal.into()));
     }
 
-    pub fn reply(&self, text: &str, success: bool) {
+    pub fn reply(&self, text: &str, success: bool, turn: &Turn) {
+        let total = turn.start.elapsed().as_millis() as u64;
+        let s = turn.stages.lock();
         self.send(Event::Reply(
-            json!({"event":"assistant","source":"native","text":text,"success":success}),
+            json!({"event":"assistant","source":"native","text":text,"success":success,
+                "stt_final_ms":turn.stt, "session_warm":s.warm, "model_ttft_ms":s.ttft,
+                "first_action_ms":s.first_action, "exec_ms":s.execution.as_millis() as u64, "total_ms":total}),
         ));
     }
 }
@@ -185,17 +237,17 @@ mod tests {
                 .as_nanos()
         ));
         {
-            let log = Conversation::create(&root, "example-secret").unwrap();
+            let log = Conversation::create(&root, "example-secret", "").unwrap();
             let observe = log.observer();
             observe(1, "voice", "background speech", vec![0.; 32]);
             observe(2, "voice", "Hey GLIDE, search cats", vec![0.5; 64000]);
             log.begin(2, "Hey GLIDE, search cats", "search cats");
             observe(3, "voice", "actually dogs", vec![0.; 16000]);
             observe(4, "confirmation", "yes", vec![0.; 1600]);
-            log.reply("Found dogs\nহ্যাঁ", true);
+            log.reply("Found dogs\nহ্যাঁ", true, &Turn::new(None));
             observe(5, "voice", "private window", vec![0.; 32]);
             log.begin(6, "Hey GLIDE, try again", "try again");
-            log.reply("Error example-secret", false);
+            log.reply("Error example-secret", false, &Turn::new(None));
         }
         let path = fs::read_dir(&root)
             .unwrap()

@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint,
     ASFW_ANY, GA_ROOT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
@@ -36,8 +36,8 @@ pub(super) fn cursor_pos() -> Option<(i32, i32)> {
 }
 
 pub(super) fn set_cursor_pos(x: i32, y: i32) {
-    unsafe {
-        let _ = SetCursorPos(x, y);
+    if let Ok(_lease) = PointerLease::acquire() {
+        let _ = send_inputs(&[mouse_abs_input(x, y, Default::default())]);
     }
 }
 
@@ -54,6 +54,13 @@ fn send_inputs_raw(inputs: &[INPUT]) -> Result<()> {
 
 fn send_inputs(inputs: &[INPUT]) -> Result<()> {
     super::ensure_not_confirm_dialog(0)?;
+    if let Some(hub) = OWNER.get() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        if [VK_CONTROL.0, VK_SHIFT.0, b'Q' as u16].iter().all(|&vk| unsafe { GetAsyncKeyState(vk as i32) < 0 }) {
+            hub.request_cancel();
+        }
+        anyhow::ensure!(!hub.is_cancelled(), "Input cancelled");
+    }
     send_inputs_raw(inputs)
 }
 
@@ -161,6 +168,7 @@ impl PointerTarget {
 /// Use a separate touch contact for browser canvases that ignore window messages.
 /// Keep the up event synchronous so cancellation cannot strand a contact.
 pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     use windows::Win32::UI::Input::Pointer::*;
     use windows::Win32::UI::WindowsAndMessaging::{PT_TOUCH, TOUCH_MASK_CONTACTAREA};
     static READY: std::sync::OnceLock<windows::core::Result<()>> = std::sync::OnceLock::new();
@@ -200,7 +208,7 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
             let mut after = POINT::default();
             GetCursorPos(&mut after)?;
             if (after.x - x).abs() <= 2 && (after.y - y).abs() <= 2 {
-                SetCursorPos(before.x, before.y)?;
+                send_inputs(&[mouse_abs_input(before.x, before.y, Default::default())])?;
                 break;
             }
             if after != before || std::time::Instant::now() >= until {
@@ -265,6 +273,7 @@ fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::Keybo
 /// When called inside a `BatchCursorScope`, restore is deferred until the batch finishes so
 /// hover-scoped hotkeys (like Blender `X` / `Shift+A`) target the clicked panel reliably.
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     super::ensure_not_confirm_dialog(window)?;
     let target = PointerTarget::at_with_shell(window, x, y, true)?;
     if window != 0 && !target.is_shell_surface {
@@ -296,15 +305,13 @@ pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> 
     if have_saved {
         std::thread::sleep(Duration::from_millis(2));
         let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
-        unsafe {
-            let _ = SetCursorPos(saved.x, saved.y);
-        }
     }
     Ok(())
 }
 
 /// Moves hover focus to `(x, y)` during a hover-scoped hotkey (e.g. Blender `Shift+A` in 3D Viewport).
 pub fn hover_point(window: isize, x: i32, y: i32) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     let _target = PointerTarget::at(window, x, y)?;
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
@@ -370,7 +377,7 @@ impl Drop for ModifierReleaseGuard {
                 untrack_key(vk.0);
                 vk_input(vk, true)
             }).collect();
-            let _ = send_inputs(&ups);
+            let _ = send_inputs_raw(&ups);
         }
     }
 }
@@ -395,14 +402,55 @@ impl Drop for MouseButtonReleaseGuard {
     }
 }
 
+static OWNER: std::sync::OnceLock<glide_core::SteeringHub> = std::sync::OnceLock::new();
+static LEASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The resident process owns this hook for its lifetime. Both GLIDE input engines
+/// use injected moves, so only physical input can interrupt a pointer lease.
+pub fn monitor_takeover(hub: glide_core::SteeringHub) -> Result<()> {
+    use windows::Win32::Foundation::{HINSTANCE, LRESULT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, HHOOK, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
+        UnhookWindowsHookEx, WH_MOUSE_LL,
+    };
+    unsafe extern "system" fn takeover(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 && LEASES.load(Ordering::Acquire) > 0
+            && unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).flags & 1 == 0 } // LLMHF_INJECTED
+        {
+            if let Some(hub) = OWNER.get() { hub.request_cancel(); }
+        }
+        unsafe { CallNextHookEx(HHOOK::default(), code, w, l) }
+    }
+    anyhow::ensure!(OWNER.set(hub).is_ok(), "Pointer monitor already running");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("pointer-takeover".into()).spawn(move || unsafe {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let hook = GetModuleHandleW(None).and_then(|m|
+            SetWindowsHookExW(WH_MOUSE_LL, Some(takeover), HINSTANCE(m.0), 0));
+        match hook {
+            Ok(handle) => {
+                let _ = tx.send(Ok(()));
+                while GetMessageW(&mut MSG::default(), HWND::default(), 0, 0).0 > 0 {}
+                let _ = UnhookWindowsHookEx(handle);
+            }
+            Err(e) => { let _ = tx.send(Err(e)); }
+        }
+    })?;
+    rx.recv()??;
+    Ok(())
+}
+
 // The tracking loop holds this session mutex only while updating the pointer.
 struct PointerLease(windows::Win32::Foundation::HANDLE);
 
 impl PointerLease {
-    fn acquire() -> Result<Option<Self>> {
+    fn acquire() -> Result<Self> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{OpenMutexW, WaitForSingleObject, MUTEX_ALL_ACCESS};
-        let Ok(name) = std::env::var("GLIDE_POINTER_MUTEX") else { return Ok(None) };
+        let Ok(name) = std::env::var("GLIDE_POINTER_MUTEX") else {
+            LEASES.fetch_add(1, Ordering::AcqRel);
+            return Ok(Self(Default::default()));
+        };
         let name = windows::core::HSTRING::from(name.as_str());
         let handle = unsafe { OpenMutexW(MUTEX_ALL_ACCESS, false, &name) }?;
         let status = unsafe { WaitForSingleObject(handle, 1500) };
@@ -410,12 +458,15 @@ impl PointerLease {
             unsafe { let _ = CloseHandle(handle); }
             anyhow::bail!("Could not acquire the tracking pointer");
         }
-        Ok(Some(Self(handle)))
+        LEASES.fetch_add(1, Ordering::AcqRel);
+        Ok(Self(handle))
     }
 }
 
 impl Drop for PointerLease {
     fn drop(&mut self) {
+        LEASES.fetch_sub(1, Ordering::AcqRel);
+        if self.0.is_invalid() { return; }
         unsafe {
             let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
             let _ = windows::Win32::Foundation::CloseHandle(self.0);
@@ -479,9 +530,6 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
 
     // 1. Move to start point & let target window register hover region / gizmo focus
     send_inputs(&[mouse_abs_input(fx, fy, Default::default())])?;
-    unsafe {
-        let _ = SetCursorPos(fx, fy);
-    }
     std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else { 8 }));
 
     // 2. Press optional modifiers (tracked + RAII guard guarantees release on error/cancel/focus-loss)
@@ -498,8 +546,8 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     };
 
     // 3. Send PURE button-down event (not combined with MOVE) and track for emergency release
-    track_button_down(button);
     send_inputs(&[mouse_button_input(down_flag)])?;
+    track_button_down(button);
     let mut btn_guard = MouseButtonReleaseGuard(Some((button, up_flag)));
     std::thread::sleep(Duration::from_millis(hold_ms));
 
@@ -555,9 +603,6 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
 
     if have_saved {
         let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
-        unsafe {
-            let _ = SetCursorPos(saved.x, saved.y);
-        }
     }
     Ok(())
 }
@@ -619,6 +664,7 @@ pub fn relative_move<F: Fn() -> bool>(
     easing: EaseCurve,
     cancelled: F,
 ) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     if dx == 0 && dy == 0 {
         return Ok(());
     }
@@ -654,6 +700,7 @@ pub fn mouse_drag_drop_tracked(
     ty: i32,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     if src_hwnd != 0 {
         let _ = focus_window_by_hwnd(src_hwnd);
         std::thread::sleep(Duration::from_millis(35));
@@ -667,6 +714,8 @@ pub fn mouse_drag_drop_tracked(
     send_inputs(&[mouse_abs_input(fx, fy, Default::default())])?;
     std::thread::sleep(Duration::from_millis(18));
     send_inputs(&[mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN)])?;
+    track_button_down(MouseButton::Left);
+    let mut button = MouseButtonReleaseGuard(Some((MouseButton::Left, MOUSEEVENTF_LEFTUP)));
     std::thread::sleep(Duration::from_millis(85));
 
     // 2. Break Windows' SM_CXDRAG / SM_CYDRAG threshold (~24px over 6 steps) so File Explorer
@@ -744,14 +793,11 @@ pub fn mouse_drag_drop_tracked(
     std::thread::sleep(Duration::from_millis(150));
     send_inputs(&[mouse_abs_input(tx + 3, ty, Default::default())])?;
     std::thread::sleep(Duration::from_millis(40));
-    send_inputs(&[mouse_abs_input(tx + 3, ty, MOUSEEVENTF_LEFTUP)])?;
+    button.release_now()?;
     std::thread::sleep(Duration::from_millis(45));
 
     if have_saved {
         let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
-        unsafe {
-            let _ = SetCursorPos(saved.x, saved.y);
-        }
     }
     Ok(())
 }
@@ -767,6 +813,7 @@ pub fn mouse_multi_drag_drop_tracked(
     ty: i32,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     let Some(&(first_x, first_y)) = points.first() else {
         return Err(anyhow!("drag_drop requires at least one source item"));
     };
@@ -867,10 +914,11 @@ pub fn draw_paced(
 
         // Deliver vertices separately so the canvas can consume corners before button-up.
         use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE;
-        for &(px, py) in &dense[1..] {
+        for segment in dense[1..].chunks(if browser { 1 } else { 8 }) {
             check(drawn)?;
-            send_inputs(&[mouse_abs_input(px, py, MOUSEEVENTF_MOVE_NOCOALESCE)])?;
-            std::thread::sleep(Duration::from_millis(if browser { 12 } else { 3 }));
+            let moves: Vec<_> = segment.iter().map(|&(x, y)| mouse_abs_input(x, y, MOUSEEVENTF_MOVE_NOCOALESCE)).collect();
+            send_inputs(&moves)?;
+            if browser { std::thread::sleep(Duration::from_millis(12)); }
         }
         button.release_now()?;
         if let Some(c) = cursor { c.follow(last.0, last.1); }
@@ -887,6 +935,7 @@ pub fn draw_paced(
 /// YouTube, Dia, Chrome), Electron, VS Code, and Blender scroll reliably even when the user's
 /// physical cursor is on another monitor, while atomically restoring the physical cursor!
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
     super::ensure_not_confirm_dialog(window)?;
     let _target = PointerTarget::at(window, x, y)?;
     if window != 0 {
@@ -934,9 +983,6 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     if have_saved {
         std::thread::sleep(Duration::from_millis(10));
         let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
-        unsafe {
-            let _ = SetCursorPos(saved.x, saved.y);
-        }
     }
     Ok(())
 }
@@ -1023,7 +1069,7 @@ pub fn send_hotkey(combo: &str) -> Result<()> {
     if vks.len() == 1 {
         send_inputs(&[vk_input(vks[0], false)])?;
         std::thread::sleep(Duration::from_millis(8));
-        send_inputs(&[vk_input(vks[0], true)])?;
+        send_inputs_raw(&[vk_input(vks[0], true)])?;
         if sends_escape {
             hold_synthetic_escape(180);
         }
@@ -1035,15 +1081,17 @@ pub fn send_hotkey(combo: &str) -> Result<()> {
 
     let mod_downs: Vec<INPUT> = mods.iter().map(|&vk| vk_input(vk, false)).collect();
     send_inputs(&mod_downs)?;
+    let mut held = ModifierReleaseGuard(mods.to_vec());
     std::thread::sleep(Duration::from_millis(10));
 
     send_inputs(&[vk_input(main_vk, false)])?;
     std::thread::sleep(Duration::from_millis(10));
-    send_inputs(&[vk_input(main_vk, true)])?;
+    send_inputs_raw(&[vk_input(main_vk, true)])?;
     std::thread::sleep(Duration::from_millis(6));
 
     let mod_ups: Vec<INPUT> = mods.iter().rev().map(|&vk| vk_input(vk, true)).collect();
-    let res = send_inputs(&mod_ups);
+    let res = send_inputs_raw(&mod_ups);
+    if res.is_ok() { held.0.clear(); }
     if sends_escape {
         hold_synthetic_escape(180);
     }

@@ -97,20 +97,6 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
     launch_with_catalog_state(goal, true, apps)
 }
 
-fn installed_app(name: &str, apps: Option<&AppCatalog>) -> Option<String> {
-    let name = name.strip_suffix(" from the system").unwrap_or(name);
-    if name.len() < 4 || is_self_app_alias(name) || name.contains('.') {
-        return None;
-    }
-    let code = matches!(name, "vs code" | "vscode" | "visual studio code");
-    let query = if code { "visual studio code" } else { name };
-    apps?.search(Some(query), 1).into_iter().find(|app| {
-        let title = app.name.to_ascii_lowercase();
-        title == query || title.strip_prefix(query)
-            .is_some_and(|rest| rest.starts_with([' ', '-']))
-    }).map(|app| app.name).or_else(|| code.then(|| "VS Code".into()))
-}
-
 pub fn known_site_url(name: &str) -> Option<&'static str> {
     match name {
         "youtube" | "you tube" | "yt" => Some("https://www.youtube.com/"),
@@ -284,11 +270,20 @@ fn switch_target_action(
         return None;
     }
 
-    let catalog_app = installed_app(target, apps);
+    let site_url = known_site_url(target);
     let desktop_app = known_desktop_app(target);
-    let site_url = if catalog_app.is_none() && desktop_app.is_none() {
-        known_site_url(target)
-    } else { None };
+    let catalog_app = if site_url.is_none() && desktop_app.is_none() && target.len() >= 4 {
+        apps.and_then(|c| c.search(Some(target), 1).into_iter().next())
+            .filter(|best| {
+                let b = best.name.to_ascii_lowercase();
+                b == target
+                    || b.strip_prefix(target)
+                        .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'))
+            })
+            .map(|best| best.name)
+    } else {
+        None
+    };
 
     // Mid-sentence partial speech safety: only fire early when the target is an unambiguous known
     // site or app (never on partial fragments like "Now go back to our"!).
@@ -359,9 +354,6 @@ pub fn launch_with_catalog_state(
     // Finalized bare well-known site/app utterance (e.g. user says "LinkedIn." or "Excalidraw."
     // as a quick follow-up correction) — execute locally in <50ms instead of a 10s LLM turn!
     if is_final && cmd.split_whitespace().count() <= 2 {
-        if let Some(app) = installed_app(&cmd, apps) {
-            return Some(("open_app", json!({"app": app})));
-        }
         if let Some(url) = known_site_url(&cmd).filter(|_| cmd != "x" && cmd != "google") {
             return Some(("switch_tab", json!({"target": cmd, "fallback_url": url})));
         }
@@ -395,11 +387,6 @@ pub fn launch_with_catalog_state(
     .iter()
     .find_map(|sfx| name.strip_suffix(sfx).map(|s| (s.trim(), sfx.contains("browser"))))
     .unwrap_or((name, false));
-    if !explicit_browser && !is_go_to {
-        if let Some(app) = installed_app(name, apps) {
-            return Some(("open_app", json!({"app": app})));
-        }
-    }
     match name {
         "youtube" | "you tube" => Some(("open_url", json!({"url":"https://www.youtube.com/"}))),
         "google docs" | "docs" | "google doc" | "a google doc" if is_go_to => {
@@ -493,8 +480,25 @@ pub fn launch_with_catalog_state(
                     json!({"url": format!("https://www.google.com/search?q={}", encode_query_param(name))}),
                 ));
             }
-            if is_go_to && let Some(app) = installed_app(name, apps) {
-                return Some(("open_app", json!({"app": app})));
+            // Dynamically match any installed Windows app in AppCatalog (exact or clean prefix match, >= 4 chars)
+            if name.len() >= 4
+                && !is_self_app_alias(name)
+                && !name.contains('.')
+                && !name.starts_with("my ")
+                && !name.starts_with("the ")
+            {
+                if let Some(catalog) = apps {
+                    if let Some(best) = catalog.search(Some(name), 1).into_iter().next() {
+                        let best_low = best.name.to_ascii_lowercase();
+                        let clean_prefix = best_low == name
+                            || best_low
+                                .strip_prefix(name)
+                                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'));
+                        if clean_prefix {
+                            return Some(("open_app", json!({"app": best.name})));
+                        }
+                    }
+                }
             }
             None
         }

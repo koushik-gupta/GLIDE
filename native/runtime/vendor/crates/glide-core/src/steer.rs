@@ -67,6 +67,8 @@ pub struct SteerEvent {
     /// Queue boundary for Stop, independent of plan revisions within a task.
     #[serde(skip)]
     pub queued_epoch: Option<u64>,
+    #[serde(skip)]
+    pub stt_final_ms: Option<u64>,
     /// Whether this event's transcript text changed relative to the previous emitted event
     /// in the same utterance (false on unchanged final end-of-utterance confirmations).
     #[serde(default = "default_true_bool")]
@@ -109,6 +111,7 @@ impl SteerEvent {
             revision: 1,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
             text,
@@ -135,6 +138,7 @@ impl SteerEvent {
             revision: 1,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
             text,
@@ -164,6 +168,7 @@ impl SteerEvent {
             revision,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
             text,
@@ -190,6 +195,7 @@ impl SteerEvent {
             revision: 1,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: true,
             source: SteerSource::TextPartial,
             text,
@@ -216,6 +222,7 @@ impl SteerEvent {
             revision: 1,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: true,
             source: SteerSource::TextFinal,
             text,
@@ -242,6 +249,7 @@ impl SteerEvent {
             revision: 0,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: true,
             source: SteerSource::DomChange,
             text,
@@ -268,6 +276,7 @@ impl SteerEvent {
             revision: 0,
             intent_generation: 0,
             queued_epoch: None,
+            stt_final_ms: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,
             text: raw_s.clone(),
@@ -411,7 +420,6 @@ impl SteerEvent {
 #[derive(Clone)]
 pub struct SteeringHub {
     tx: broadcast::Sender<SteerEvent>,
-    voice_turn: Arc<std::sync::Mutex<Option<(Option<u64>, String, Option<std::time::Instant>)>>>,
     app_tx: broadcast::Sender<AppCommand>,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
@@ -438,7 +446,6 @@ impl SteeringHub {
         let (app_tx, _) = broadcast::channel(16);
         Self {
             tx,
-            voice_turn: Default::default(),
             app_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
@@ -458,32 +465,7 @@ impl SteeringHub {
         self.tx.subscribe()
     }
 
-    pub fn begin_voice_turn(&self, event: &SteerEvent) {
-        let text = event.raw_transcript.as_deref().unwrap_or(&event.text);
-        *self.voice_turn.lock().unwrap() = Some((event.utterance, text.trim().to_lowercase(), None));
-    }
-
-    pub fn finish_voice_turn(&self) {
-        if let Some((_, _, end)) = self.voice_turn.lock().unwrap().as_mut() {
-            *end = Some(std::time::Instant::now());
-        }
-    }
-
-    pub fn duplicate_voice(&self, event: &SteerEvent) -> bool {
-        if event.source != SteerSource::VoiceFinal || !event.is_final
-            || matches!(event.signal, SteerSignal::Stop | SteerSignal::Hold) {
-            return false;
-        }
-        let turn = self.voice_turn.lock().unwrap();
-        let Some((id, text, end)) = turn.as_ref() else { return false };
-        (id.is_some() && *id == event.utterance) ||
-            (end.is_none_or(|t| t.elapsed() < std::time::Duration::from_secs(2))
-                && event.raw_transcript.as_deref().unwrap_or(&event.text).trim().to_lowercase() == *text)
-    }
-
     pub fn send(&self, event: SteerEvent) {
-        // The running harness consumes this broadcast directly, before the resident loop.
-        if self.duplicate_voice(&event) { return; }
         let event = {
             let mut event = event;
             event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());

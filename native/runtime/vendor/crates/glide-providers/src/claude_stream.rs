@@ -312,6 +312,7 @@ impl WarmClaudeClient {
             (text, thoughts)
         });
 
+        glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Request(proc.turns_sent > 0));
         // Write NDJSON message line to warm Claude stdin
         let write_res = {
             let mut stdin = proc.stdin.lock().await;
