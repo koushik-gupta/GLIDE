@@ -55,7 +55,7 @@ def test_answer_only_stream_uses_groq_without_actions(monkeypatch):
 @pytest.mark.parametrize("content", [
     event("truncated"), event("partial", "length")+DONE, DONE,
     b'data: {"choices":[{"delta":{"tool_calls":[1]}}]}\n'+DONE,
-    event("x") + b"data: [DONE]\n", b"x"*66000,
+    event("x") + b"data: [DONE]\n", pytest.param(b"x"*66000, id="oversized-event"),
 ])
 def test_invalid_stream_fails_closed(content):
     with pytest.raises(ValueError):
