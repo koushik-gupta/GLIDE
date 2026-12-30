@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-NAME = re.compile(r"^(?:(?:hey|ok|okay|हे|হে) )?(?:glide|ग्लाइड|গ্লাইড)(?:[, ]+|$)", re.I)
+NAME = re.compile(r"^(?:(?:hey|ok|okay|हे|হে)[, .!?:;-]+)?(?:glide|ग्लाइड|গ্লাইড)(?:[, ]+|$)", re.I)
 SCRIPT = re.compile(r"[\u0900-\u09ff]")
 QUESTION = re.compile(
     r"(?:क्या|कैसे|क्यों|समझाओ|बताओ|क्या है|কী|কি|কেন|কিভাবে|কীভাবে|বোঝাও|বুঝিয়ে দাও|"

@@ -247,3 +247,95 @@ def test_conversation_is_reply_only_even_when_reusing_a_chat_task(pipe):
     assert [p["op"] for p in packets] == ["run", "goal", "goal", "goal"]
     spawn.return_value.poll.return_value = 0
     previous.close_idle()
+
+
+@pytest.mark.parametrize("words", ["okay, stop", "ok stop", "Hey, GLIDE, stop"])
+def test_busy_stop_variants(live, pipe, words):
+    started, packets, _, _ = pipe
+    d = live.d
+    d.autonomous_seconds, d.ambient_ready = 60, True
+    now = glide.clock()
+    assert d.ambient(Turn("find the page", now-700, now, ""), live.c, None, now)
+    assert started.wait(4)
+    try:
+        assert live.hear(words)
+        assert packets[-1] == {"op": "stop"}
+        live.c.client.release_all.assert_called()
+    finally:
+        d.interrupt()
+
+
+def test_spoken_confirmation_is_one_shot_and_visible(live, pipe, monkeypatch):
+    started, packets, replies, _ = pipe
+    shown = Event()
+    receive = pipe[-1].return_value.stdout.readline.side_effect
+    def read(*args):
+        if d.desktop_session and getattr(d.desktop_session, "confirmation", None):
+            shown.set()
+        return receive(*args)
+    pipe[-1].return_value.stdout.readline.side_effect = read
+    d = live.d
+    d.autonomous_seconds, d.ambient_ready = 60, True
+    now = glide.clock()
+    assert d.ambient(Turn("close this", now-700, now, ""), live.c, None, now)
+    assert started.wait(4)
+    try:
+        assert not live.hear("confirm")
+        replies.put(b'{"op":"confirm","id":42,"prompt":"Close document?"}')
+        assert shown.wait(2)
+        d.update(-1, live.c)
+        assert all(t in d.text.lower() for t in ["close document", "confirm", "cancel"])
+        assert live.hear("confirm")
+        assert packets[-1] == {"op":"confirm", "id":42}
+        assert not live.hear("confirm")
+        assert live.hear("cancel")
+        assert packets[-1] == {"op":"stop"}
+    finally:
+        d.interrupt()
+
+
+@pytest.mark.parametrize("prefix", ["Hey, GLIDE,", "Okay, Glide", "Hey! Glide,", "OK. GLIDE,"])
+def test_punctuated_wake_word_preserves_goal(prefix):
+    from types import SimpleNamespace
+    from voice.handsfree import TurnFilter
+    result = SimpleNamespace(transcript_raw=prefix + " open the report", native=True,
+                             t_stt_complete_monotonic_ms=1100, metrics=None)
+    assert TurnFilter().accept(result, 0, 1000, autonomous=True).text == "open the report"
+
+
+def test_mouse_permission_replaces_worker_when_setting_changes(live, pipe):
+    _, packets, replies, spawn = pipe
+    spawn.return_value.poll.return_value = None
+    d = live.d
+    d.autonomous_seconds, d.ambient_ready = 60, True
+    for allow in (False, True, False):
+        if allow:
+            d.allow_mouse.set()
+        else:
+            d.allow_mouse.clear()
+        if packets:
+            replies.put(b'{"ready":2}')
+        replies.put(b'{"op":"end","success":true,"session":true,"summary":"Done"}')
+        now = glide.clock()
+        assert d.ambient(Turn("show the item", now-700, now, ""), live.c, None, now)
+        assert d.future.result(timeout=4) == "Done"
+        d.update(-1, live.c)
+        assert packets[-1]["op"] == "run" and packets[-1].get("allow_mouse", False) == allow
+
+
+def test_diagnostic_question_uses_recorded_error_without_guessing(live, pipe):
+    _, packets, replies, _ = pipe
+    d = live.d
+    d.autonomous_seconds, d.ambient_ready = 60, True
+    reason = "Groq rate limited. Resets in 18s."
+    replies.put(json.dumps(dict(op="end", success=False, summary=reason)).encode())
+    now = glide.clock()
+    assert d.ambient(Turn("find the report", now-700, now, ""), live.c, None, now)
+    assert d.future.result(timeout=4) == reason
+    d.update(-1, live.c)
+    now = glide.clock()
+    assert d.ambient(Turn("Why did that fail?", now-700, now, ""), live.c, None, now)
+    assert d.text == reason and not d.future and len(packets) == 1
+    now = glide.clock()
+    assert d.ambient(Turn("Why are there so many requests?", now-700, now, ""), live.c, None, now)
+    assert reason in d.text and not d.future and len(packets) == 1

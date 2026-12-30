@@ -98,7 +98,8 @@ fn settings(q: &Value) -> Result<AppConfig> {
         provider: ProviderKind::OpenAiByok,
         model: q["model"].as_str().context("model")?.to_owned(),
         max_steps: limit as usize,
-        confirm_dialog_enabled: false,
+        confirm_dialog_enabled: true,
+        pointer_independent_mode: q["allow_mouse"] != true,
         local_reflex_enabled: glide_providers::discover_local_reflex().is_ready(),
         onejev_enabled: glide_providers::discover_onejev().is_ready(),
         network_health_monitoring: matches!(
@@ -174,6 +175,8 @@ pub async fn run() -> Result<()> {
     let (goals, mut incoming) = tokio::sync::mpsc::channel(1);
     let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let accepting = idle.clone();
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(None::<(u64, tokio::sync::oneshot::Sender<()>)>));
+    let decisions = pending.clone();
     let reader = hub.clone();
     let corrector = ContextSpeechCorrector::new();
     let live_corrector = corrector.clone();
@@ -200,6 +203,15 @@ pub async fn run() -> Result<()> {
             if accepting.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
+            if packet["op"] == "confirm" {
+                let mut slot = decisions.lock().unwrap();
+                if !reader.is_paused() && !reader.is_cancelled()
+                    && slot.as_ref().is_some_and(|(id, _)| packet["id"].as_u64() == Some(*id)) {
+                    let _ = slot.take().unwrap().1.send(());
+                }
+                continue;
+            }
+            decisions.lock().unwrap().take();
             if packet["op"] == "correct" {
                 if let Some(text) = packet["text"].as_str() {
                     packet["text"] = json!(live_corrector.correct(text).corrected);
@@ -224,6 +236,17 @@ pub async fn run() -> Result<()> {
     )
     .ok();
     let mut executor = ToolExecutor::new(uia.clone(), cursor, apps);
+    let sequence = std::sync::atomic::AtomicU64::new(1);
+    let prompts = pending.clone();
+    executor.voice_prompt = Some(std::sync::Arc::new(move |prompt| {
+        let id = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut slot = prompts.lock().unwrap();
+        ensure!(slot.as_ref().is_none_or(|(_, old)| old.is_closed()), "Confirmation in progress");
+        *slot = Some((id, tx));
+        send(json!({"op":"confirm","id":id,"prompt":prompt}))?;
+        Ok(rx)
+    }));
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
@@ -308,6 +331,7 @@ pub async fn run() -> Result<()> {
                 }
             }
         };
+        pending.lock().unwrap().take();
         emergency_release_all_inputs();
         flush_debug(&mut debug)?;
         let reusable = outcome.success && !hub.is_cancelled() && !hub.is_paused();
@@ -397,7 +421,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.api().openai_api_key, "local");
         assert!(cfg.is_app_excluded("Hidden.exe", ""));
-        assert!(!cfg.confirm_dialog_enabled);
+        assert!(cfg.confirm_dialog_enabled);
+        assert!(cfg.pointer_independent_mode);
+        assert!(!settings(&json!({"limit":4,"model":"test","provider":"ollama","allow_mouse":true})).unwrap().pointer_independent_mode);
         assert!(cfg.streaming_execution && cfg.dom_event_steering);
         assert!(!cfg.network_health_monitoring);
     }

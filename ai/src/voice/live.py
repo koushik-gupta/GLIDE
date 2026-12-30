@@ -4,7 +4,7 @@ import re
 from time import monotonic
 
 from .commands import interpret
-from .interruption import recognize, echo
+from .interruption import recognize, echo, emergency_stop
 from .questions import ordinary_question, requires_disclosure_review
 from .session_log import protected
 from .vocabulary import correct
@@ -119,13 +119,13 @@ class LivePreview:
             self.prepare(result.transcript_raw, False)
             return
         text = " ".join(correct(result.transcript_raw).split()).rstrip(" .!?,")
-        ignored = not text or len(text) > 300 or echo(text, spoken)
+        ignored = not text or len(text) > 300 or (echo(text, spoken) and not emergency_stop(text))
         self.prepare(result.transcript_raw, not target and not ignored)
         if ignored or text == self.last:
             return
         if target:
             action = recognize(result, self.start, end, target, spoken, live=True)
-            if action and not action.proceed and not action.correction and not action.pause and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
+            if action and not action.confirm and not action.proceed and not action.correction and not action.pause and not action.question and not action.local and not re.search(r"\bwait$", text, re.I):
                 self.send("interrupt", action)
                 self.stopped = True
                 return

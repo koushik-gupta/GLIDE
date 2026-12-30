@@ -670,3 +670,23 @@ def test_cursor_avoidance_on_negative_display(panel, monkeypatch):
     panel.avoid_cursor = True
     panel.tick()
     assert panel.pos() != old
+
+
+def test_mouse_permission_is_off_by_default_and_visible(panel):
+    panel.open_menu()
+    item = next(i for i in panel.items if i.text() == "Allow mouse control")
+    assert item.isVisible() and item.key == "Off" and not panel.link.allow_mouse.is_set()
+    item.click()
+    assert panel.link.allow_mouse.is_set() and item.key == "On"
+    item.click()
+    assert not panel.link.allow_mouse.is_set()
+
+
+def test_voice_confirmation_expands_to_show_real_target(panel):
+    panel.toggle()
+    settle(panel)
+    detail = "Say confirm or cancel · Close tab · Report"
+    panel.link.view = View("confirmation", detail=detail)
+    panel.tick()
+    settle(panel)
+    assert not panel.collapsed and panel.readout.toPlainText() == detail

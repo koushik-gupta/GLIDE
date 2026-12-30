@@ -68,6 +68,9 @@ def icon(p, kind, x, y, color):
         p.drawArc(QRectF(-8, -8, 16, 16), 202*16, 302*16)
         line(-9, -7, -9, -2, -4, -2)
         line(0, -4, 0, 0, 3, 2)
+    elif kind == "mouse":
+        p.drawRoundedRect(QRectF(-6, -9, 12, 18), 6, 6)
+        line(0, -5, 0, -2)
     elif kind == "keyboard":
         p.drawRoundedRect(QRectF(-10, -7, 20, 14), 3, 3)
         for i in range(-6, 7, 4):
@@ -129,7 +132,7 @@ class MenuItem(QAbstractButton):
         self.setAccessibleName(title)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
-        self.setGeometry(28, y, W-56, 56)
+        self.setGeometry(28, y, W-56, 48)
         self.clicked.connect(action)
 
     def enterEvent(self, event):
@@ -145,6 +148,7 @@ class MenuItem(QAbstractButton):
         if self.isDown() or self.underMouse() or self.hasFocus():
             p.setBrush(rgba("#ffffff", 40 if self.isDown() else 23))
             p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 15, 15)
+        p.translate(0, -4)
         shade = "#ffb9af" if self.glyph == "power" else INK
         icon(p, self.glyph, 26, 28, shade)
         label(p, self.text(), 54, 28, 236, 15, shade)
@@ -294,10 +298,11 @@ class Island(QWidget):
         self.body.setAttribute(Qt.WA_NoSystemBackground)
         self.more = Button(self.body, "more", "Glide menu", self.open_menu, W-57, 14, 36)
         self.items = [
-            MenuItem(self.body, 74, "activity", "Recent activity", "", self.toggle_history),
-            MenuItem(self.body, 131, "keyboard", "Keyboard shortcuts", "", self.toggle_help),
-            MenuItem(self.body, 188, "fold", "Back to logo", "Esc", self.toggle),
-            MenuItem(self.body, 261, "power", "Quit Glide", "Q", self.close),
+            MenuItem(self.body, 70, "activity", "Recent activity", "", self.toggle_history),
+            MenuItem(self.body, 119, "keyboard", "Keyboard shortcuts", "", self.toggle_help),
+            MenuItem(self.body, 168, "fold", "Back to logo", "Esc", self.toggle),
+            MenuItem(self.body, 217, "mouse", "Allow mouse control", "Off", self.toggle_mouse),
+            MenuItem(self.body, 271, "power", "Quit Glide", "Q", self.close),
         ]
         self.edit = QLineEdit(self.body)
         self.edit.setFocusPolicy(Qt.ClickFocus)
@@ -361,7 +366,7 @@ class Island(QWidget):
 
     def refresh_button(self):
         glyph = "send" if self.edit.text().strip() else "mic"
-        if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing"):
+        if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing", "confirmation"):
             glyph = "stop"
         self.primary.configure(glyph, {"send": "Send message", "mic": "Ask with voice  ·  A",
                                        "stop": "Cancel or stop speech  ·  X"}[glyph])
@@ -373,7 +378,7 @@ class Island(QWidget):
     def submit(self):
         if self.page or self.collapsed:
             return
-        if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing"):
+        if self.view.phase in ("speaking", "thinking", "review", "proposal", "observing", "confirmation"):
             self.post(88)
         elif self.view.phase in ("idle", "reply") and self.view.ready and self.view.assistant:
             text = self.edit.text().strip()
@@ -394,11 +399,11 @@ class Island(QWidget):
             self.mouse_held = platform_ui.mouse_down()
             self.outside.start(16)
         v = self.view
-        reading = self.page != "menu" and (bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error", "observing"))
+        reading = self.page != "menu" and (bool(self.page) or v.phase in ("reply", "speaking", "review", "proposal", "error", "observing", "confirmation"))
         self.readout.setVisible(reading)
         editing = not self.page and v.phase in ("idle", "reply") and v.assistant and v.ready
         self.edit.setVisible(editing)
-        self.primary.setVisible(editing or (not self.page and v.phase in ("speaking", "thinking", "review", "proposal", "observing")))
+        self.primary.setVisible(editing or (not self.page and v.phase in ("speaking", "thinking", "review", "proposal", "observing", "confirmation")))
         self.more.configure("back" if self.page else "more", "Back" if self.page else "Glide menu")
         self.refresh_button()
         if reading:
@@ -419,6 +424,17 @@ class Island(QWidget):
                         text += " Aim first. This uses your current cursor position."
             if self.readout.toPlainText() != text:
                 self.readout.setPlainText(text)
+
+    def toggle_mouse(self):
+        permission = self.link.allow_mouse
+        if permission.is_set():
+            permission.clear()
+        else:
+            permission.set()
+        item = self.items[3]
+        item.key = "On" if permission.is_set() else "Off"
+        item.setAccessibleName(f"{item.text()} {item.key}")
+        item.update()
 
     def toggle_history(self):
         self.page = "" if self.page == "activity" else "activity"
@@ -585,6 +601,10 @@ class Island(QWidget):
         v = self.link.view
         old = self.view
         self.view = v
+        if v.phase == "confirmation" and old.identity != v.identity:
+            self.page = ""
+            if self.collapsed:
+                self.toggle()
         now = monotonic()
         self.t = now * .86
         self.link.ui_pulse = (now, self.collapsed, v.phase)
@@ -764,7 +784,7 @@ class Island(QWidget):
         tint = {"paused": "#f0ca85", "lost": "#ff9f90"}.get(v.status, LIVE)
         titles = {"menu": "Glide menu", "keys": "Keyboard shortcuts", "activity": "Recent activity", "reply": "Glide",
                   "review": "Share with Groq?", "speaking": "Speaking", "proposal": "Review action",
-                  "observing": "Notepad · Local only", "error": "Session stopped"}
+                  "confirmation": "Confirm action", "observing": "Notepad · Local only", "error": "Session stopped"}
         if v.mic_state == "interrupt":
             titles["speaking"] = "Speaking · Say Glide stop"
         title = titles.get(self.page or phase, "Glide")
@@ -801,9 +821,9 @@ class Island(QWidget):
         if self.page == "menu":
             p.setBrush(rgba("#071018", 65))
             p.setPen(QPen(rgba("#ffffff", 44), 1))
-            p.drawRoundedRect(QRectF(22, 68, W-44, 183), 23, 23)
-            p.drawRoundedRect(QRectF(22, 257, W-44, 64), 22, 22)
-            for y in (130, 187):
+            p.drawRoundedRect(QRectF(22, 68, W-44, 198), 23, 23)
+            p.drawRoundedRect(QRectF(22, 270, W-44, 52), 22, 22)
+            for y in (118, 167, 216):
                 p.drawLine(82, y, W-46, y)
         if self.page or phase == "error":
             return
@@ -828,10 +848,10 @@ class Island(QWidget):
         p.drawRoundedRect(QRectF(20, 255, W-40, 64), 32, 32)
         if phase in ("listening", "starting"):
             waveform(p, W/2-24, 287, self.t, self.energy, phase)
-        elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal", "observing"):
+        elif not (v.ready and v.assistant) or phase in ("thinking", "speaking", "review", "proposal", "observing", "confirmation"):
             instruction = {"review": "Y to share with Groq · X cancel",
                            "proposal": "Y to confirm", "thinking": "X to cancel",
-                           "observing": "X to stop reading", "speaking": "X to stop speech"}.get(phase, "Say “hand mode” or “head mode”")
+                           "confirmation": "Say confirm or cancel", "observing": "X to stop reading", "speaking": "X to stop speech"}.get(phase, "Say “hand mode” or “head mode”")
             label(p, instruction, 43, 287, 253, 14, INK)
             if phase in ("review", "proposal"):
                 seconds = max(0, int(v.expiry/1000-monotonic()+1))

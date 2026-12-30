@@ -13,7 +13,7 @@ from .audio.capture import AudioCapture, AudioCaptureConfig
 from .audio.utterance_manager import UtteranceConfig, UtteranceManager
 from .audio.vad import SileroVadDetector
 from .languages import NAME
-from .interruption import recognize
+from .interruption import recognize, emergency_stop
 from .live import LivePreview
 from .handsfree import QuietGate, TurnFilter, retry_candidate
 from .commands import COMMANDS, CommandFilter, Decision
@@ -179,7 +179,8 @@ def _listen_once(args, stop, events, recovering=False):
                 if final and log and getattr(log, "full", False) is True:
                     log.emit("asr_final", utterance_id=turn, text=result.transcript_raw,
                              address_match=not strict or bool(NAME.match(result.transcript_raw.strip())))
-                if strict and not NAME.match(result.transcript_raw.strip()):
+                if (strict and not NAME.match(result.transcript_raw.strip()) and not emergency_stop(result.transcript_raw)
+                        and not (source == "interrupt" and result.transcript_raw.lower().strip(" .!?") == "confirm")):
                     return None
                 return result
 
@@ -497,6 +498,9 @@ def _listen_once(args, stop, events, recovering=False):
                     preview.reset()
                     # Capture the beginning of a fast follow-up even while the
                     # previous final decodes. Never build a queue of actions.
+                    if "ambient" in pending and restricted and not stopped and "interrupt" not in pending:
+                        pending["interrupt"] = pool.submit(transcribe_turn, utterance, generation, restricted, spoken)
+                        continue
                     if stopped or "ambient" in pending:
                         if log:
                             log.emit("decode_skipped", utterance_id=utterance.utterance_id,

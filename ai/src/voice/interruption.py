@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import re
 
-from .languages import canonical
+from .languages import NAME, canonical
 from .vocabulary import correct
 from .questions import FOLLOW, ordinary_question
 
@@ -11,6 +11,14 @@ CLEAR = {"cancel all", "stop everything"}
 REDIRECT = re.compile(r"(?:(?:hey )?glide )?(?:please )?(?:open|launch) "
                       r"(calculator|notepad|chrome|edge|firefox|file explorer|vs code)")
 STOP = re.compile(r"(?:(?:hey )?glide )?(?:(?:actually|please) )?(?:stop(?: talking| speaking| that| now| it| this| stop(?: stop)?)?|cancel(?: that| this| it| the task)?|abort|wait|never mind|nevermind)")
+
+
+def emergency_stop(raw):
+    raw = NAME.sub("", raw.strip())
+    text = " ".join(raw.casefold().replace(",", " ").split()).rstrip(".!?")
+    return bool(re.fullmatch(r"(?:(?:ok|okay|hey) )?(?:glide )?(?:please )?(?:stop|cancel)", text))
+
+
 PREFIX = re.compile(r"^(?:(?:hey )?glide|wait|actually|hold on) +")
 ACTION = re.compile(r"\b(?:open|play|start|stop|click|run|confirm|approve|cancel|search|launch|close|press|type|scroll|save|switch|yes|ignore|instead of)\b")
 
@@ -30,6 +38,7 @@ class Interruption:
     clear: bool = False
     proceed: bool = False
     clarification: bool = False
+    confirm: int = 0
 
 
 def correction(raw):
@@ -85,10 +94,12 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
         return None
     raw = canonical(result.transcript_raw) if live else result.transcript_raw
     text = " ".join(raw.lower().replace(",", " ").split()).rstrip(".!?")
+    if live and emergency_stop(result.transcript_raw) and (target[0] == "autonomous"
+            or not echo(result.transcript_raw, spoken)):
+        return Interruption(target, start, end)
     if live and target[0] == "autonomous":
         # Preserve correction cues for the native agenda. Do not run the Python planner's
         # command vocabulary, negation filters or goal rewriting over an active task.
-        from .languages import NAME
         phrase = result.transcript_raw.strip()
         named = NAME.match(phrase)
         body = phrase[named.end():] if named else phrase
@@ -97,6 +108,10 @@ def recognize(result, start, end, target, spoken, *, live=False, head=False):
             return None
         if command in CLEAR or STOP.fullmatch(command) and command != "wait":
             return Interruption(target, start, end)
+        if command == "confirm":
+            if len(target) > 3 and target[3]:
+                return Interruption(target, start, end, confirm=target[3])
+            return None
         if command in RESUME:
             return Interruption(target, start, end, proceed=True)
         if command in {"pause", "pause task", "pause the task", "hold on", "wait"}:

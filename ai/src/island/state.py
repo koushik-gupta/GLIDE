@@ -35,7 +35,9 @@ def snapshot(dialogue, control, ready, level, event):
     if not control.armed:
         status = "voice only" if getattr(control, "assistant_active", False) is True else "paused"
     phase, detail = "idle", ""
-    if dialogue.proposal:
+    if getattr(getattr(dialogue, "desktop_session", None), "confirmation", None):
+        phase, detail = "confirmation", dialogue.desktop_session.progress
+    elif dialogue.proposal:
         phase, detail = "proposal", dialogue.proposal
     elif dialogue.draft:
         phase, detail = "review", dialogue.draft
@@ -71,6 +73,7 @@ class Link:
         self.view = View()
         self.ui_pulse = None
         self.stop = Event()
+        self.allow_mouse = Event()
         self.done = Event()
         self.actions = Queue(maxsize=4)
         self.error = ""

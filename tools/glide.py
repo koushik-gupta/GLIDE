@@ -26,7 +26,7 @@ from glide_assistant import routing, route
 from agent_runner import Runner
 from glide_assistant import settings, AssistantError
 from voice.intent import resolve, Reply
-from voice.interruption import CLEAR, RESUME
+from voice.interruption import CLEAR, RESUME, emergency_stop
 from voice import languages, streaming
 from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
 from desktop_audio import Media, Speaker
@@ -86,6 +86,8 @@ class Dialogue:
         self.hands_free = False
         self.timing = self.warmup = None
         self.autonomous_seconds = 0
+        self.allow_mouse = Event()
+        self.last_native_error = None
         self.desktop_session = self.native_idle = None
         self.ambient_ready = False
         self.runner = runner
@@ -231,6 +233,11 @@ class Dialogue:
             return False
         final = getattr(turn, "final_ms", 0)
         self.record_input(turn.text, "hands_free", TurnTiming(turn.start, final) if final else None)
+        if self.autonomous_seconds and emergency_stop(turn.text):
+            self.interrupt()
+            control.release()
+            self.text = "Stopped."
+            return True
         if self.autonomous_seconds:
             self.session = session
             self.review(turn.text, control, media)
@@ -320,11 +327,11 @@ class Dialogue:
 
     def interruption_target(self, control):
         session = self._session(control)
-        if (self.mic_paused or not self.barge_in or not self.hands_free or not session or not control.assistant_active
+        if (self.mic_paused or (not self.barge_in and not self.desktop_session) or not self.hands_free or not session or not control.assistant_active
                 or self.voice_offline or self.waiting or (self.draft and not self.task_stack) or self.stopping.is_set()):
             return None
         if self.desktop_session and session == self.session:
-            return ("autonomous", self.desktop_session, session)
+            return ("autonomous", self.desktop_session, session, self.desktop_session.confirmation)
         # Keep a restricted target across the gap between planning and dispatch.
         # Approval still requires a key, even when a transcript arrives late.
         if self.agent and session == self.session and (self.task or self.agent_result is not None):
@@ -375,6 +382,9 @@ class Dialogue:
         kind = action.target[0]
         request = kind in ("request", "stream")
         current = self.interruption_target(control)
+        if kind == "autonomous" and current and action.target[:3] == current[:3] and not action.confirm:
+            # A stop spoken across a prompt transition still belongs to this worker.
+            current = action.target
         same_request = (request and current and current[0] in ("request", "stream")
                         and action.target[1:] == current[1:])
         # A final transcript can straddle verification and the next model call.
@@ -400,10 +410,13 @@ class Dialogue:
         if kind == "autonomous" and action.target == current and self.desktop_session:
             task = self.desktop_session
             if self.log:
-                command = ("pause" if action.pause else "resume" if action.proceed
+                command = ("confirm" if action.confirm else "pause" if action.pause else "resume" if action.proceed
                            else action.correction or "stop")
                 self.log.conversation("user", command, source="interrupt", turn_id=task.turn_id)
-            if action.pause:
+            if action.confirm:
+                task.steer(confirm=action.confirm)
+                self.text = "Confirmed."
+            elif action.pause:
                 task.steer(paused=True)
                 self.text = "Paused. Say resume to observe the screen again."
             elif action.proceed:
@@ -1189,6 +1202,22 @@ class Dialogue:
             self.record_reply("native")
             return
 
+        # Report the actual failure for diagnostic follow-ups in this session.
+        words = set(goal.casefold().replace("?", "").replace(",", "").split())
+        diagnostic = (words.intersection({"why", "what", "explain", "how"})
+                      and words.intersection({"error", "failure", "fail", "failed", "blocked", "limiting",
+                                              "limited", "wrong", "couldn't", "can't", "cannot"}))
+        if ("why" in words and "requests" in words and self.last_native_error
+                and "rate limit" in self.last_native_error[1].casefold()):
+            diagnostic = True
+        if (diagnostic and self.last_native_error and self.last_native_error[0] == session
+                and clock() - self.last_native_error[2] < 120_000):
+            self.text = self.last_native_error[1]
+            self.record_reply("native")
+            if self.speaker:
+                self.speaker.say(self.text)
+            return
+
         def authorized():
             if (not self._authorized(control, session) or self.mic_paused or self.voice_offline
                     or not control.assistant_active or not control.client.connected):
@@ -1206,7 +1235,7 @@ class Dialogue:
                 previous = None
         self.desktop_session = DesktopSession(goal, self.limit, self.autonomous_seconds, authorized,
                                               lambda: control.client.release_all(timeout=.35), previous,
-                                              log=self.log, turn_id=self.timing.turn_id if self.timing else None)
+                                              allow_mouse=self.allow_mouse.is_set(), log=self.log, turn_id=self.timing.turn_id if self.timing else None)
         self.expiry = clock() + self.autonomous_seconds * 1000
         self.text = self.desktop_session.progress
         self.future = self.pool.submit(self.desktop_session.run)
@@ -1449,7 +1478,7 @@ class Dialogue:
         now = clock()
         if self.desktop_session:
             task = self.desktop_session
-            if (key in (88, 120) or now >= self.expiry or not self._authorized(control, self.session)
+            if ((task.allow_mouse and not self.allow_mouse.is_set()) or key in (88, 120) or now >= self.expiry or not self._authorized(control, self.session)
                     or self.mic_paused or self.voice_offline or not control.assistant_active
                     or not control.client.connected):
                 self.interrupt()
@@ -1459,6 +1488,8 @@ class Dialogue:
                     self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
             elif self.future.done():
                 self.text = self.future.result()
+                if not task.success:
+                    self.last_native_error = (self.session, self.text, now)
                 if self.log:
                     self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
                 if task.reuse_until:
@@ -1760,6 +1791,8 @@ def run(args, link=None):
                             stopping=link.stop if link else stop)
         if args.assistant:
             dialogue.autonomous_seconds = args.autonomous_timeout
+            if link:
+                dialogue.allow_mouse = link.allow_mouse
             dialogue.limit = routing().steps
         dialogue.provider = provider
         dialogue.log = log

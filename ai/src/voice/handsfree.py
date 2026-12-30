@@ -166,10 +166,11 @@ class TurnFilter:
         if autonomous:
             # Preserve the entire instruction, including negated constraints.
             raw = result.transcript_raw.strip()
+            from .interruption import emergency_stop
             prefix = NAME.match(raw)
             # Reuse the existing addressee check only during a live reply window.
             # Its normalized output must never replace the user's actual instructions.
-            if second is not None or (not prefix and not (followup and addressed(raw, True))):
+            if second is not None or (not prefix and not emergency_stop(raw) and not (followup and addressed(raw, True))):
                 self.reason = "not_addressed"
                 return None
             if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:

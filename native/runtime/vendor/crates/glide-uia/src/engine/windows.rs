@@ -1129,9 +1129,7 @@ fn collect_browser_tab_elements_from_root(
                                 .trim()
                                 .to_string()
                         };
-                        if tname.is_empty() || tname.eq_ignore_ascii_case("New Tab") {
-                            continue;
-                        }
+                        // Untitled and newly opened tabs still count for close safety.
                         let is_selected =
                             get_cached_bool(&item, UIA_SelectionItemIsSelectedPropertyId);
                         let has_finite_rect = unsafe {
@@ -1156,7 +1154,8 @@ fn collect_browser_tab_elements_from_root(
 
             // Chrome / Edge / Brave / Firefox / Opera / Vivaldi TabItem controls
             if ct == UIA_TabItemControlTypeId.0 {
-                if !trimmed_name.is_empty() && !trimmed_name.eq_ignore_ascii_case("New Tab") {
+                // Never omit a real tab from the count used to authorize window close.
+                {
                     let is_selected =
                         get_cached_bool(&child, UIA_SelectionItemIsSelectedPropertyId);
                     let has_finite_rect = unsafe {

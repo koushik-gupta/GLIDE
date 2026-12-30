@@ -44,6 +44,7 @@ pub struct WarmByokClient {
     /// Models that refused a request, and when to ask them again.
     resting: std::sync::Mutex<HashMap<String, Instant>>,
     /// Why another model took the last turn.
+    usage: std::sync::Mutex<Option<(u64, u64)>>,
     handover: std::sync::Mutex<Option<String>>,
     gemini_patience: Duration,
 }
@@ -114,9 +115,14 @@ impl WarmByokClient {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             cancel_notify: Arc::new(Notify::new()),
             resting: Default::default(),
+            usage: Default::default(),
             handover: Default::default(),
             gemini_patience: GEMINI_PATIENCE,
         }
+    }
+
+    pub fn take_usage(&self) -> Option<(u64, u64)> {
+        self.usage.lock().unwrap().take()
     }
 
     pub fn take_handover(&self) -> Option<String> {
@@ -185,6 +191,7 @@ impl WarmByokClient {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         let started = Instant::now();
+        self.take_usage();
         let (history, session_id) = {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(kind.clone()).or_default();
@@ -230,10 +237,13 @@ impl WarmByokClient {
         if !raw_text.trim().is_empty() {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(kind.clone()).or_default();
+            // Keep task, verification and recovery notes, never replay a stale UI tree.
+            let prior = req.prompt.rsplit_once("\nCURRENT SCREEN UIA DOM:\n")
+                .map_or(req.prompt.as_str(), |(context, _)| context);
             let compact_user = if req.images.is_empty() {
-                req.prompt.clone()
+                prior.to_owned()
             } else {
-                format!("[{} screenshot(s) attached]\n{}", req.images.len(), req.prompt)
+                format!("[{} screenshot(s) attached]\n{}", req.images.len(), prior)
             };
             entry.turns.push((compact_user, raw_text.clone()));
             if entry.turns.len() > MAX_BYOK_HISTORY_TURNS {
@@ -263,11 +273,22 @@ impl WarmByokClient {
         let id = format!("{}|{}", byok.openai_base_url, req.model);
         let resting = self.resting.lock().unwrap()
             .get(&id).is_some_and(|until| *until > Instant::now());
+        let mut retried = false;
         let mut current = req;
         let mut next;
         let resp = loop {
             if !resting || alternate.is_none() {
                 let resp = self.openai_request(byok, current, history, session_id)?.send().await?;
+                // A rejected HTTP request has emitted no deltas. Never restart an SSE stream.
+                // The enclosing task deadline and cancellation select remain live during sleep.
+                if resp.status().as_u16() == 429 && !retried {
+                    if let Some(wait) = retry_after(&resp).filter(|s| *s <= 15) {
+                        retried = true;
+                        drop(resp);
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        continue;
+                    }
+                }
                 if resp.status().as_u16() != 429 || alternate.is_none() {
                     break resp;
                 }
@@ -298,7 +319,7 @@ impl WarmByokClient {
             }
         }
         let resp = ensure_success(resp, byok.openai_api_key.trim()).await?;
-        read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
+        read_sse_or_json(resp, SseVendor::OpenAi, delta_tx, Some(&self.usage)).await
     }
 
     fn openai_request(
@@ -352,6 +373,9 @@ impl WarmByokClient {
             "messages": messages,
             "stream": true
         });
+        if matches!(byok.endpoint_label, Some("OpenAI" | "Groq")) {
+            body["stream_options"] = json!({"include_usage":true});
+        }
         if is_openai_reasoning_model(&req.model) {
             body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
             if req.effort == ReasoningEffort::None {
@@ -450,7 +474,7 @@ impl WarmByokClient {
             .await?;
         let resp = ensure_success(resp, key).await?;
 
-        read_sse_or_json(resp, SseVendor::Anthropic, delta_tx).await
+        read_sse_or_json(resp, SseVendor::Anthropic, delta_tx, None).await
     }
 
     async fn send_gemini(
@@ -548,7 +572,7 @@ impl WarmByokClient {
         let answer = async {
             // reqwest errors include the URL, so the key must not be part of it.
             let resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
-            read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx)).await
+            read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx), None).await
         };
         let silence = tokio::time::sleep(patience.unwrap_or_default());
         tokio::pin!(answer, silence);
@@ -700,7 +724,15 @@ async fn read_sse_or_json(
     mut resp: reqwest::Response,
     vendor: SseVendor,
     delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
+    usage: Option<&std::sync::Mutex<Option<(u64, u64)>>>,
 ) -> Result<(String, String)> {
+    let record = |event: &Value| {
+        let Some(slot) = usage else { return };
+        let counts = event.get("usage").filter(|u| u.is_object()).unwrap_or(&event["x_groq"]["usage"]);
+        if let (Some(input), Some(output)) = (counts["prompt_tokens"].as_u64(), counts["completion_tokens"].as_u64()) {
+            *slot.lock().unwrap() = Some((input, output));
+        }
+    };
     let is_sse = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -709,6 +741,7 @@ async fn read_sse_or_json(
 
     if !is_sse {
         let body: Value = resp.json().await?;
+        record(&body);
         let text = extract_non_stream_text(&body, vendor);
         return Ok((text, String::new()));
     }
@@ -732,6 +765,7 @@ async fn read_sse_or_json(
             let Ok(evt) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            record(&evt);
             consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
         }
     }
@@ -741,6 +775,7 @@ async fn read_sse_or_json(
     if let Some(data) = tail.trim().strip_prefix("data:").map(str::trim) {
         if !data.is_empty() && data != "[DONE]" {
             if let Ok(evt) = serde_json::from_str::<Value>(data) {
+                record(&evt);
                 consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
             }
         }
@@ -1203,6 +1238,42 @@ mod tests {
         assert!(reqs[1].contains("First turn"));
         assert!(reqs[1].contains("step1"));
         assert!(reqs[1].contains("Second turn"));
+    }
+
+    #[tokio::test]
+    async fn short_reset_retries_only_the_rejected_turn_and_omits_old_screen() {
+        let limited = ("429 Too Many Requests\r\nRetry-After: 0", "application/json", "{}".into());
+        let ok = ("200 OK", "application/json", r#"{"choices":[{"message":{"content":"Ready"}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#.into());
+        let (base, server) = spawn_http_status(vec![ok.clone(), limited, ok]).await;
+        let cfg = ByokConfig { openai_api_key: "mock".into(), openai_base_url: base, ..Default::default() };
+        let client = WarmByokClient::new();
+        let mut req = gemini_turn("model", true);
+        req.prompt = "Opened file\nCURRENT SCREEN UIA DOM:\nexpired-tree".into();
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        req.new_session = false;
+        req.prompt = "Current UI".into();
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        let sent = server.await.unwrap();
+        assert_eq!(client.take_usage(), Some((12,3)));
+        assert_eq!(sent[1], sent[2]);
+        assert!(sent[2].contains("Opened file") && !sent[2].contains("expired-tree"));
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_short_rate_limit_wait() {
+        let limited = ("429 Too Many Requests\r\nRetry-After: 12", "application/json", "{}".into());
+        let (base, server) = spawn_http_status(vec![limited]).await;
+        let cfg = ByokConfig { openai_api_key: "mock".into(), openai_base_url: base, ..Default::default() };
+        let client = WarmByokClient::new();
+        let req = gemini_turn("model", true);
+        let turn = client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None);
+        tokio::pin!(turn);
+        tokio::select! {
+            _ = server => client.cancel_inflight(),
+            _ = &mut turn => panic!("returned before the user could stop"),
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(1), turn).await.unwrap()
+            .unwrap_err().to_string().contains("cancelled"));
     }
 
     #[tokio::test]

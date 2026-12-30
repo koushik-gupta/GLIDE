@@ -16,32 +16,38 @@ use serde_json::Value;
 #[derive(Clone)]
 pub(crate) struct VoiceRequest {
     pub reply_only: bool,
+    pub close_attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    destinations: Vec<String>,
     draft: bool,
     send: bool,
-    hub: glide_core::SteeringHub,
+    pub(crate) hub: glide_core::SteeringHub,
     generation: u64,
 }
 
 impl VoiceRequest {
     pub fn new(goal: &str, reply_only: bool, hub: glide_core::SteeringHub, generation: u64) -> Self {
-        let lower = goal.to_lowercase().replace('’', "'").replace("chat gpt", "chatgpt");
+        let lower = goal.to_lowercase().replace('’', "'");
         let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'')
             .filter(|s| !s.is_empty()).collect();
         let mut request = words.as_slice();
         if let ["can" | "could" | "would", "you", rest @ ..] = request { request = rest; }
         if let ["please", rest @ ..] = request { request = rest; }
-        let destination = request.windows(2).any(|pair| matches!(pair,
-            ["in" | "into" | "on" | "to", "chatgpt"]));
+        let destinations: Vec<String> = request.iter().enumerate()
+            .filter(|(_, w)| matches!(**w, "in" | "into" | "on" | "to"))
+            .map(|(i, _)| request[i+1..].iter().take_while(|w| !matches!(**w,
+                "and" | "then" | "but" | "in" | "into" | "on" | "to" | "don't" | "without"))
+                .copied().collect::<String>())
+            .filter(|s| !s.is_empty()).collect();
         let negated = request.iter().any(|w| matches!(*w,
             "don't" | "dont" | "not" | "never" | "without" | "avoid" | "unless" | "if"));
         let direct = matches!(request, ["type" | "write" | "draft" | "paste" | "send", ..]);
         let draft_only = matches!(request, [.., "don't" | "dont", "send"] |
             [.., "don't" | "dont", "send", "it"] | [.., "do", "not", "send", "it"]);
-        let draft = !reply_only && direct && destination && (!negated || draft_only);
+        let draft = !reply_only && direct && !destinations.is_empty() && (!negated || draft_only);
         let send = draft && !negated && (request.starts_with(&["send"]) || matches!(request,
             [.., "and" | "then", "send" | "submit"] |
             [.., "and" | "then", "send" | "submit", "it"]));
-        Self { reply_only, draft, send, generation, hub }
+        Self { close_attempted: Default::default(), destinations, reply_only, draft, send, generation, hub }
     }
 
     pub fn needs_check(&self, tool: &str, args: &Value) -> anyhow::Result<bool> {
@@ -53,10 +59,15 @@ impl VoiceRequest {
         // A prompt in a chat URL can submit without a keystroke.
         for key in ["url", "fallback_url", "path"] {
             if let Some(url) = args[key].as_str() {
-                anyhow::ensure!(!url.contains('?') || !chat_url(url), "Use the visible chat editor");
+                let url = url.trim().to_ascii_lowercase();
+                if key != "path" || url.contains("://") {
+                    anyhow::ensure!(!url.contains('?') && (!url.contains(':') ||
+                        url.starts_with("http://") || url.starts_with("https://")),
+                        "Use the visible editor instead of an unverified deep link");
+                }
             }
         }
-        Ok(matches!(tool, "type_text" | "clipboard_write" | "clipboard_copy_files"
+        Ok(matches!(tool, "window_control" | "focus_window" | "type_text" | "clipboard_write" | "clipboard_copy_files"
             | "hotkey" | "press" | "press_key" | "keypress" | "key" | "hold_key"
             | "click" | "click_number" | "toggle" | "select" | "expand"
             | "drag" | "drag_drop" | "draw_strokes"))
@@ -65,72 +76,181 @@ impl VoiceRequest {
     pub fn check(&self, tool: &str, args: &Value, previous: Option<&UiSnapshot>, live: &UiSnapshot) -> anyhow::Result<()> {
         anyhow::ensure!(!self.hub.is_cancelled() && !self.hub.is_paused(), "Input interrupted");
         anyhow::ensure!(!live.is_excluded_window, "Private foreground window");
-        let chat_target = args["name"].as_str().is_some_and(chat_editor_label);
-        if !chat_target && !chatgpt(live) && !previous.is_some_and(chatgpt) { return Ok(()); }
-        anyhow::ensure!(chatgpt(live) && previous.is_some_and(|s| chatgpt(s)
-            && s.window.hwnd == live.window.hwnd && s.window.title == live.window.title),
-            "Chat target changed. Observe again.");
-        anyhow::ensure!(self.draft && self.generation == self.hub.intent_generation(),
-            "No current request to write in ChatGPT. Answer the speaker directly.");
-        let target = live.find_node(args["id"].as_str(), args["name"].as_str());
+        let target = hit(live, args);
         let focused = live.nodes.iter().find(|n| n.has_focus);
-        if args.get("id").is_some() || args.get("name").is_some() {
-            let observed = previous.and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str()));
-            anyhow::ensure!(target.zip(observed).is_some_and(|(a, b)| a.id == b.id
-                && a.role == b.role && a.name == b.name && a.rect == b.rect), "Chat target moved");
+        let editor = target.or(focused);
+        anyhow::ensure!(!editor.is_some_and(|n| n.is_protected), "Protected field");
+        let key = extract_hotkey_string(args).to_ascii_lowercase();
+        let typing = tool == "type_text" || (tool == "clipboard_write" && args["paste"] == true);
+        let keyboard = matches!(tool, "hotkey" | "press" | "press_key" | "keypress" | "key" | "hold_key");
+        if keyboard {
+            let focus = |s: &UiSnapshot| s.nodes.iter().find(|n| n.has_focus)
+                .map(|n| (n.id.clone(), n.name.clone(), n.role.clone(), n.automation_id.clone(), n.rect));
+            anyhow::ensure!(!focused.is_some_and(|n| n.is_protected) && previous.is_none_or(|s|
+                s.window.hwnd == live.window.hwnd && s.window.title == live.window.title && focus(s) == focus(live)),
+                "Keyboard target changed");
         }
-        let composer = |node: &UiNode| !node.is_protected && (chat_editor_label(&node.name)
-            || node.automation_id == "prompt-textarea"
-            || (is_text_box(node) && is_message_field(&node.name)));
-        let submits = match tool {
-            "type_text" => {
-                anyhow::ensure!(target.or(focused).is_some_and(composer), "Chat editor not verified");
-                let text = args["text"].as_str().unwrap_or_default();
-                anyhow::ensure!(!text.chars().any(char::is_control), "Use single-line chat text");
-                args["press_enter"] == true
-            }
-            "clipboard_write" if args["paste"] == true => {
-                anyhow::ensure!(focused.is_some_and(composer)
-                    && args["text"].as_str().is_some_and(|t| !t.chars().any(char::is_control)),
-                    "Chat paste target or text unclear");
+        let click = matches!(tool, "click" | "click_number" | "toggle" | "select" | "expand");
+        let sending = |n: &UiNode| !is_text_box(n) && [&n.name, &n.automation_id].iter()
+            .any(|label| label.to_lowercase().starts_with("send"));
+        let composer = |n: &UiNode| is_text_box(n) && (is_message_field(&n.name)
+            || n.name.to_lowercase().starts_with("compose")
+            || n.name.to_lowercase().starts_with("work with ")
+            || live.nodes.iter().any(sending));
+        let in_editor = editor.is_some_and(composer) || focused.is_some_and(composer);
+        let search = editor.is_some_and(|n| is_text_box(n) && n.name.to_lowercase().contains("search"));
+        let unknown = editor.is_some_and(|n| is_text_box(n) && n.name.trim().is_empty());
+        if click && previous.is_some_and(|s| s.window.hwnd != live.window.hwnd || s.window.title != live.window.title) {
+            anyhow::bail!("Control window changed");
+        }
+        let submit = click && target.is_some_and(sending);
+        let ambiguous_click = click && (target.is_none() || ["x", "point", "xy", "visual", "one_of", "number"]
+            .iter().any(|k| args.get(k).is_some()));
+        if keyboard && matches!(key.as_str(), "ctrl+w" | "ctrl+f4" | "alt+f4") {
+            return Ok(()); // separate close check and confirmation
+        }
+        if !submit && (!(typing || keyboard || ambiguous_click) || search ||
+            (!in_editor && !unknown && !typing)) { return Ok(()); }
+        if typing && !in_editor && !unknown && editor.is_none() && !live.nodes.is_empty() {
+            anyhow::bail!("No verified editor");
+        }
+        if typing && !in_editor && !unknown && editor.is_some() {
+            anyhow::ensure!(editor.is_some_and(|n| is_text_box(n) || matches!(n.role.as_str(), "doc" | "document")),
+                "Typing requires a verified editor");
+            return Ok(());
+        }
+        anyhow::ensure!(previous.is_some_and(|s| s.window.hwnd == live.window.hwnd
+            && s.window.title == live.window.title && s.browser_tabs == live.browser_tabs),
+            "Input target changed. Observe again.");
+        let matches = |destination: &str, label: &str| {
+            let lower = label.to_lowercase();
+            let tokens: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+            (0..tokens.len()).any(|i| {
+                let mut rest = destination;
+                for token in &tokens[i..] {
+                    let Some(next) = rest.strip_prefix(*token) else { return false };
+                    if next.is_empty() { return true; }
+                    rest = next;
+                }
                 false
-            }
-            "click" if args.get("x").is_none() && args.get("number").is_none()
-                && args.get("point").is_none() && args.get("visual").is_none() && args.get("xy").is_none()
-                && args.get("one_of").is_none() && args["right"] != true && args["double"] != true => {
-                let node = target.ok_or_else(|| anyhow::anyhow!("Unverified chat control"))?;
-                if composer(node) { return Ok(()); }
-                anyhow::ensure!(matches!(node.name.to_ascii_lowercase().as_str(), "send" | "send message" | "send prompt"),
-                    "Unverified chat submit button");
-                true
-            }
-            "hotkey" | "press" | "press_key" | "keypress" | "key"
-                if focused.is_some_and(composer) && matches!(extract_hotkey_string(args).to_ascii_lowercase().as_str(),
-                    "enter" | "return") => true,
-            _ => anyhow::bail!("Unverified chat action"),
+            })
         };
-        anyhow::ensure!(!submits || self.send, "Draft only. Sending to ChatGPT was not requested.");
+        anyhow::ensure!(self.draft && self.generation == self.hub.intent_generation()
+            && self.destinations.iter().all(|name| matches(name, &live.window.title)
+                || matches(name, &live.window.process_name)
+                || live.browser_tabs.iter().any(|t| t.is_selected && matches(name, &t.title))
+                || editor.is_some_and(|n| is_text_box(n) && matches(name, &n.name))),
+            "Writing to this destination was not requested");
+        if ambiguous_click { anyhow::bail!("Unverified message control"); }
+        if typing {
+            anyhow::ensure!(!args["text"].as_str().unwrap_or_default().chars().any(char::is_control),
+                "Use single-line message text");
+        }
+        if keyboard {
+            anyhow::ensure!(matches!(key.as_str(), "enter" | "return" | "ctrl+enter"), "Unverified editor shortcut");
+        }
+        anyhow::ensure!(!(submit || keyboard || args["press_enter"] == true) || self.send,
+            "Draft only. Sending was not requested.");
         Ok(())
     }
 }
 
-fn chat_url(url: &str) -> bool {
-    crate::executor::site_key_from_url(url).as_deref() == Some("chatgpt")
+/// Point-only clicks must be checked against the controls at the actual point.
+pub(crate) fn hit<'a>(s: &'a UiSnapshot, args: &Value) -> Option<&'a UiNode> {
+    s.find_node(args["id"].as_str(), args["name"].as_str()).or_else(|| {
+        let x = i32::try_from(args["x"].as_i64()?).ok()?;
+        let y = i32::try_from(args["y"].as_i64()?).ok()?;
+        s.nodes.iter().filter(|n| n.rect.contains_point(x, y)
+            && (n.is_protected || n.is_interactive() || matches!(n.role.as_str(), "btn" | "menu" | "edit")))
+            .min_by_key(|n| (!n.is_protected, n.rect.area()))
+    })
 }
 
-fn chat_editor_label(name: &str) -> bool {
-    matches!(name.trim().to_ascii_lowercase().as_str(),
-        "work with chatgpt" | "message chatgpt" | "ask chatgpt" | "ask anything")
+/// Closing one tab must leave the other tabs in the same window, in order.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CloseTarget {
+    pub hwnd: isize,
+    pub description: String,
+    remaining: Option<Vec<String>>,
 }
 
-fn chatgpt(snap: &UiSnapshot) -> bool {
-    let named = |s: &str| s.to_ascii_lowercase().replace("chat gpt", "chatgpt")
-        .split(|c: char| !c.is_alphanumeric()).any(|w| w == "chatgpt");
-    named(&snap.window.process_name) || named(&snap.window.title)
-        || snap.browser_tabs.iter().any(|t| t.is_selected && named(&t.title))
-        || snap.nodes.iter().any(|n| n.automation_id == "prompt-textarea"
-            || chat_editor_label(&n.name)
-            || (is_text_box(n) && n.value.as_deref().is_some_and(chat_url)))
+impl CloseTarget {
+    pub fn resolve(tool: &str, args: &Value, live: &UiSnapshot, label: Option<&str>) -> anyhow::Result<Option<Self>> {
+        let keys = extract_hotkey_string(args).to_lowercase().replace(' ', "").replace("control+", "ctrl+");
+        let keyboard = matches!(tool, "hotkey" | "key" | "press" | "press_key" | "keypress" | "hold_key");
+        let label = label.unwrap_or("").trim().to_lowercase();
+        let parts: Vec<_> = keys.split('+').filter(|s| !s.is_empty()).collect();
+        let tab = keyboard && matches!(parts.as_slice(), ["ctrl", "w" | "f4"]);
+        let shortcut = keyboard && ((parts.contains(&"f4") && parts.iter().any(|k|
+            matches!(*k, "alt" | "menu" | "ctrl"))) || (parts.contains(&"w") && parts.contains(&"ctrl")));
+        let window = matches!(tool, "window_control" | "focus_window")
+            && args["action"].as_str().is_some_and(|a| a.eq_ignore_ascii_case("close"));
+        let node = hit(live, args);
+        if matches!(tool, "click" | "click_number") && node.is_none() && live.browser_tabs.len() > 1 {
+            anyhow::bail!("Cannot verify a blind click in a multi-tab window");
+        }
+        let closing = |s: &str| s.to_lowercase().starts_with("close") || s.to_lowercase().split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "close" | "quit" | "exit"));
+        if !(tab || window || shortcut
+            || closing(&label)
+            || (keyboard && matches!(parts.last(), Some(&"enter" | &"return" | &"space" | &"spacebar"))
+                && live.nodes.iter().filter(|n| n.has_focus)
+                .any(|n| closing(&n.name) || closing(&n.automation_id)))
+            || node.is_some_and(|n| closing(&n.name) || closing(&n.automation_id))) {
+            return Ok(None);
+        }
+        anyhow::ensure!(args["double"] != true && args["right"] != true && tool != "hold_key",
+            "Close requires a single action");
+        let hwnd = live.window.hwnd;
+        let tabs = &live.browser_tabs;
+        anyhow::ensure!(!tabs.is_empty() || (!glide_uia::is_browser_process(&live.window.process_name)
+            && !live.nodes.iter().any(|n| n.role == "tab")), "Cannot verify the open tabs");
+        if tab && !tabs.is_empty() {
+            let selected: Vec<_> = tabs.iter().filter(|t| t.is_selected).collect();
+            anyhow::ensure!(selected.len() == 1 && !selected[0].title.is_empty()
+                && tabs.iter().filter(|t| t.title == selected[0].title).count() == 1, "Ambiguous selected tab");
+            return Ok(Some(Self { hwnd, description: format!("Close tab {}", selected[0].title),
+                remaining: Some(tabs.iter().filter(|t| !t.is_selected).map(|t| t.title.clone()).collect()) }));
+        }
+        anyhow::ensure!(tabs.len() <= 1, "Window contains other tabs. Select the requested tab and use Ctrl+W.");
+        Ok(Some(Self { hwnd, description: format!("Close window {}", live.window.title), remaining: None }))
+    }
+
+    pub fn verified(&self, present: bool, tabs: &[glide_uia::BrowserTab]) -> bool {
+        match &self.remaining {
+            None => !present,
+            Some(rest) if !present => rest.is_empty(),
+            Some(rest) => !rest.is_empty() && rest.iter().eq(tabs.iter().map(|t| &t.title)),
+        }
+    }
+}
+
+/// Additional checks for the voice executor, including ambiguous keyboard effects.
+pub(crate) fn voice_label(tool: &str, args: &Value, live: &UiSnapshot, label: Option<String>) -> Option<String> {
+    let focused = live.nodes.iter().find(|n| n.has_focus).map(|n| n.name.as_str()).unwrap_or("");
+    label.or_else(|| match tool {
+        "window_control" | "focus_window" if args["action"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("close"))
+            => Some("Close window".into()),
+        "hotkey" | "press" | "press_key" | "keypress" | "key" | "hold_key" => {
+            let keys = extract_hotkey_string(args).to_ascii_lowercase();
+            let main = keys.split('+').next_back().unwrap_or("").trim();
+            (keys.contains('+') || matches!(main, "enter" | "return" | "space" | "spacebar" | "delete" | "del" | "backspace" | "bksp" | "f5" | "f9"))
+                .then(|| format!("Press {keys} on {focused}"))
+        }
+        "type_text" | "clipboard_write" if args["press_enter"] == true ||
+            args["text"].as_str().is_some_and(|s| s.contains(['\n','\r'])) => Some(format!("Enter on {focused}")),
+        "open_app" if args.get("args").is_some() => Some(format!("Launch with arguments {}", args["app"])),
+        "click" | "click_number" | "toggle" | "select" | "expand" => {
+            let node = hit(live, args);
+            match node {
+                Some(n) if !is_text_box(n) && matches!(n.role.as_str(), "btn" | "menu" | "custom" | "img") =>
+                    Some(format!("Activate {} {}", n.name, n.automation_id)),
+                None => Some("Activate unverified control".into()),
+                _ => None
+            }
+        }
+        _ => None
+    })
 }
 
 /// Shown when the control has no readable label, so nobody can tell what the click does.
@@ -351,7 +471,8 @@ fn node_risk(node: &UiNode, allow_unlabeled: bool) -> Option<String> {
 
 /// Asks for a label that sends, buys or deletes, and for a button that has no label at all.
 fn risk(role: &str, labels: &[&str], allow_unlabeled: bool) -> Option<String> {
-    if let Some(label) = labels.iter().find(|l| is_consequential_label(l)) {
+    if let Some(label) = labels.iter().find(|l| is_consequential_label(l) ||
+        matches!(l.to_lowercase().split_whitespace().next(), Some("close" | "exit" | "run" | "submit" | "buy" | "delete"))) {
         return Some(label.trim().to_string());
     }
     // Icon fonts put their glyphs in the private use area.
@@ -495,6 +616,91 @@ mod tests {
         let editor = snap("Notepad", vec![]);
         let normal = VoiceRequest::new("Type hello in Notepad", false, hub, 1);
         assert!(normal.check("type_text", &text, Some(&editor), &editor).is_ok());
+    }
+
+    #[test]
+    fn voice_outgoing_permissions_follow_the_live_destination_not_an_app_list() {
+        let hub = glide_core::SteeringHub::new();
+        for (app, label) in [
+            ("WhatsApp", "Type a message"), ("Mail", "Message body"), ("SMS", "Text message"),
+            ("UnseenBox", "Compose"), ("New Desk", "Reply"), ("Forum", "Add a comment"),
+        ] {
+            let mut input = node("e1", "edit", label, 0);
+            input.has_focus = true;
+            let page = snap(&format!("Alice - {app}"), vec![input, node("e2", "btn", "Send", 100)]);
+            let check = |goal: &str, tool, args: Value| {
+                let request = VoiceRequest::new(goal, false, hub.clone(), 0);
+                request.check(tool, &args, Some(&page), &page).is_ok()
+            };
+            for goal in ["How are you?", "Write in another editor", "Send hello to Bob",
+                         "Send it", "Do not send", "Search for a recipe"] {
+                assert!(!check(goal, "type_text", json!({"text":"answer"})), "{app} {goal}");
+                assert!(!check(goal, "click", json!({"id":"e2"})));
+                assert!(!check(goal, "hotkey", json!({"keys":["ctrl","enter"]})));
+                assert!(!check(goal, "clipboard_write", json!({"text":"answer","paste":true})));
+            }
+            let draft = format!("Draft hello in {app}");
+            assert!(check(&draft, "type_text", json!({"text":"hello"})));
+            assert!(!check(&draft, "type_text", json!({"text":"hello","press_enter":true})));
+            assert!(!check(&draft, "click", json!({"x":120,"y":10})));
+            assert!(!check(&draft, "click", json!({"id":"e2"})));
+            assert!(!check(&draft, "hotkey", json!({"keys":"enter"})));
+            assert!(check(&format!("Send hello to Alice on {app}"), "click", json!({"id":"e2"})));
+            assert!(!check(&format!("Send hello to Bob on {app}"), "click", json!({"id":"e2"})));
+        }
+    }
+
+    #[test]
+    fn voice_unidentified_fields_and_compose_links_fail_closed() {
+        let hub = glide_core::SteeringHub::new();
+        let goal = VoiceRequest::new("Open the application", false, hub, 0);
+        let mut page = snap("Unknown", vec![node("a","edit","",0)]);
+        page.nodes[0].has_focus = true;
+        assert!(goal.check("type_text", &json!({"text":"answer"}), Some(&page), &page).is_err());
+        assert!(goal.check("press", &json!({"key":"enter"}), Some(&page), &page).is_err());
+        for url in ["mailto:alice@example.org?body=hello", "sms:123?body=hello",
+                    "https://unseen.example/compose?text=hello", "custom:send"] {
+            assert!(goal.needs_check("open_url", &json!({"url":url})).is_err());
+        }
+    }
+
+    #[test]
+    fn voice_confirms_live_effects_even_when_the_argument_is_innocent() {
+        for label in ["Close", "Close tab", "Run command", "Submit", "Send", "Buy", "Delete"] {
+            let mut page = snap("Workspace", vec![node("e1","btn",label,0)]);
+            page.nodes[0].has_focus = true;
+            assert!(ask("click", json!({"id":"e1","name":"safe"}), &page).is_some(), "{label}");
+            assert!(ask("press", json!({"key":"Enter"}), &page).is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn close_must_preserve_unrelated_tabs_and_verify_the_right_one() {
+        let mut s = snap("A", vec![node("e1","btn","Close",0)]);
+        s.browser_tabs = ["A","B"].iter().map(|t| glide_uia::BrowserTab {
+            title:t.to_string(), is_selected:*t=="A", ..Default::default() }).collect();
+        for (tool, args) in [("window_control", json!({"action":"close"})),
+            ("click", json!({"id":"e1"})), ("press", json!({"key":"alt+f4"})),
+            ("click", json!({"x":30,"y":12})),
+            ("press", json!({"keys":["shift","ctrl","w"]})), ("press", json!({"key":"menu+f4"}))] {
+            assert!(CloseTarget::resolve(tool, &args, &s, None).is_err());
+        }
+        let tab = CloseTarget::resolve("press", &json!({"key":"ctrl+w"}), &s, None).unwrap().unwrap();
+        assert!(!tab.verified(false, &[]));
+        assert!(!tab.verified(true, &s.browser_tabs));
+        assert!(!tab.verified(true, &s.browser_tabs[..1]));
+        assert!(tab.verified(true, &s.browser_tabs[1..]));
+    }
+
+    #[test]
+    fn voice_gate_covers_aliases_and_focus_changes() {
+        let mut page = snap("Workspace", vec![node("e1","btn","Run",0)]);
+        page.nodes[0].has_focus = true;
+        assert!(voice_label("press", &json!({"key":"spacebar"}), &page, None).is_some());
+        let mut other = page.clone();
+        other.nodes[0].name = "Pay".into();
+        let voice = VoiceRequest::new("Activate Run", false, glide_core::SteeringHub::new(), 0);
+        assert!(voice.check("press", &json!({"key":"enter"}), Some(&page), &other).is_err());
     }
 
     #[test]

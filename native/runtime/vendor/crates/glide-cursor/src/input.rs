@@ -137,7 +137,7 @@ impl EaseCurve {
 pub fn ensure_foreground_pointer_allowed(pointer_independent_mode: bool, action: &str) -> Result<()> {
     if pointer_independent_mode {
         return Err(anyhow!(
-            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. To allow it, turn off Keep my mouse free in Settings > Controls.",
+            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. Enable Allow mouse control in the GLIDE menu and try again.",
             action
         ));
     }
@@ -552,6 +552,7 @@ mod tests {
         assert_eq!(EaseCurve::from_str_loose("ease_in_out"), EaseCurve::EaseInOut);
 
         assert!(ensure_foreground_pointer_allowed(true, "drag").is_err());
+        assert!(ensure_foreground_pointer_allowed(true, "drag").unwrap_err().to_string().contains("Allow mouse control"));
         assert!(ensure_foreground_pointer_allowed(false, "drag").is_ok());
 
         // Registry tracking + emergency release leaves zero held inputs

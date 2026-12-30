@@ -12,17 +12,20 @@ from voice.questions import ordinary_question, small_talk
 
 
 class DesktopSession:
-    def __init__(self, goal, limit, seconds, authorized, release, previous=None, *, log=None, turn_id=None):
+    def __init__(self, goal, limit, seconds, authorized, release, previous=None, *, allow_mouse=False, log=None, turn_id=None):
+        self.allow_mouse = allow_mouse
         self.log = log if getattr(log, "full", False) is True else None
         self.turn_id = turn_id or uuid4().hex
         self.previous = previous
         self.reuse_until = 0
+        self.success = False
         self.goal, self.limit, self.seconds = goal, limit, seconds
         self.authorized, self.release = authorized, release
         self.stop, self.lock = Event(), Lock()
         self.paused = False
         self.pipe = self.proc = None
         self.pending = []
+        self.confirmation = None
         self.progress = "Starting native agent"
 
     def _record(self, event, **fields):
@@ -37,13 +40,18 @@ class DesktopSession:
         pipe.write(line)
         pipe.flush()
 
-    def steer(self, *, edit="", paused=None):
+    def steer(self, *, edit="", paused=None, confirm=None):
         with self.lock:
             if self.stop.is_set():
                 return
             if paused is not None:
                 self.paused = paused
             packet = dict(op="correct", text=edit) if edit else dict(op="pause" if paused else "resume")
+            if confirm is not None:
+                if confirm != self.confirmation or self.paused or not self.authorized():
+                    return
+                packet = dict(op="confirm", id=confirm)
+            self.confirmation = None
             self._record("native_control", **packet)
             if self.pipe is None:
                 self.pending.append(packet)
@@ -104,7 +112,7 @@ class DesktopSession:
             if self.stop.is_set() or not self.authorized():
                 return "Task stopped."
             exclude = os.getenv("GLIDE_PRIVATE", "")
-            self.scope = (cfg, hash(key), exclude, self.seconds, self.limit, bool(self.log))
+            self.scope = (cfg, hash(key), exclude, self.seconds, self.limit, bool(self.log), self.allow_mouse)
             prev, self.previous = self.previous, None
             reuse = prev is not None and prev.available() and self.scope == prev.scope
             if prev and not reuse:
@@ -130,6 +138,7 @@ class DesktopSession:
                                                 provider=cfg.provider, key=key, model=cfg.reasoning, exclude=exclude,
                                                 **({"fast_model": cfg.fast} if cfg.provider == "groq"
                                                    and cfg.fast != cfg.reasoning else {}),
+                                                **({"allow_mouse": True} if self.allow_mouse else {}),
                                                 **({"debug": True} if self.log else {})))
                 self.pipe = proc.stdin
                 for packet in self.pending:
@@ -144,6 +153,7 @@ class DesktopSession:
                     self._record("native_trace", run_id=packet.get("run_id"), trace=packet["trace"])
                     continue
                 if packet["op"] == "end":
+                    self.success = packet.get("success") is True
                     self._record("native_result", success=packet.get("success"), steps=packet.get("steps"),
                                  elapsed_ms=packet.get("ms"), summary=packet.get("full_summary", packet.get("summary")),
                                  oversize=packet.get("oversize", False),
@@ -151,13 +161,20 @@ class DesktopSession:
                     if packet.get("session") is True and packet.get("success") is True:
                         self.reuse_until = monotonic() + 110
                     return packet.get("summary") or ("Done." if packet.get("success") else "Task stopped.")
+                if packet["op"] == "confirm":
+                    with self.lock:
+                        if not self.paused and not self.stop.is_set():
+                            self.progress = "Say confirm or cancel · " + packet["prompt"]
+                            self.confirmation = packet["id"]
+                    continue
                 if packet["op"] != "status":
                     raise ValueError("Bad native event")
                 if status != packet:
                     self._record("native_status", activity=packet["activity"], step=packet["step"],
                                  paused=packet.get("paused"))
                     status = packet
-                self.progress = f"{packet['activity']} · step {packet['step']}"
+                if not self.confirmation:
+                    self.progress = f"{packet['activity']} · step {packet['step']}"
             return "Task stopped."
         except Exception as exc:
             self._record("native_error", error=type(exc).__name__)

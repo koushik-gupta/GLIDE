@@ -674,6 +674,7 @@ impl AgentHarness {
         let mut verify_passes = 0usize;
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
+        let mut dispatch_error: Option<String> = None;
         let mut final_quiet = false;
         #[cfg(target_os = "linux")]
         let mut silent = false;
@@ -837,6 +838,7 @@ impl AgentHarness {
                 break;
             }
             if let Some(change) = transition.take() {
+                dispatch_error = None;
                 bot_game = None;
                 #[cfg(target_os = "linux")]
                 { cookie_opened = false; }
@@ -1924,6 +1926,7 @@ impl AgentHarness {
                             if action.cv_checked {
                                 local_cv_checks += 1;
                             }
+                            if action.observed_effect { dispatch_error = None; }
                             if action.observed_effect && !first_effect_recorded {
                                 first_effect_recorded = true;
                                 let eff_ms = started.elapsed().as_millis() as u64;
@@ -2088,6 +2091,7 @@ impl AgentHarness {
                         }
                         Err(e) => {
                             self.live_status.write().action_flash = None;
+                            dispatch_error = Some(e.to_string());
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()).with_duration(local_started.elapsed().as_millis() as u64));
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
@@ -2836,7 +2840,7 @@ impl AgentHarness {
                                                 let mut all_ok = true;
                                                 let mut last_out = String::new();
                                                 for sa in reflex_steps {
-                                                    if sa.is_consequential && cfg.confirm_dialog_enabled {
+                                                    if sa.is_consequential && cfg.confirm_dialog_enabled && self.executor.voice.is_none() {
                                                         let approved = self.confirm_handler.as_ref().is_some_and(|h| {
                                                             h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
                                                         });
@@ -2910,7 +2914,7 @@ impl AgentHarness {
                                                 }
                                             }
                                             glide_providers::ReflexDecision::Confirm(sa) => {
-                                                let approved = !cfg.confirm_dialog_enabled
+                                                let approved = self.executor.voice.is_some() || !cfg.confirm_dialog_enabled
                                                     || self.confirm_handler.as_ref().is_some_and(|h| {
                                                         h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
                                                     });
@@ -3603,6 +3607,7 @@ impl AgentHarness {
                                     local_cv_checks += 1;
                                 }
                                 if is_mutating_desktop_tool(&exec.tool) {
+                                    if exec.observed_effect { dispatch_error = None; }
                                     verification_state = if exec.observed_effect { VerificationState::Verified }
                                         else { VerificationState::Executed };
                                     model_executed_actions += 1;
@@ -3632,6 +3637,7 @@ impl AgentHarness {
                                     last_snap = Some(s);
                                 }
                             } else if let Err(err) = streamed {
+                                dispatch_error = Some(format!("{err:#}"));
                                 #[cfg(target_os = "linux")]
                                 {
                                     early.failed = true;
@@ -3777,6 +3783,10 @@ impl AgentHarness {
                 }
                 pending_images.clear();
                 continue 'planning;
+            }
+            if let Some((input, output)) = providers.take_usage() {
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    "Token usage", format!("prompt_tokens={input} completion_tokens={output} total_tokens={}", input + output)));
             }
             if let Some(note) = providers.take_handover() {
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
@@ -5114,7 +5124,7 @@ impl AgentHarness {
                                     && crate::linux_gameplay::cookie_origin(s, cookie_opened)
                                     && crate::executor::repeat_game_target(&planned.args, s)
                             });
-                        let approval = if cfg.confirm_dialog_enabled && pinned_hwnd.is_none() {
+                        let approval = if self.executor.voice.is_none() && cfg.confirm_dialog_enabled && pinned_hwnd.is_none() {
                             self.executor.approval_label(&planned.tool, &planned.args, last_snap.as_ref())
                         } else {
                             None
@@ -5334,6 +5344,7 @@ impl AgentHarness {
                                     local_cv_checks += 1;
                                 }
                                 if is_mutating_desktop_tool(&exec.tool) {
+                                    if exec.observed_effect { dispatch_error = None; }
                                     verification_state = if exec.observed_effect { VerificationState::Verified }
                                         else { VerificationState::Executed };
                                     model_executed_actions += 1;
@@ -5651,6 +5662,7 @@ impl AgentHarness {
                                 escalation.record_stuck(strong_model);
                                 self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
+                                dispatch_error = Some(emsg.clone());
                                 self.traces.push_event(
                                     &run_id,
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg)
@@ -5695,6 +5707,16 @@ impl AgentHarness {
             final_summary = format!("Reached max steps ({}).", cfg.max_steps);
         }
 
+        if self.executor.voice.is_some() && !self.hub.is_cancelled() {
+            if let Some(error) = dispatch_error {
+                // A later model guess or provider failure cannot explain an unverified action.
+                final_summary = error;
+                final_success = false;
+            } else if verification_state == VerificationState::Blocked
+                || is_clarification_or_incomplete(&final_summary) {
+                final_success = false;
+            }
+        }
         // The action cue fades independently, even for tasks shorter than one frame.
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -7228,8 +7250,11 @@ fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_tu
 
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
-    let low = s.to_ascii_lowercase();
+    let low = s.to_ascii_lowercase().replace('’', "'");
     s.ends_with('?')
+        || low.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .any(|word| matches!(word, "unable" | "cannot" | "can't" | "couldn't" | "blocked" | "impossible" | "failed"))
+        || low.contains("could not ") || low.contains("not found")
         || missing_draw_tool(s)
         || low.starts_with("incomplete:")
         || low.contains("is incomplete")
@@ -7244,6 +7269,14 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_or_impossible_is_not_success() {
+        for summary in ["Unable to locate a control.", "The tab is not currently open; cannot close it.",
+                        "I can’t click that.", "Blocked by the pointer policy.", "The task is impossible."] {
+            assert!(super::is_clarification_or_incomplete(summary), "{summary}");
+        }
+    }
+
     #[test]
     fn readiness_and_status_are_distinct() {
         assert!(super::ready_reply(r#"{"done":"READY"}"#));
