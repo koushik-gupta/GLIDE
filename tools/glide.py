@@ -1589,7 +1589,9 @@ def run(args, link=None):
                                  "--voice-controls", *(["--hands-free"] if args.hands_free else []),
                                  "--parent-pid", str(os.getpid()),
                                  "--endpoint", endpoint],
-                                env={k: v for k, v in os.environ.items() if k.upper() not in {"GROQ_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"}})
+                                env={k: v for k, v in os.environ.items() if k.upper() not in {
+                                    "GROQ_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY",
+                                    "GLIDE_PROVIDER_KEY", "GLIDE_VISION_API_KEY"}})
         stack.callback(stop_engine, proc)
         client = InputClient(endpoint=endpoint, auto_reconnect=False, auto_recover_quarantine=False)
         stack.callback(close_session, client)
@@ -1618,6 +1620,23 @@ def run(args, link=None):
                        GLIDE_CONVERSATION_LOG="0" if getattr(args, "no_conversation_log", False) else "1",
                        GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout),
                        GLIDE_REASONING_MODEL=config.reasoning, GLIDE_FAST_MODEL=config.fast)
+            if config.provider == "groq" and key_value:
+                # Forward optional credentials only to the resident process.
+                names = ("GEMINI_API_KEY", "GLIDE_VISION_API_KEY", "GLIDE_VISION_PROVIDER", "GLIDE_VISION_MODEL")
+                vision = {}
+                try:
+                    for line in (ROOT / ".env").read_text(encoding="utf-8-sig").splitlines():
+                        name, sep, value = line.partition("=")
+                        if sep and name.strip() in names:
+                            vision[name.strip()] = value.strip().strip("\"'")
+                except FileNotFoundError:
+                    pass
+                vision.update({k: os.environ[k] for k in names if os.getenv(k)})
+                second = vision.get("GLIDE_VISION_API_KEY") or vision.get("GEMINI_API_KEY")
+                if second:
+                    env.update(GLIDE_VISION_API_KEY=second,
+                               GLIDE_VISION_PROVIDER=vision.get("GLIDE_VISION_PROVIDER") or "gemini",
+                               GLIDE_VISION_MODEL=vision.get("GLIDE_VISION_MODEL", ""))
             chord_down = muted = False
         else:
             events = Queue(maxsize=64)

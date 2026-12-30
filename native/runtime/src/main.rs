@@ -50,16 +50,22 @@ fn pack(model: SpeechModel) -> Result<PathBuf> {
 
 fn main() -> Result<()> {
     let key = std::env::var("GLIDE_PROVIDER_KEY").unwrap_or_default();
+    let vision_key = std::env::var("GLIDE_VISION_API_KEY").unwrap_or_default();
     // SAFETY: entry point, before starting Tokio or any worker threads. Never
     // propagate the provider credential to applications launched by the agent.
-    unsafe { std::env::remove_var("GLIDE_PROVIDER_KEY") };
+    unsafe {
+        std::env::remove_var("GLIDE_PROVIDER_KEY");
+        std::env::remove_var("GLIDE_VISION_API_KEY");
+        std::env::remove_var("GROQ_API_KEY");
+        std::env::remove_var("GEMINI_API_KEY");
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(start(key))
+        .block_on(start(key, vision_key))
 }
 
-async fn start(key: String) -> Result<()> {
+async fn start(key: String, vision_key: String) -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     #[cfg(windows)]
     if args.get(1).is_some_and(|x| x == "resolve") {
@@ -129,7 +135,7 @@ async fn start(key: String) -> Result<()> {
             })
             .await
         }
-        "resident" => autonomous::run(model, args.get(3).is_some_and(|x| x == "vulkan"), key).await,
+        "resident" => autonomous::run(model, args.get(3).is_some_and(|x| x == "vulkan"), key, vision_key).await,
         "check-voice" => {
             let root = pack(model)?;
             let mut engine = TranscribeEngine::load(

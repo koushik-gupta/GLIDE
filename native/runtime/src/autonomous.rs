@@ -115,7 +115,7 @@ fn prepare(event: &mut glide_core::SteerEvent, continuing: bool) -> Option<bool>
     Some(!audience::can_steer_early(&event.text, true))
 }
 
-pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> Result<()> {
+pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, vision_key: String) -> Result<()> {
     use std::env::var;
     let seconds: u64 = var("GLIDE_TIMEOUT")?.parse()?;
     ensure!((10..=300).contains(&seconds), "invalid timeout");
@@ -128,6 +128,16 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
         var("GLIDE_MAX_AGENT_STEPS")?.parse()?,
         var("GLIDE_ALLOW_MOUSE").as_deref() == Ok("1"),
     )?;
+    if cfg.byok.endpoint_label == Some("Groq") && !vision_key.trim().is_empty() {
+        ensure!(var("GLIDE_VISION_PROVIDER").unwrap_or_else(|_| "gemini".into())
+            .eq_ignore_ascii_case("gemini"), "Expected Gemini as the vision provider");
+        let model = var("GLIDE_VISION_MODEL").ok()
+            .filter(|m| !m.is_empty() && !std::path::Path::new(m).is_file())
+            .unwrap_or_else(|| "gemini-2.5-flash".into());
+        ensure!(model.starts_with("gemini-") && model.bytes().all(|c| c.is_ascii_alphanumeric()
+            || b"-._".contains(&c)), "Invalid Gemini vision model");
+        cfg.byok.vision = Some(glide_core::config::GeminiVision { key: vision_key, model });
+    }
     ensure!(cfg.voice.enabled, "Voice disabled in native settings");
     let root = super::pack(model)?;
     cfg.voice.transcribe_dll_path = root.join("transcribe.dll").to_string_lossy().into_owned();

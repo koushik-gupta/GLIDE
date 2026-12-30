@@ -269,25 +269,47 @@ impl WarmByokClient {
     ) -> Result<(String, String)> {
         // Only a rejected HTTP request is eligible. Once a stream starts, no
         // retry can replay tool calls already emitted to the agent.
-        let mut alternate = byok.fallback_model.as_deref().filter(|m| *m != req.model);
-
+        let vision = byok.vision.as_ref().filter(|_| byok.endpoint_label == Some("Groq"));
+        let gemini = vision.map(|v| ByokConfig {
+            endpoint_label: Some("Gemini"),
+            openai_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            openai_api_key: v.key.clone(),
+            ..Default::default()
+        });
+        let visual = vision.is_some() && !req.images.is_empty();
+        let fast = byok.fallback_model.as_deref().filter(|m| *m != req.model);
+        let mut routes = std::iter::once(req.model.as_str()).chain(fast)
+            .filter(|_| !visual).map(|model| (byok, model))
+            .chain(gemini.as_ref().zip(vision).map(|(api, v)| (api, v.model.as_str())))
+            .peekable();
         let mut retried = false;
-        let mut current = req;
-        let mut next;
+        let (mut api, mut model) = routes.next().expect("primary or vision endpoint");
         let resp = loop {
-            let id = format!("{}|{}", byok.openai_base_url, current.model);
+            let id = format!("{}|{}", api.openai_base_url, model);
             let remaining = self.resting.lock().unwrap().get(&id)
                 .and_then(|until| until.checked_duration_since(Instant::now()));
             if let Some(wait) = remaining {
-                if alternate.is_none() {
+                if routes.peek().is_none() {
                     let seconds = wait.as_secs_f64().ceil() as u64;
                     return Err(anyhow!("HTTP 429 Too Many Requests. Resets in {seconds}s."));
                 }
             } else {
-                let resp = self.openai_request(byok, current, history, session_id)?.send().await?;
+                let mut next;
+                let current = if model == req.model {
+                    req
+                } else {
+                    next = req.clone();
+                    next.model = model.to_owned();
+                    if !visual && text_only(&req.model) && !next.images.is_empty() {
+                        next.images.clear();
+                        next.prompt.insert_str(0, NO_SCREENSHOT);
+                    }
+                    &next
+                };
+                let resp = self.openai_request(api, current, history, session_id)?.send().await?;
                 // A rejected HTTP request has emitted no deltas. Never restart an SSE stream.
                 // The enclosing task deadline and cancellation select remain live during sleep.
-                if resp.status().as_u16() == 429 && !retried {
+                if resp.status().as_u16() == 429 && !retried && vision.is_none() {
                     if let Some(wait) = retry_after(&resp).filter(|s| *s <= 15) {
                         retried = true;
                         drop(resp);
@@ -303,23 +325,15 @@ impl WarmByokClient {
                 {
                     self.resting.lock().unwrap().insert(id, until);
                 }
-                if alternate.is_none() {
+                if routes.peek().is_none() {
                     break resp;
                 }
             }
-            let Some(model) = alternate.take() else { unreachable!() };
-            next = req.clone();
-            next.model = model.to_owned();
-            if text_only(&req.model) && !next.images.is_empty() {
-                // A fallback must never disclose an image the primary would omit.
-                next.images.clear();
-                next.prompt.insert_str(0, NO_SCREENSHOT);
-            }
-            current = &next;
+            (api, model) = routes.next().expect("checked fallback");
         };
-        if resp.status().is_success() && current.model != req.model {
+        if resp.status().is_success() && !visual && model != req.model {
             *self.handover.lock().unwrap() = Some(format!(
-                "{} rate limited. Using {}.", req.model, current.model
+                "{} rate limited. Using {}.", req.model, model
             ));
         }
         if resp.status().as_u16() == 429 {
@@ -327,7 +341,7 @@ impl WarmByokClient {
                 return Err(anyhow!("HTTP 429 Too Many Requests. Resets in {seconds}s."));
             }
         }
-        let resp = ensure_success(resp, byok.openai_api_key.trim()).await?;
+        let resp = ensure_success(resp, api.openai_api_key.trim()).await?;
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx, Some(&self.usage)).await
     }
 

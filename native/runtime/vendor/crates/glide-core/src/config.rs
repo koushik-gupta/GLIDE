@@ -600,6 +600,18 @@ fn find_handy_q8_nemotron() -> Option<String> {
     None
 }
 
+#[derive(Clone)]
+pub struct GeminiVision {
+    pub key: String,
+    pub model: String,
+}
+
+impl std::fmt::Debug for GeminiVision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GeminiVision [redacted]")
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
     #[serde(default)]
@@ -611,6 +623,8 @@ pub struct ByokConfig {
     pub endpoint_label: Option<&'static str>,
     #[serde(skip)]
     pub fallback_model: Option<String>,
+    #[serde(skip)]
+    pub vision: Option<GeminiVision>,
     #[serde(default)]
     pub anthropic_api_key: String,
     #[serde(default)]
