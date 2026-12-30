@@ -88,11 +88,19 @@ def test_guide_is_not_a_click(text):
     assert plan(addressed(text)) == Plan("uia", "guide", "settings")
 
 
-def test_project_tools_use_real_stdio_and_scope(tmp_path, monkeypatch):
-    monkeypatch.setenv("GLIDE_PROJECT", str(tmp_path))
-    (tmp_path / "README.md").write_text("Project overview")
-    (tmp_path / "login.py").touch()
-    (tmp_path / "index.ts").touch()
+@pytest.fixture
+def project_root():
+    # The default macOS temp root is under /private, which the policy must reject.
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+        yield Path(directory)
+
+
+def test_project_tools_use_real_stdio_and_scope(project_root, monkeypatch):
+    monkeypatch.setenv("GLIDE_PROJECT", str(project_root))
+    (project_root / "README.md").write_text("Project overview")
+    (project_root / "login.py").touch()
+    (project_root / "index.ts").touch()
     session = agent_mcp.Session()
     try:
         def call(name):
@@ -101,7 +109,7 @@ def test_project_tools_use_real_stdio_and_scope(tmp_path, monkeypatch):
         assert "index.ts" in call("project_files") and "login.py" not in call("project_files")
         with pytest.raises(ValueError):
             agent_mcp.validate("project_readme", {"path": ".."})
-        (tmp_path / "README.md").write_text("Password")
+        (project_root / "README.md").write_text("Password")
         with pytest.raises(ValueError):
             call("project_readme")
     finally:
