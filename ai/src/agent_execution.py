@@ -1,7 +1,6 @@
 """Bind one approved GLIDE workflow to one native task record."""
 from hashlib import sha256
 
-import glide_native
 from agent_policy import Refused
 
 
@@ -37,7 +36,7 @@ class Execution:
             raise Refused("Native task acknowledgement mismatch. Stopped.")
 
     def dispatch(self, step, valid):
-        if self.closed or not valid():
+        if self.closed or self.worker is None or not valid():
             raise Refused("Task expired.")
         if self.replacement:
             if not self.replacement(step):
@@ -45,8 +44,7 @@ class Execution:
             self.replacement = None
         elif self.steps[self.index] != step:
             raise Refused("Task step changed.")
-        if self.worker is None:
-            self.worker = glide_native.Worker("execution")
+        if self.run is None:
             reply = self.worker.call(dict(op="begin", steps=list(map(fingerprint, self.steps)),
                                           epoch=self.session[0], retries=self.retries), valid=valid)
             self.run = reply.get("run")

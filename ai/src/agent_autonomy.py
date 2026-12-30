@@ -6,7 +6,6 @@ from threading import Event, Lock
 
 import agent_dynamic
 import agent_requests
-import glide_native
 from agent_execution import fingerprint
 from agent_policy import Refused, SENSITIVE
 from agent_windows import Outcome
@@ -236,7 +235,8 @@ class Agent:
                     self.run, self.turn, self.offset = None, 0, self.verified
                 if not self.at_plan:
                     if self.worker is None:
-                        self.worker = glide_native.Worker("agent")
+                        raise Refused("No active native task.")
+                    if self.run is None:
                         event = self.exchange(goal=self.goal, limit=budget, local=self.local is not None)
                     else:
                         event = self.receipt(result)

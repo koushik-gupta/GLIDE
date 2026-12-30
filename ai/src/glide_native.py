@@ -111,10 +111,8 @@ class Desktop:
     def run(self, step, valid, binding, run_id, seq, epoch):
         from agent_windows import Outcome
         step.validate()
-        if not valid() or not binding or (not step.automatic and not isinstance(binding, tuple)):
+        if not self.worker or not valid() or not binding or (not step.automatic and not isinstance(binding, tuple)):
             raise Refused("Request cancelled or missing foreground binding.")
-        if not self.worker:
-            self.worker = Worker("desktop")
         try:
             window = self.worker.call({"op":"window"}, valid=valid).get("window")
             if not isinstance(window, list) or len(window) != 3 or not all(

@@ -1,10 +1,7 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
-mod agent;
 mod autonomous;
 #[path = "../vendor/app/confirm.rs"]
 mod confirm;
-mod desktop;
-mod execution;
 #[allow(dead_code)]
 #[path = "../vendor/installer/install.rs"]
 mod install;
@@ -94,15 +91,6 @@ async fn start(key: String) -> Result<()> {
     }
     if args.get(1).is_some_and(|x| x == "install-vision") {
         return install::download_ultra_fast_packs(|p| eprintln!("Local pack {p}%")).await;
-    }
-    if args.get(1).is_some_and(|x| x == "agent") {
-        return agent::run().await;
-    }
-    if args.get(1).is_some_and(|x| x == "execution") {
-        return execution::run();
-    }
-    if args.get(1).is_some_and(|x| x == "desktop") {
-        return desktop::run().await;
     }
     if args.get(1).is_some_and(|x| x == "check") {
         let hub = glide_core::SteeringHub::new();
