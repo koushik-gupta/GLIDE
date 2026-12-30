@@ -287,6 +287,9 @@ pub async fn run_cli_turn_with_opts(
                     if etype == "text" {
                         if let Some(txt) = evt.pointer("/part/text").and_then(|v| v.as_str()) {
                             raw_text.push_str(txt);
+                            if let Some(tx) = &delta_tx {
+                                let _ = tx.send(TurnDelta::Text(txt.to_owned()));
+                            }
                         }
                     } else if etype == "error" {
                         let emsg = evt
@@ -322,7 +325,8 @@ pub async fn run_cli_turn_with_opts(
 
     // Propagate the timeout before waiting. A stalled CLI used to keep the
     // notch running indefinitely even after the response deadline expired.
-    read_res.context("Provider took more than 45 seconds to respond")??;
+    read_res.with_context(|| format!("{} CLI timed out after {} ms ({} output bytes, {} reasoning bytes)",
+        kind.short_name(), started.elapsed().as_millis(), raw_text.len(), thoughts.len()))??;
     let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
         .await.context("Provider did not close after returning its response")??;
     anyhow::ensure!(status.success() || !raw_text.trim().is_empty(),

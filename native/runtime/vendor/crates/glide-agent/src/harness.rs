@@ -3194,17 +3194,24 @@ impl AgentHarness {
                 turn_prompt.push_str(&lazy_addendum);
                 turn_prompt.push('\n');
             }
+            // Resumed CLI sessions receive only the current user turn, not a new system prompt.
+            if paint_plan {
+                if reviewing_paint {
+                    turn_prompt.push_str(r#"
+Check the requested drawing against the screenshot. Plain outlines are complete unless color was requested. Return {"done":"brief factual result"} or one small correction. Never retrace the drawing."#);
+                } else {
+                    turn_prompt.push_str(r#"
+Return only {"steps":[{"tool":"click","args":{"name":"Pencil"}},{"tool":"draw_strokes","args":{"smooth":false,"strokes":[...]}}]}. Replace ... with polylines of integer [x,y] screen points. Center the requested subject with margins. Close each contour by repeating its first point. For a house: square walls, pitched triangular roof sharing the top edge, rectangular door on the baseline and a separate square window. No fills unless requested. No done step; verification follows."#);
+                }
+                if let Some([l, t, r, b]) = paper {
+                    turn_prompt.push_str(&format!("\nLive canvas: [{l},{t}] to [{r},{b}] screen pixels. Stay inside."));
+                }
+            }
             let mut req = TurnRequest {
                 system_prompt: if native_form {
                     crate::prompt::controls_prompt().to_string()
-                } else if reviewing_paint {
-                    crate::prompt::PAINT_REVIEW.to_string()
                 } else if paint_plan {
-                    let mut prompt = crate::prompt::PAINT_PLAN.to_string();
-                    if let Some([l, t, r, b]) = paper {
-                        prompt.push_str(&format!("\nLive canvas in screen pixels: [{l},{t}] to [{r},{b}]. Keep all outlines and fills inside. Return all closed contours together, smooth:false for straight edges."));
-                    }
-                    prompt
+                    "Plan only the requested Microsoft Paint task for the external renderer. Return one raw JSON object, no prose or CLI tools.".to_string()
                 } else {
                     let base = model_profile.build_system_prompt(crate::prompt::core_system_prompt());
                     if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
@@ -3229,8 +3236,7 @@ impl AgentHarness {
                 AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
             });
             let turn_plan_rev = exec_gate.next_plan_revision();
-            // Wait for all contours and fill targets before touching the canvas.
-            let stream_enabled = cfg.streaming_execution && !paint_plan
+            let stream_enabled = cfg.streaming_execution
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
             // Do not dispatch speculative tools for ambiguous microphone speech.
             #[cfg(target_os = "linux")]
@@ -3249,7 +3255,7 @@ impl AgentHarness {
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<glide_providers::StreamedAction>();
             // CLI providers stream `{"steps":[...]}` directly; BYOK providers support both
             // NDJSON `{"seq":1,"op":...}` and `{"thought":...,"steps":[...]}` via `StreamingActionParser::new()`.
-            let steps_first = matches!(
+            let steps_first = paint_plan || matches!(
                 cfg.provider,
                 glide_core::ProviderKind::Codex
                     | glide_core::ProviderKind::Claude
@@ -3266,12 +3272,14 @@ impl AgentHarness {
             let snap_for_spec = last_snap.clone();
             let cursor_for_spec = self.executor.cursor.clone();
             let spec_glide_ms = if cfg.realtime_mode { 0 } else { cfg.cursor_glide_ms.min(120) };
-            let allow_thought_nav = cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none();
+            let allow_thought_nav = !paint_plan && cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none();
             let thought_nav_dedup: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
             let thought_nav_dedup_bg = Arc::clone(&thought_nav_dedup);
             let no_think_expected = turn_effort == glide_core::ReasoningEffort::None;
             let step_for_stream = step;
-            let stream_watcher = tokio::spawn(async move {
+            let received = Arc::new(parking_lot::Mutex::new((0usize, 0usize)));
+            let progress_bytes = Arc::clone(&received);
+            let mut stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
                 let mut answer = String::new();
                 let mut parser = if steps_first { StreamingActionParser::steps_first() } else { StreamingActionParser::new() };
@@ -3282,6 +3290,13 @@ impl AgentHarness {
                 let mut first_out = false;
                 let mut first_cmd = false;
                 while let Some(d) = delta_rx.recv().await {
+                    {
+                        let mut bytes = progress_bytes.lock();
+                        match &d {
+                            TurnDelta::Text(t) => bytes.0 += t.len(),
+                            TurnDelta::Thought(t) => bytes.1 += t.len(),
+                        }
+                    }
                     if status_arc.read().activity == Activity::StartingCli {
                         status_arc.write().activity = Activity::Thinking;
                     }
@@ -3485,6 +3500,43 @@ impl AgentHarness {
                             && !self.hub.is_paused() && steer_rx.is_empty();
                         #[cfg(not(target_os = "linux"))]
                         let game_direction = false;
+                        // Only stream the exact Pencil selector and a complete, bounded outline.
+                        // Keep fills, ungrounded geometry and review edits on the full-plan path.
+                        let paint_step = if paint_plan {
+                            if verify_passes > 0 || !turn_started_final || self.hub.is_paused()
+                                || plan_revised || !steer_rx.is_empty() || s_act.seq != streamed_in_turn as u64 + 1 {
+                                stream_order_held = true;
+                                continue;
+                            }
+                            let Some(snap) = last_snap.as_ref() else { continue };
+                            let Some([l,t,r,b]) = paper else { continue };
+                            let args = &s_act.step.args;
+                            let valid = match (s_act.seq, s_act.step.tool.as_str()) {
+                                (1, "click") => args == &serde_json::json!({"name":"Pencil"})
+                                    && snap.find_node(None, Some("Pencil")).is_some_and(|n|
+                                        n.is_enabled && !n.is_protected && n.name.eq_ignore_ascii_case("Pencil")),
+                                (2, "draw_strokes") => args["smooth"] == false
+                                    && crate::executor::parse_draw_strokes_args(args).is_ok_and(|lines|
+                                        !lines.is_empty() && lines.iter().all(|line|
+                                            line.len() >= 4 && line.first() == line.last()
+                                            && line.iter().all(|&(x,y)| x > l && x < r && y > t && y < b))),
+                                _ => false,
+                            };
+                            if !valid || snap.window.hwnd == 0 || snap.window.hwnd != stream_guard.pinned_hwnd()
+                                || !snap.window.process_name.eq_ignore_ascii_case("mspaint.exe") {
+                                stream_order_held = true;
+                                continue;
+                            }
+                            let Ok(Ok(live)) = tokio::time::timeout(Duration::from_millis(150),
+                                self.executor.uia.foreground_window_info()).await else { continue };
+                            if self.hub.is_paused() || !steer_rx.is_empty()
+                                || live.hwnd != snap.window.hwnd || live.rect != snap.window.rect
+                                || !live.process_name.eq_ignore_ascii_case("mspaint.exe") {
+                                stream_order_held = true;
+                                continue;
+                            }
+                            true
+                        } else { false };
                         if s_act.is_consequential
                             || streamed_in_turn >= MAX_STREAMED_CHAIN
                             || crate::plan_guard::blocks_click_for_highlight_goal(
@@ -3493,7 +3545,7 @@ impl AgentHarness {
                                 last_snap.as_ref(),
                             )
                             .is_some()
-                            || !game_direction && !crate::plan_guard::is_safe_early_stream_action(
+                            || !game_direction && !paint_step && !crate::plan_guard::is_safe_early_stream_action(
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
@@ -3678,6 +3730,9 @@ impl AgentHarness {
                                         AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
                                     });
                                 }
+                                if paint_step && exec.tool == "draw_strokes" {
+                                    needs_visual_verify = verify_passes < MAX_VISUAL_VERIFY_PASSES;
+                                }
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
                                 if let Some(s) = exec.new_snapshot {
@@ -3720,6 +3775,11 @@ impl AgentHarness {
                             &model_label,
                             &net,
                         );
+                        if paint_plan {
+                            let (output, thinking) = *received.lock();
+                            eprintln!("Paint planning: {} ms, {output} output bytes, {thinking} reasoning bytes",
+                                provider_started.elapsed().as_millis());
+                        }
                         let mut status = self.live_status.write();
                         status.network_badge = net.notch_badge();
                         status.network_prompt = net.user_prompt();
@@ -3829,6 +3889,11 @@ impl AgentHarness {
                     }
                 }
             };
+            let provider_ms = provider_started.elapsed().as_millis();
+            // Drain queued deltas on error without waiting indefinitely on a stale CLI sender.
+            if matches!(&turn_res, Some(Err(_))) && !cfg.provider.is_byok() {
+                let _ = tokio::time::timeout(Duration::from_millis(100), &mut stream_watcher).await;
+            }
             stream_watcher.abort();
             // IPC may invalidate a turn while the model is running or paused. Discard
             // the reply and drain the original voice events before another dispatch.
@@ -3907,6 +3972,13 @@ impl AgentHarness {
                         cfg.provider_label(),
                         &net,
                     );
+                    let msg = if !cfg.provider.is_byok() && (error.to_ascii_lowercase().contains("timed out")
+                        || error.to_ascii_lowercase().contains("timeout")) {
+                        let (output, thinking) = *received.lock();
+                        let timing = format!("{} timed out after {provider_ms} ms ({output} output bytes, {thinking} reasoning bytes).", cfg.provider_label());
+                        eprintln!("{timing}");
+                        timing
+                    } else { msg };
                     if matches!(
                         diag,
                         FailureDiagnosis::QuotaExceeded

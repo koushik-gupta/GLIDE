@@ -539,7 +539,10 @@ impl WarmAcpClient {
                     let mut guard = self.standby_session.lock().await;
                     if guard
                         .as_ref()
-                        .is_some_and(|st| st.model == req.model && st.effort == inferred && st.system_prompt == req.system_prompt)
+                        .is_some_and(|st| st.model == req.model && st.effort == inferred
+                            // OpenCode receives instructions with the first prompt, never session/new.
+                            && (st.system_prompt == req.system_prompt ||
+                                (matches!(self.kind, ProviderKind::OpenCode) && !self.supports_sys_prompt_append)))
                     {
                         guard.take().map(|st| st.session_id)
                     } else {
@@ -642,6 +645,11 @@ impl WarmAcpClient {
                         thoughts,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     });
+                }
+                Err(err) if err.to_string().contains("timed out") => {
+                    eprintln!("{} ACP timeout: {} ms, {} output bytes, {} reasoning bytes, new_session={need_new}",
+                        self.kind.short_name(), started.elapsed().as_millis(), text.len(), thoughts.len());
+                    return Err(err);
                 }
                 Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {
                     tracing::warn!(
