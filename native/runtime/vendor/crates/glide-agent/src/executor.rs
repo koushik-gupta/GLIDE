@@ -28,7 +28,7 @@ pub(crate) use repeat_game::{game_window as cookie_window, repeat_game_requested
 
 #[derive(Debug, Clone)]
 pub struct ExecutedImageMeta {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) progress_frame: Option<glide_cursor::LumaFrame>,
     pub width: u32,
     pub height: u32,
@@ -53,7 +53,7 @@ pub struct ExecutedAction {
     pub observed_effect: bool,
     pub cv_checked: bool,
     /// Multi-frame visual transition on one window, distinct from a moving animation.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) settled_visual_change: bool,
     pub uia_full_snapshots: usize,
     pub image_meta: Option<ExecutedImageMeta>,
@@ -329,7 +329,7 @@ impl ToolExecutor {
         let mut aborted_by_user = false;
         let mut cv_checked = false;
         let mut cv_saw_change = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut settled_visual_change = false;
         let mut uia_full_snapshots = 0usize;
         let mut dom_watch_hit = false;
@@ -378,7 +378,8 @@ impl ToolExecutor {
                 || std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()));
         let cv_baseline = if observe_after && !native_workspace_check && !frame_follows_keys
             && !has_dom_watch_args
-            && matches!(
+            && ((cfg!(windows) && matches!(tool, "draw_strokes" | "drag" | "drag_drop" | "type_text"))
+                || matches!(
                 tool,
                 "click"
                     | "select"
@@ -393,7 +394,7 @@ impl ToolExecutor {
                     | "window_control"
                     | "focus_window"
                     | "wait"
-            ) {
+            )) {
             let t0 = Instant::now();
             let frame = capture_cv_region((window != 0).then_some(window), cv_region).ok();
             if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
@@ -2096,7 +2097,7 @@ impl ToolExecutor {
                 if attach {
                     let b64_len = shot.base64_data.len() as u64;
                     image_meta = Some(ExecutedImageMeta {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(windows, target_os = "linux"))]
                         progress_frame: shot.progress_frame,
                         width: shot.img_width,
                         height: shot.img_height,
@@ -2633,7 +2634,7 @@ impl ToolExecutor {
                 let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let b64_len = shot.base64_data.len() as u64;
                 image_meta = Some(ExecutedImageMeta {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(windows, target_os = "linux"))]
                     progress_frame: shot.progress_frame,
                     width: shot.img_width,
                     height: shot.img_height,
@@ -2800,7 +2801,7 @@ impl ToolExecutor {
             if let Some(ref rep) = cv_report {
                 cv_checked = true;
                 cv_saw_change = rep.changed;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     // A slow single-frame capture can be marked settled by the time cap.
                     settled_visual_change = rep.changed && rep.settled
@@ -3008,7 +3009,7 @@ impl ToolExecutor {
             observation_ms,
             observed_effect,
             cv_checked,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             settled_visual_change,
             uia_full_snapshots,
             image_meta,

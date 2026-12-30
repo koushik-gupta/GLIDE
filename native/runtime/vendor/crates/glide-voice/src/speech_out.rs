@@ -67,7 +67,9 @@ impl SpeechFeedbackGuard {
             VoiceFeedbackMode::Conversational => clean.chars().take(280).collect::<String>(),
         };
         g.speaking = true;
-        g.last_spoken_text = spoken.clone();
+        // The Windows host speaks the supplied reply, including text past the
+        // preview limit. Match fragments throughout playback, including its tail.
+        g.last_spoken_text = if cfg!(windows) { clean.to_owned() } else { spoken.clone() };
         // Hold a short 350ms post-playback echo tail so room reverb never self-triggers commands
         g.echo_suppress_until = Some(
             Instant::now() + Duration::from_millis(estimated_duration_ms.clamp(200, 12_000) + 350),
@@ -110,12 +112,14 @@ impl SpeechFeedbackGuard {
         if !active_window || g.last_spoken_text.is_empty() {
             return false;
         }
-        let h = heard.trim().to_ascii_lowercase();
-        let s = g.last_spoken_text.trim().to_ascii_lowercase();
-        if h.len() < 4 {
+        let words = |text: &str| text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+        let h = words(heard);
+        let s = words(&g.last_spoken_text);
+        if h.len() < 4 || s.is_empty() {
             return false;
         }
-        s.contains(&h) || h.contains(&s)
+        s.contains(&h) || (h.contains(&s) && !crate::audience::addressed(heard))
     }
 }
 
@@ -136,6 +140,8 @@ mod tests {
         );
         assert!(guard.is_speaking());
         assert!(guard.is_likely_self_echo("opened youtube", false));
+        assert!(guard.is_likely_self_echo("Opened, YouTube!", false));
+        assert!(!guard.is_likely_self_echo("Glide, opened YouTube and found Popular, now go back", false));
         // Stop is NEVER suppressed as self-echo!
         assert!(!guard.is_likely_self_echo("stop", true));
 

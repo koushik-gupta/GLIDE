@@ -118,7 +118,7 @@ pub struct SnippetResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotResult {
     /// Ephemeral, unannotated pixels for comparing successive input batches.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     #[serde(skip)]
     pub progress_frame: Option<crate::LumaFrame>,
     pub mime_type: String,
@@ -133,7 +133,7 @@ pub struct ScreenshotResult {
     pub size_bytes: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn progress_frame(
     bgra: &[u8], width: u32, height: u32, hwnd: Option<isize>, bounds: (i32, i32, i32, i32),
 ) -> crate::LumaFrame {
@@ -351,7 +351,7 @@ pub fn capture_screenshot_with_som(
 
     Ok((
         ScreenshotResult {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             progress_frame: Some(progress_frame(&bgra, out_w, out_h, target_hwnd, (left, top, width, height))),
             mime_type: "image/jpeg".to_string(),
             base64_data,

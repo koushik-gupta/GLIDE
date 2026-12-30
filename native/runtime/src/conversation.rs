@@ -101,7 +101,7 @@ impl Conversation {
             let mut pending = VecDeque::new();
             let mut turn = None;
             let mut checking = None;
-            let mut accepted = 0;
+            let mut accepted: u64 = 0;
             while let Ok((ms, event)) = rx.recv() {
                 let mut pcm = None;
                 let mut ack = None;

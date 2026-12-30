@@ -879,13 +879,12 @@ fn run_continuous_listening(
                     #[cfg(target_os = "linux")]
                     let previous = std::mem::take(&mut last_partial);
                     last_partial = trimmed.to_string();
-                    #[cfg(not(target_os = "linux"))]
-                    { ui.write().partial_transcript = last_partial.clone(); }
-
                     let confirming = confirm_intercept.load(Ordering::Relaxed);
                     let stop = !confirming && is_immediate_stop(&last_partial);
-                    let blocked = confirming || stop || speech_guard.is_likely_self_echo(&last_partial, false)
-                        || speech_epoch != hub.cancel_epoch();
+                    let echo = speech_guard.is_likely_self_echo(&last_partial, stop);
+                    #[cfg(not(target_os = "linux"))]
+                    if !echo { ui.write().partial_transcript = last_partial.clone(); }
+                    let blocked = confirming || stop || echo || speech_epoch != hub.cancel_epoch();
                     #[cfg(target_os = "linux")]
                     let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
                         blocked: blocked || speaker_verifier.requires_verification(),
@@ -904,7 +903,7 @@ fn run_continuous_listening(
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
                     if confirming {
-                        *confirm_transcript.write() = last_partial.clone();
+                        if !echo { *confirm_transcript.write() = last_partial.clone(); }
                     } else if stop {
                         if !cfg!(target_os = "linux") || speech_epoch == hub.cancel_epoch() {
                             #[cfg(target_os = "linux")]
@@ -1067,7 +1066,7 @@ fn run_continuous_listening(
                     }
                 };
                 if confirm_intercept.load(Ordering::Relaxed) {
-                    if !chosen_raw.is_empty() {
+                    if !chosen_raw.is_empty() && !speech_guard.is_likely_self_echo(&chosen_raw, is_cancel_command(&chosen_raw)) {
                         observe("confirmation");
                         *confirm_transcript.write() = chosen_raw.clone();
                         let mut st = ui.write();
@@ -1094,14 +1093,8 @@ fn run_continuous_listening(
                     let chosen = corr.corrected;
                     #[cfg(not(target_os = "linux"))]
                     {
-                        tracing::info!(
-                            "Voice utterance finalized: {:?} (speaker={:?}, echo={})",
-                            chosen,
-                            spk,
-                            echo
-                        );
                         let mut st = ui.write();
-                        st.last_heard = chosen.clone();
+                        if !echo { st.last_heard = chosen.clone(); }
                         st.partial_transcript.clear();
                     }
                     if is_stop {

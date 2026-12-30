@@ -457,50 +457,36 @@ pub struct TranscribeEngine {
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
 
-// The transcription ABI has no allocation cap. Only attempt offload when
-// Windows reports space for the weights, scratch buffers and a vision reserve.
+// transcribe.h 0.6.0, TRANSCRIBE_ABI_DEVICE_INFO. Device indices belong
+// to the loaded ggml registry, not to DXGI's unrelated adapter ordering.
 #[cfg(windows)]
-fn vulkan_headroom(model: &Path) -> bool {
-    use windows::{core::Interface, Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-        DXGI_QUERY_VIDEO_MEMORY_INFO,
-    }};
-    let Ok(file) = model.metadata() else { return false };
-    let required = file.len().saturating_mul(2).saturating_add(3 * 1024 * 1024 * 1024);
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
-        for index in 0..16 {
-            let Ok(adapter) = factory.EnumAdapters1(index) else { break };
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if (desc.DedicatedVideoMemory as u64) < required { continue; }
-            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else { continue };
-            let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory).is_ok()
-                && memory.Budget.saturating_sub(memory.CurrentUsage) >= required {
-                return true;
-            }
-        }
-    }
-    false
+#[repr(C)]
+struct DeviceInfo {
+    struct_size: u64,
+    name: *const c_char,
+    description: *const c_char,
+    kind: *const c_char,
+    device_id: *const c_char,
+    memory_total: u64,
+    memory_free: u64,
+    device_type: c_int,
+    device_uuid: *const c_char,
 }
 
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &glide_core::VoiceConfig) -> Result<Self> {
         let model = Path::new(&cfg.stt_model_path);
         let load = |gpu| Self::load(Path::new(&cfg.transcribe_dll_path), model, cfg.n_threads, gpu);
-        #[cfg(windows)]
-        let gpu = cfg.use_vulkan && vulkan_headroom(model);
-        #[cfg(not(windows))]
-        let gpu = cfg.use_vulkan;
-        let mut engine = if gpu {
-            load(true).or_else(|_| {
-                eprintln!("Vulkan STT initialization failed. Retrying on CPU.");
-                load(false)
-            })?
+        let (mut engine, status) = if cfg.use_vulkan {
+            match load(true) {
+                Ok(engine) => (engine, "Vulkan".to_owned()),
+                Err(e) => (load(false)?, format!("CPU (Vulkan unavailable: {e})")),
+            }
         } else {
-            if cfg.use_vulkan { eprintln!("Insufficient or unknown video memory budget. Using CPU STT."); }
-            load(false)?
+            (load(false)?, "CPU (--rust-vulkan not requested)".to_owned())
         };
+        static STARTUP: std::sync::Once = std::sync::Once::new();
+        STARTUP.call_once(|| eprintln!("STT backend: {status}"));
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
         engine.romanian_speech = cfg.romanian_speech;
         Ok(engine)
@@ -594,6 +580,34 @@ impl TranscribeEngine {
                 TRANSCRIBE_BACKEND_CPU
             };
 
+            #[cfg(windows)]
+            let binding = if use_vulkan {
+                verify_struct_size(fn_abi_size, "transcribe_device_info", 13, std::mem::size_of::<DeviceInfo>())?;
+                let count = *lib.get::<unsafe extern "C" fn() -> c_int>(b"transcribe_device_count\0")?;
+                let get = *lib.get::<unsafe extern "C" fn(c_int) -> *mut c_void>(b"transcribe_device_get\0")?;
+                let init = *lib.get::<unsafe extern "C" fn(*mut DeviceInfo)>(b"transcribe_device_info_init\0")?;
+                let info = *lib.get::<unsafe extern "C" fn(*mut c_void, *mut DeviceInfo) -> c_int>(b"transcribe_device_get_info\0")?;
+                let model = *lib.get::<unsafe extern "C" fn(*const c_void) -> *const c_void>(b"transcribe_get_model\0")?;
+                let device = *lib.get::<unsafe extern "C" fn(*const c_void) -> *mut c_void>(b"transcribe_model_device\0")?;
+                let mut best = 0;
+                for index in 0..count() {
+                    let handle = get(index);
+                    let mut desc = std::mem::zeroed::<DeviceInfo>();
+                    init(&mut desc);
+                    if handle.is_null() || info(handle, &mut desc) != TRANSCRIBE_OK
+                        || desc.device_type != 1 || desc.kind.is_null()
+                        || CStr::from_ptr(desc.kind).to_bytes() != b"vulkan" { continue; }
+                    if desc.memory_free > best {
+                        best = desc.memory_free;
+                        load_params.device = handle;
+                    }
+                }
+                anyhow::ensure!(!load_params.device.is_null(), "no discrete Vulkan device with reported free memory");
+                let required = model_path.metadata()?.len().saturating_mul(2).saturating_add(3_u64 << 30);
+                anyhow::ensure!(best >= required, "insufficient free video memory for speech and vision");
+                Some((model, device))
+            } else { None };
+
             let mut sess_params = std::mem::zeroed::<TranscribeSessionParams>();
             fn_sess_init(&mut sess_params);
             sess_params.n_threads = n_threads.clamp(1, 16);
@@ -611,6 +625,13 @@ impl TranscribeEngine {
                 ));
             }
 
+            #[cfg(windows)]
+            if let Some((model, device)) = binding {
+                if device(model(session)) != load_params.device {
+                    fn_close(session);
+                    return Err(anyhow!("speech model did not bind to the selected Vulkan device"));
+                }
+            }
             let (model_family, model_label) = detect_model_family_and_label(model_path);
 
             Ok(Self {

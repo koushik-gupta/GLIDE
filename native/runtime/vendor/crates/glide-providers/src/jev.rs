@@ -62,7 +62,7 @@ fn request(text: &str) -> Value {
     })
 }
 
-fn confident_choice<'a>(answer: &'a Value, labels: &[&str]) -> Option<&'a str> {
+pub fn confident_choice<'a>(answer: &'a Value, labels: &[&str]) -> Option<&'a str> {
     let choice = answer["choice"].as_str()?;
     let probabilities = answer["probabilities"].as_object()?;
     if answer["type"] != "choice"
