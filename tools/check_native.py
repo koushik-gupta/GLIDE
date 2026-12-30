@@ -1,5 +1,6 @@
 """Run local Windows worker checks without a model request or desktop action."""
 import argparse
+import subprocess
 from pathlib import Path
 import sys
 from time import monotonic
@@ -11,18 +12,7 @@ from glide_native import EXE, Worker, voice_installed
 
 
 def check_agent():
-    import json
-    from glide_native import spawn
-    proc = spawn("autonomous")
-    try:
-        out, _ = proc.communicate(b'{"op":"check"}\n', timeout=15)
-        if proc.returncode or [json.loads(line) for line in out.splitlines()] != [
-                {"ready": 2}, {"stopped": True}]:
-            raise RuntimeError("Unexpected native steering result")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+    subprocess.run([EXE, "check"], check=True, timeout=15)
 
 
 def check_desktop():
@@ -38,31 +28,13 @@ def check_desktop():
 
 
 def check_voice(model, vulkan):
-    import numpy as np
-    from voice.recognition.glide_native_stt import RustSpeech
     if not voice_installed(model):
         raise RuntimeError("Install the voice pack with python tools/build_native.py --install-voice " + model)
-    decoder = RustSpeech(model, vulkan)
-    try:
-        for turn in range(2):
-            decoder.transcribe(np.zeros(8192, dtype="<f4"), 512, turn=turn, final=False)
-            decoder.transcribe(np.zeros(16384, dtype="<f4"), 1024, turn=turn)
-            decoder.reset()
-    finally:
-        decoder.close()
+    subprocess.run([EXE, "check-voice", model, "vulkan" if vulkan else "cpu"], check=True, timeout=120)
 
 
 def check_mic():
-    from voice.audio.glide_native_mic import RustCapture
-    mic = RustCapture(start_stream=False)
-    try:
-        for _ in range(2):
-            if not mic.set_software_mute(False) or not mic.start() or mic.pop_frame(4) is None:
-                raise RuntimeError("No microphone packet")
-            if not mic.set_software_mute(True) or mic.stream_active or mic.pop_frame(0) is not None:
-                raise RuntimeError("Capture did not stop cleanly")
-    finally:
-        mic.stop()
+    subprocess.run([EXE, "check-mic"], check=True, timeout=20)
 
 
 def main():

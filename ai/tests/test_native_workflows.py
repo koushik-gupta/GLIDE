@@ -1,5 +1,4 @@
 """GLIDE's native boundaries, independent of physical devices and API credentials."""
-from io import BytesIO
 import sys
 from time import monotonic
 import os
@@ -8,7 +7,6 @@ from threading import Condition
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 
 import agent_browser
@@ -20,30 +18,7 @@ import glide_assistant as gateway
 from agent_policy import Plan, plan
 from agent_runner import Runner
 from agent_windows import Outcome
-from voice.audio import glide_native_mic
 from voice.handsfree import addressed
-
-
-def test_real_capture_path_mute_and_reopen(monkeypatch):
-    # Use the same 512-sample binary packet boundaries as the native worker.
-    samples = np.linspace(-1, 1, 512, dtype="<f4")
-    def spawn(name):
-        assert name == "microphone"
-        return Mock(stdin=BytesIO(), stdout=BytesIO(samples.tobytes() + b"short"))
-    monkeypatch.setattr(glide_native_mic, "spawn", spawn)
-    capture = glide_native_mic.RustCapture(start_stream=False)
-    try:
-        assert capture.start()
-        np.testing.assert_array_equal(capture.pop_frame(1).samples, samples)
-        old = capture._stream
-        old.thread.join(1)
-        assert not capture.check_callback_health()[0]
-        assert capture.set_software_mute(True)
-        assert capture.pop_frame(0) is None and old.proc.stdout.closed
-        assert capture.set_software_mute(False) and capture.start()
-        assert capture._stream is not old and capture.pop_frame(1).frame_index == 2
-    finally:
-        capture.stop()
 
 
 @pytest.mark.parametrize("provider", ["ollama", "lmstudio", "gemini", "openai"])
@@ -199,17 +174,3 @@ def test_reviewed_provider_cannot_change_mid_session(monkeypatch, tmp_path):
         with pytest.raises(gateway.AssistantError, match="Restart"):
             pool.submit(gateway.ask, "hello").result()
     factory.assert_not_called()
-
-
-def test_muting_drops_native_partial(monkeypatch):
-    from voice.recognition import glide_native_stt
-    worker = Mock()
-    worker.call.side_effect = [{"id":1, "final":False, "text":"old"},
-                               {"cleared":True}, {"id":2, "final":True, "text":"new"}]
-    monkeypatch.setattr(glide_native_stt, "Worker", lambda *args: worker)
-    speech = glide_native_stt.RustSpeech("cohere")
-    speech.transcribe(np.zeros(1600), 100, turn="a", final=False)
-    speech.reset()
-    speech.transcribe(np.zeros(800), 50, turn="a")
-    assert worker.call.call_args_list[1].args[0] == {"reset":True}
-    assert worker.call.call_args.args[0]["samples"] == 800

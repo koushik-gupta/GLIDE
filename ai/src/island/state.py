@@ -35,9 +35,7 @@ def snapshot(dialogue, control, ready, level, event):
     if not control.armed:
         status = "voice only" if getattr(control, "assistant_active", False) is True else "paused"
     phase, detail = "idle", ""
-    if getattr(getattr(dialogue, "desktop_session", None), "confirmation", None):
-        phase, detail = "confirmation", dialogue.desktop_session.progress
-    elif dialogue.proposal:
+    if dialogue.proposal:
         phase, detail = "proposal", dialogue.proposal
     elif dialogue.draft:
         phase, detail = "review", dialogue.draft

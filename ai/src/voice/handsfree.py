@@ -155,7 +155,7 @@ class TurnFilter:
         self.last_end = -1
         self.reason = ""
 
-    def accept(self, result, start, end, followup=False, *, second=None, head=False, paused=False, autonomous=False):
+    def accept(self, result, start, end, followup=False, *, second=None, head=False, paused=False):
         self.reason = "duration_or_overlap"
         m = result.metrics
         # A short "hi" may span only three 32 ms blocks. Never lower the
@@ -163,25 +163,7 @@ class TurnFilter:
         if start < self.last_end or not 96 <= end-start <= self.max_duration:
             return None
         self.last_end = end
-        if autonomous:
-            # Preserve the entire instruction, including negated constraints.
-            raw = result.transcript_raw.strip()
-            from .interruption import emergency_stop
-            prefix = NAME.match(raw)
-            # Reuse the existing addressee check only during a live reply window.
-            # Its normalized output must never replace the user's actual instructions.
-            if second is not None or (not prefix and not emergency_stop(raw) and not (followup and addressed(raw, True))):
-                self.reason = "not_addressed"
-                return None
-            if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
-                self.reason = "late"
-                return None
-            if not getattr(result, "native", False) and not (
-                    -.72 <= m.avg_logprob <= 0 and 0 <= m.no_speech_prob < .4):
-                self.reason = "confidence"
-                return None
-            text = raw[prefix.end():].strip() if prefix else raw
-        elif getattr(result, "native", False):
+        if getattr(result, "native", False):
             if not 0 <= result.t_stt_complete_monotonic_ms-end <= 2200:
                 self.reason = "late"
                 return None
@@ -202,7 +184,7 @@ class TurnFilter:
             return None
         else:
             text = addressed(result.transcript_raw, followup, head=head)
-        if paused and second is None and not autonomous:
+        if paused and second is None:
             from .interruption import CLEAR, RESUME
             phrase = re.sub(r"^(?:hey )?glide[, ]+", "", canonical(result.transcript_raw).casefold())
             if phrase in RESUME | CLEAR | {"stop"}:
@@ -210,7 +192,7 @@ class TurnFilter:
         if not text or (end-start < 128 and not small_talk(text)):
             self.reason = "not_addressed" if not text else "too_short"
             return None
-        command = "" if autonomous else interpret(text)
+        command = interpret(text)
         # Native finals lack probability scores. Pointer input additionally needs an
         # armed head session and an unmoved onset anchor on the camera thread.
         native = getattr(result, "native", False)

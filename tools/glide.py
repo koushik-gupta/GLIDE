@@ -32,7 +32,7 @@ from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, 
 from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
-from island.state import snapshot
+from island.state import View
 from tracker import FrameStatus, HybridTracker, TrackerFrame
 from unified_control import UnifiedControl
 from voice.preview import listen
@@ -85,10 +85,6 @@ class Dialogue:
         self.voice_offline = False
         self.hands_free = False
         self.timing = self.warmup = None
-        self.autonomous_seconds = 0
-        self.allow_mouse = Event()
-        self.last_native_error = None
-        self.desktop_session = self.native_idle = None
         self.ambient_ready = False
         self.runner = runner
         self.cloud = cloud
@@ -189,7 +185,7 @@ class Dialogue:
     def prepare_launch(self, start, raw, control, now):
         phrase = launch_phrase(raw)
         # Warm OS metadata only. Never cache a path, grant, or plan for execution.
-        if (self.autonomous_seconds or not self.live_voice or not self.hands_free or not self.ambient_ready
+        if (not self.live_voice or not self.hands_free or not self.ambient_ready
                 or self.voice_offline or self.mic_paused or not control.assistant_active
                 or not self._session(control) or self.stopping.is_set() or self.review_questions
                 or self.agent or self.running or self.task or self.future or self.waiting
@@ -233,15 +229,6 @@ class Dialogue:
             return False
         final = getattr(turn, "final_ms", 0)
         self.record_input(turn.text, "hands_free", TurnTiming(turn.start, final) if final else None)
-        if self.autonomous_seconds and emergency_stop(turn.text):
-            self.interrupt()
-            control.release()
-            self.text = "Stopped."
-            return True
-        if self.autonomous_seconds:
-            self.session = session
-            self.review(turn.text, control, media)
-            return True
         if self.task_stack and turn.text.casefold() in RESUME | CLEAR | {"stop"}:
             self.session = session
             self.review(turn.text, control, media)
@@ -274,14 +261,6 @@ class Dialogue:
         return False
 
     def refresh_followup(self, args, control, now):
-        # Native follow-ups belong only to the successful, still-live worker.
-        if self.autonomous_seconds and (
-                not self.native_idle or self.native_idle[0] != self._session(control)
-                or not self.native_idle[1].available() or not control.assistant_active
-                or self.mic_paused or self.voice_offline or not control.client.connected):
-            args.follow_until = 0
-            self.follow_session = None
-            return
         # Start the conversation window when the user can actually respond.
         if not self.follow_session:
             return
@@ -327,11 +306,9 @@ class Dialogue:
 
     def interruption_target(self, control):
         session = self._session(control)
-        if (self.mic_paused or (not self.barge_in and not self.desktop_session) or not self.hands_free or not session or not control.assistant_active
+        if (self.mic_paused or not self.barge_in or not self.hands_free or not session or not control.assistant_active
                 or self.voice_offline or self.waiting or (self.draft and not self.task_stack) or self.stopping.is_set()):
             return None
-        if self.desktop_session and session == self.session:
-            return ("autonomous", self.desktop_session, session, self.desktop_session.confirmation)
         # Keep a restricted target across the gap between planning and dispatch.
         # Approval still requires a key, even when a transcript arrives late.
         if self.agent and session == self.session and (self.task or self.agent_result is not None):
@@ -382,9 +359,6 @@ class Dialogue:
         kind = action.target[0]
         request = kind in ("request", "stream")
         current = self.interruption_target(control)
-        if kind == "autonomous" and current and action.target[:3] == current[:3] and not action.confirm:
-            # A stop spoken across a prompt transition still belongs to this worker.
-            current = action.target
         same_request = (request and current and current[0] in ("request", "stream")
                         and action.target[1:] == current[1:])
         # A final transcript can straddle verification and the next model call.
@@ -407,36 +381,6 @@ class Dialogue:
                 or not 0 <= now-action.end <= (3200 if self.live_voice and not action.local else 2200)):
             return False
         self.cut_reply = None
-        if kind == "autonomous" and action.target == current and self.desktop_session:
-            task = self.desktop_session
-            if self.log:
-                command = ("confirm" if action.confirm else "pause" if action.pause else "resume" if action.proceed
-                           else action.correction or "stop")
-                self.log.conversation("user", command, source="interrupt", turn_id=task.turn_id)
-            if action.confirm:
-                task.steer(confirm=action.confirm)
-                self.text = "Confirmed."
-            elif action.pause:
-                task.steer(paused=True)
-                self.text = "Paused. Say resume to observe the screen again."
-            elif action.proceed:
-                task.steer(paused=False)
-                self.text = "Resumed."
-            elif action.correction:
-                task.steer(edit=action.correction)
-                self.text = "Updating the goal."
-            else:
-                self.interrupt()
-                control.release()
-                self.text = "Autonomous task stopped."
-            if self.log:
-                self.log.conversation("assistant", self.text, source="interrupt", turn_id=task.turn_id)
-            return True
-        if self.autonomous_seconds:
-            # A final spoken response has no live agent. Never route its interruption
-            # to a legacy planner or pointer shortcut.
-            self.interrupt()
-            return True
         if action.clear:
             self.task_stack.clear()
             self.interrupt()
@@ -609,12 +553,6 @@ class Dialogue:
             self.future.cancel()
 
     def interrupt(self):
-        if self.native_idle:
-            self.native_idle[1].close_idle()
-            self.native_idle = None
-        if self.desktop_session:
-            self.desktop_session.cancel()
-            self.desktop_session = None
         self.discard_launch()
         self.timing = None
         self.repairing = self.repair_prompt = False
@@ -1193,57 +1131,8 @@ class Dialogue:
         if total > 1:
             self.activity = f"{self.index+1}/{total} · {self.activity}"
 
-    def _desktop_task(self, goal, control):
-        from agent_autonomous import DesktopSession
-        session = self.session
-        if (not goal.strip() or not goal.isprintable() or len(goal) > 4000 or not control
-                or not self._authorized(control, session) or self.future):
-            self.text = "Autonomous request unavailable."
-            self.record_reply("native")
-            return
-
-        # Report the actual failure for diagnostic follow-ups in this session.
-        words = set(goal.casefold().replace("?", "").replace(",", "").split())
-        diagnostic = (words.intersection({"why", "what", "explain", "how"})
-                      and words.intersection({"error", "failure", "fail", "failed", "blocked", "limiting",
-                                              "limited", "wrong", "couldn't", "can't", "cannot"}))
-        if ("why" in words and "requests" in words and self.last_native_error
-                and "rate limit" in self.last_native_error[1].casefold()):
-            diagnostic = True
-        if (diagnostic and self.last_native_error and self.last_native_error[0] == session
-                and clock() - self.last_native_error[2] < 120_000):
-            self.text = self.last_native_error[1]
-            self.record_reply("native")
-            if self.speaker:
-                self.speaker.say(self.text)
-            return
-
-        def authorized():
-            if (not self._authorized(control, session) or self.mic_paused or self.voice_offline
-                    or not control.assistant_active or not control.client.connected):
-                return False
-            info = control.hand.health()
-            return (info["bridge_epoch"] == session[0] and
-                    (info["bridge_active"] or info.get("assistant_active") is True))
-
-        previous = None
-        if self.native_idle:
-            prior_session, previous = self.native_idle
-            self.native_idle = None
-            if prior_session != session:
-                previous.close_idle()
-                previous = None
-        self.desktop_session = DesktopSession(goal, self.limit, self.autonomous_seconds, authorized,
-                                              lambda: control.client.release_all(timeout=.35), previous,
-                                              allow_mouse=self.allow_mouse.is_set(), log=self.log, turn_id=self.timing.turn_id if self.timing else None)
-        self.expiry = clock() + self.autonomous_seconds * 1000
-        self.text = self.desktop_session.progress
-        self.future = self.pool.submit(self.desktop_session.run)
-
     def review(self, text, control=None, media=None):
         self.waiting = False
-        if self.autonomous_seconds:
-            return self._desktop_task(text, control)
         # Wake-word dictation uses the same whole-phrase local commands.
         # Never turn a transcription into an unreviewed click or drag.
         self.planning = False
@@ -1476,40 +1365,6 @@ class Dialogue:
 
     def update(self, key, control=None, media=None):
         now = clock()
-        if self.desktop_session:
-            task = self.desktop_session
-            if ((task.allow_mouse and not self.allow_mouse.is_set()) or key in (88, 120) or now >= self.expiry or not self._authorized(control, self.session)
-                    or self.mic_paused or self.voice_offline or not control.assistant_active
-                    or not control.client.connected):
-                self.interrupt()
-                control.release()
-                self.text = "Autonomous task stopped."
-                if self.log:
-                    self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
-            elif self.future.done():
-                self.text = self.future.result()
-                if not task.success:
-                    self.last_native_error = (self.session, self.text, now)
-                if self.log:
-                    self.log.conversation("assistant", self.text, source="native", turn_id=task.turn_id)
-                if task.reuse_until:
-                    self.native_idle = (self.session, task)
-                    self.follow_session = self.session
-                self.session = self.future = self.desktop_session = None
-                self.activity = ""
-                if self.speaker:
-                    self.speaker.say(self.text)
-            else:
-                self.activity = self.text = ("Paused · say resume or stop" if task.paused else task.progress)
-            return
-        if self.autonomous_seconds:
-            if self.native_idle and (self.native_idle[0] != self._session(control) or self.mic_paused
-                                     or self.voice_offline or not control.client.connected or key in (88, 120)):
-                self.native_idle[1].close_idle()
-                self.native_idle = None
-            if self.waiting and (key in (88, 120) or now >= self.capture_deadline):
-                self.interrupt()
-            return
         if self.timing and (self.draft or self.proposal) and key in (89, 121, 88, 120):
             self.timing.decision(now)
         if self.saved_answer and (self.saved_answer[0] != self._session(control) or now >= self.saved_answer[1]):
@@ -1726,34 +1581,13 @@ def run(args, link=None):
         raise RuntimeError("Build gestureflow_core first.")
     args.desktop = True
     args.hands_free = args.assistant and not getattr(args, "wake_word", False)
-    args.live_voice = args.hands_free and not getattr(args, "classic_voice", False)
+    args.live_voice = False
+    args.engines = ("vosk",)
+    args.question = args.speaker = args.session_log = None
     args.mic_paused = Event()
     args.ambient_enabled = Event()
     args.follow_until = 0
-    args.engines = ("vosk",)
-    cloud = False
-    provider = "Groq"
-    provider_id = None
-    args.question = Event() if args.assistant else None
-    if args.assistant:
-        try:
-            from glide_assistant import PROVIDERS
-            settings()
-            provider_id = routing().provider
-            provider = PROVIDERS[provider_id][0]
-            cloud = True
-        except AssistantError as exc:
-            print(exc, "Continuing with local controls and tools.")
     with ExitStack() as stack:
-        log = args.session_log = None
-        if args.assistant and not getattr(args, "no_conversation_log", False):
-            try:
-                log = args.session_log = ConversationLog(full=True)
-                stack.callback(log.close)
-                print(f"GLIDE: Recording speech WAVs, unredacted transcripts, actions and replies locally at {log.path} "
-                      "(--no-conversation-log to disable). Delete these files manually when finished.")
-            except OSError:
-                print("GLIDE: Cannot open local conversation log. Continuing without logging.")
         camera = None
         if not args.voice_only:
             camera = CameraFeed(args.camera, args.mode)
@@ -1776,49 +1610,34 @@ def run(args, link=None):
             raise RuntimeError("Rebuild gestureflow_core for hands-free mode, or use --wake-word.")
         if (info["bridge_active"] and not args.hands_free) or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
-        events, stop = Queue(maxsize=64), Event()
-        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="native-agent")
-        stack.callback(pool.shutdown, wait=False, cancel_futures=True)
-        media = Media()
-        stack.callback(media.close)
-        feedback = getattr(args, "feedback", "conversation")
-        args.speaker = (Speaker(log, feedback=feedback) if args.question and not args.no_speech
-                        and feedback != "silent" else None)
-        if args.speaker:
-            stack.callback(args.speaker.close)
-        # Desktop and browser ownership is exclusive to the native worker.
-        dialogue = Dialogue(args.question, pool, args.speaker, cloud=cloud,
-                            stopping=link.stop if link else stop)
+        stop = Event()
+        runtime = None
         if args.assistant:
-            dialogue.autonomous_seconds = args.autonomous_timeout
-            if link:
-                dialogue.allow_mouse = link.allow_mouse
-            dialogue.limit = routing().steps
-        dialogue.provider = provider
-        dialogue.log = log
-        dialogue.live_voice = args.live_voice
-        dialogue.barge_in = args.live_voice or getattr(args, "barge_in", False)
-        if args.live_voice:
             import win32api
-            chord_down = False
-            print("GLIDE: Live voice · Alt+Shift+Space toggles the microphone. X cancels.")
-        dialogue.review_questions = getattr(args, "review_questions", False)
-        dialogue.hands_free = args.hands_free
-        if args.hands_free:
-            dialogue.text = dialogue.welcome = f"Hey GLIDE · {provider} can receive screen text and images"
-        worker = Thread(target=listen, args=(args, stop, events), daemon=True)
-        worker.start()
-        stack.callback(worker.join, timeout=1)
-        stack.callback(stop.set)
+            from glide_native import EXE
+            from glide_assistant import _credentials
+            key_value, config = _credentials(ROOT / ".env")
+            env = {k: v for k, v in os.environ.items() if k.upper() in {
+                "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATH",
+                "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"}}
+            env.update(GLIDE_PROVIDER=config.provider, GLIDE_PROVIDER_KEY=key_value,
+                       GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout),
+                       GLIDE_REASONING_MODEL=config.reasoning, GLIDE_FAST_MODEL=config.fast)
+            chord_down = muted = False
+        else:
+            events = Queue(maxsize=64)
+            media = Media()
+            stack.callback(media.close)
+            worker = Thread(target=listen, args=(args, stop, events), daemon=True)
+            worker.start()
+            stack.callback(worker.join, timeout=1)
+            stack.callback(stop.set)
         stack.callback(control.release)
-        stack.callback(dialogue.interrupt)
         if link is None:
             cv2.namedWindow(TITLE, cv2.WINDOW_AUTOSIZE)
             stack.callback(cv2.destroyWindow, TITLE)
         level, event = 0., 0
         key, ready = -1, False
-        offline = False
-        offline_message = ""
         while proc.poll() is None and client.connected:
             if link and link.stop.is_set():
                 break
@@ -1841,201 +1660,70 @@ def run(args, link=None):
             if progress:
                 control.message = progress
                 event += 1
-                if dialogue.text in ("Calibrating", "Show your face", "Show your hand", "Hold still"):
-                    dialogue.text = progress
-            if args.live_voice:
+            if args.assistant:
                 pressed = all(win32api.GetAsyncKeyState(vk) & 0x8000 for vk in (0x12, 0x10, 0x20))
                 if pressed and not chord_down:
-                    dialogue.mic_paused = not dialogue.mic_paused
-                    if dialogue.mic_paused:
-                        args.mic_paused.set()
-                        if dialogue.waiting:
-                            dialogue.interrupt()
-                        control.message = "Microphone muted"
-                    else:
-                        args.mic_paused.clear()
-                        control.message = "Listening locally"
-                    control.audio_gap(clock())
-                    dialogue.hint = dialogue.cut_reply = None
-                    args.follow_until = 0
-                    event += 1
+                    muted = not muted
                 chord_down = pressed
-                if clock() > dialogue.hint_until or not control.assistant_active:
-                    dialogue.hint = None
-            if args.hands_free:
-                args.head_tracking = control.armed and control.mode == "head" and not control.voice_only
-                dialogue.ambient_ready = bool(not dialogue.mic_paused and control.assistant_active and not (
-                    dialogue.agent or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.task
-                    or dialogue.running or dialogue.future or offline))
-                args.tasks_paused = bool(dialogue.task_stack)
-                args.interrupt_target = dialogue.interruption_target(control)
-                if dialogue.ambient_ready:
-                    args.ambient_enabled.set()
-                else:
-                    args.ambient_enabled.clear()
-                if not control.assistant_active or control.armed_since > args.follow_until - 12000:
-                    args.follow_until = 0
-                dialogue.refresh_followup(args, control, clock())
-            if link and (ready or offline) and typed:
-                dialogue.typed(typed, control)
-            if control.armed and not head and control.hand.pointer.action in ("left_click", "right_click", "drop"):
-                control.message = control.hand.pointer.action.replace("_", " ")
-                event += 1
-            while True:
-                try:
+                enabled = control.assistant_active and not muted
+                mouse = "1" if link and link.allow_mouse.is_set() else "0"
+                if runtime and runtime.poll() is not None:
+                    raise RuntimeError(f"Native runtime exited ({runtime.returncode}). Check the console.")
+                if runtime and (not enabled or env["GLIDE_ALLOW_MOUSE"] != mouse or key in (88, 120)):
+                    runtime.stdin.close()
+                    runtime.wait(timeout=5)
+                    runtime = None
+                if enabled and runtime is None:
+                    env["GLIDE_ALLOW_MOUSE"] = mouse
+                    runtime = subprocess.Popen([str(EXE), "resident", args.rust_model,
+                                                "vulkan" if args.rust_vulkan else "cpu"],
+                                               env=env, stdin=subprocess.PIPE)
+                    stack.callback(runtime.wait, timeout=5)
+                    stack.callback(runtime.stdin.close)
+                ready = runtime is not None
+                if link and typed:
+                    control.message = "Use the microphone for native commands."
+            else:
+                while not events.empty():
                     kind, *data = events.get_nowait()
-                except Empty:
-                    break
-                if (offline or dialogue.mic_paused) and kind not in ("ready", "offline", "error"):
-                    continue
-                if kind in ("listening", "transcribing", "draft") and (
-                        not dialogue.waiting or not data or data[-1] != dialogue.capture_ticket):
-                    continue
-                if kind in ("result", "onset", "wake") and args.speaker and args.speaker.muted():
-                    continue
-                if log and kind in ("ready", "notice", "offline", "onset", "wake", "transcribing"):
-                    log.emit(kind)
-                if kind in ("ready", "notice"):
-                    event += 1
-                if kind == "level":
-                    level = data[0]
-                elif kind == "ready":
-                    offline = dialogue.voice_offline = False
-                    ready = True
-                    if offline_message and dialogue.text == offline_message:
-                        dialogue.text = dialogue.welcome
-                    control.message = "Listening locally" if args.hands_free else "Local voice ready"
-                elif kind == "error":
-                    raise RuntimeError(data[0])
-                elif kind in ("notice", "offline"):
-                    dialogue.hint = dialogue.cut_reply = None
-                    dialogue.discard_launch()
-                    if kind == "offline":
-                        dialogue.voice_offline = True
-                        offline, ready, level = True, False, 0.
-                        event += 1
-                    key = -1
-                    if dialogue.agent or dialogue.task or dialogue.waiting or dialogue.draft or dialogue.proposal or dialogue.future or dialogue.running:
-                        dialogue.interrupt()
-                    if offline:
-                        offline_message = dialogue.text = data[0] + (" You can still type." if args.assistant else "")
-                    control.audio_gap(clock())
-                    control.message = data[0]
-                elif kind == "unclear" and dialogue.ambient_ready:
-                    control.message = "Please repeat"
-                    event += 1
-                elif kind == "prepare_launch":
-                    dialogue.prepare_launch(*data, control, clock())
-                elif kind == "discard_launch":
-                    dialogue.discard_launch(*data)
-                elif kind == "partial":
-                    dialogue.update_hint(data[0], control, clock())
-                elif kind == "partial_end":
-                    dialogue.discard_launch(data[0])
-                    if dialogue.hint and dialogue.hint.start == data[0]:
-                        dialogue.hint = None
-                elif kind == "quiet_reply":
-                    if key not in (88, 120):
-                        dialogue.quiet_reply(*data, control, clock())
-                elif kind == "interrupt":
-                    if key not in (88, 120) and dialogue.barge(data[0], control, clock(), *data[1:]):
-                        key = -1
-                        event += 1
-                elif kind == "turn":
-                    now = clock()
-                    handled = dialogue.ambient(data[0], control, media, now)
-                    if log:
-                        log.emit("dispatch", handled=bool(handled), age_ms=now-data[0].end,
-                                 active=control.assistant_active, ready=dialogue.ambient_ready,
-                                 stale=data[0].start < max(control.armed_since, control.voice_since),
-                                 command=data[0].command)
-                    if handled:
-                        args.follow_until = 0 if dialogue.autonomous_seconds else clock() + 12000
-                        key = -1
-                        event += 1
-                elif kind == "wake":
-                    dialogue.begin(control)
-                elif kind == "listening" and dialogue.waiting:
-                    dialogue.text = "Speak your question or command now..."
-                elif kind == "transcribing" and dialogue.waiting:
-                    dialogue.transcribing = True
-                    dialogue.text = "Transcribing..."
-                elif kind == "draft" and dialogue.waiting:
-                    if key in (88, 120) or clock() >= dialogue.capture_deadline:
-                        continue
-                    key = -1
-                    dialogue.record_input(data[0], "explicit", TurnTiming(*data[1:3]) if len(data) == 4 else None)
-                    dialogue.review(data[0], control, media)
-                    event += 1
-                elif kind in ("onset", "head_onset") and not (dialogue.waiting or dialogue.draft):
-                    control.onset(data[0])
-                elif kind == "result" and not dialogue.waiting and not dialogue.autonomous_seconds:
-                    _, start, _, decision = data
-                    # Calibration is local and independent of a cloud draft.
-                    # Keep that draft untouched and never approve it by voice.
-                    if dialogue.draft and decision.candidate != "calibrate":
-                        continue
-                    event += 1
-                    if decision.command and dialogue.future:
-                        dialogue.session = None
-                    if (dialogue.task or dialogue.running) and decision.command:
-                        # An unrelated recognition is never an approval or a
-                        # substitute click on the newly opened application.
-                        dialogue.interrupt()
-                        dialogue.text = "Tool interrupted by a local command."
-                        if decision.command not in ("release", "stop scrolling", "calibrate"):
-                            continue
-                    if dialogue.proposal and decision.command:
-                        dialogue.interrupt()
-                        dialogue.text = "Proposal cancelled by a local command."
-                    if log:
-                        log.emit("local_command", command=decision.command, reason=decision.reason)
-                    control.message = decision.command or "Ignored: " + decision.reason
-                    if decision.candidate == "calibrate" and not decision.command:
-                        if decision.reason == "duplicate":
-                            continue
-                        control.message = "Repeat calibrate"
-                    if decision.reason == "too long":
-                        control.message = "Continuous audio - try a headset"
-                    if decision.command in MEDIA:
-                        control.message = media.submit(decision.command, control, start, clock())
-                    else:
-                        control.command(decision.command, start, clock())
-            if stop.is_set() or (not worker.is_alive() and not offline and events.empty()):
-                raise RuntimeError("Audio worker stopped.")
-            notice = dialogue.update(key, control, media)
-            if notice:
-                control.message = notice
-                event += 1
-            feedback = media.poll()
-            if feedback:
-                control.message = feedback
-                event += 1
-            if (ready or offline) and key in (65, 97):
-                dialogue.begin(control)
-            dialogue.mic_state = "muted" if dialogue.mic_paused else getattr(args, "mic_state", "")
-            dialogue.settle_display(clock())
-            if link or log:
-                view = snapshot(dialogue, control, ready or offline, level, event)
-                if log:
-                    log.state(view, ready and not offline, link.ui_pulse if link else None)
-                if link:
-                    link.view = view
-                    continue
-            status = "voice hold" if control.held_until else control.pointer.status
-            if control.scroll_until:
-                status = "voice scroll up" if control.direction > 0 else "voice scroll down"
+                    if kind == "ready":
+                        ready = True
+                    elif kind == "level":
+                        level = data[0]
+                    elif kind == "result":
+                        _, start, _, decision = data
+                        control.message = decision.command or "Ignored: " + decision.reason
+                        if decision.candidate == "calibrate" and not decision.command:
+                            if decision.reason == "duplicate":
+                                continue
+                            control.message = "Repeat calibrate"
+                        if decision.reason == "too long":
+                            control.message = "Continuous audio - try a headset"
+                        if decision.command in MEDIA:
+                            control.message = media.submit(decision.command, control, start, clock())
+                        else:
+                            control.command(decision.command, start, clock())
+                    elif kind in ("onset", "head_onset"):
+                        control.onset(data[0])
+                    elif kind == "error":
+                        raise RuntimeError(data[0])
+                    elif kind in ("offline", "notice"):
+                        control.audio_gap(clock())
+                        control.message = str(data[0])
+                if stop.is_set() or (not worker.is_alive() and events.empty()):
+                    raise RuntimeError("Audio worker stopped.")
+                feedback = media.poll()
+                if feedback:
+                    control.message = feedback
+            status = control.pointer.status if control.armed else "paused"
+            if link:
+                link.view = View("idle", "", control.mode, status, control.message,
+                                 ready, False, level, event=event, ambient=ready,
+                                 hands_free=args.hands_free, mic_state="ready" if ready else "muted")
+                continue
             lines = [f"{control.mode.upper()} / {status.upper()} / {control.message}",
                      "Ctrl+Shift+G  Arm / pause     Ctrl+Shift+Q  Emergency stop",
-                     "C  Center    Q  Quit    Say head mode or hand mode"]
-            if dialogue.mic_paused:
-                lines.append("Mic off - Alt+Shift+Space to resume")
-            elif dialogue.hint:
-                lines.append(dialogue.hint.caption or dialogue.hint.label)
-            if args.speaker and args.speaker.busy.is_set():
-                lines.append("Speaking - say Glide stop or press X." if dialogue.barge_in and args.hands_free
-                             else "Speaking - X stops speech. Voice commands muted.")
-            lines += [line for para in dialogue.text.splitlines() for line in textwrap.wrap(para, 71)]
+                     "C  Center    Q  Quit", "Voice active" if ready else "Voice inactive"]
             panel = np.full((430, 820, 3), (32, 24, 18), np.uint8)
             if len(lines) > 14:
                 lines = lines[:13] + ["See terminal for full text."]
@@ -2096,6 +1784,9 @@ if __name__ == "__main__":
                 parser.error("Build the native agent with python tools/build_native.py")
             if not 10 <= args.autonomous_timeout <= 300:
                 parser.error("Choose an autonomous timeout of 10 to 300 seconds")
+            if args.owner_only or args.echo_cancel or args.addressed_only or args.device is not None:
+                parser.error("Python voice filters and device overrides are unavailable in the native runtime")
+            args.voice_backend = "rust"
             args.autonomous = args.assistant = True
             args.watch_workspace = False
             print("Hands-free agent: screen text and images may go to the configured model. "

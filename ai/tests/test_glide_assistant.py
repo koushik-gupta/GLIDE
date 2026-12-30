@@ -424,7 +424,7 @@ def test_followup_payload_has_two_bounded_turns_and_no_tools(monkeypatch):
 
 def test_native_head_commands_through_handsfree(controller):
     from voice.handsfree import TurnFilter
-    from voice.recognition.glide_native_stt import NativeResult, NativeMetrics
+    from test_glide_native import NativeResult, NativeMetrics
     c = controller
     c.assistant_active = True
     d = Dialogue(Event(), Mock())
@@ -453,7 +453,7 @@ def test_native_head_commands_through_handsfree(controller):
 @pytest.mark.parametrize("command", ["scroll down", "scroll up", "hold", "release"])
 def test_native_head_command_during_reply(controller, command):
     from voice.interruption import recognize
-    from voice.recognition.glide_native_stt import NativeResult, NativeMetrics
+    from test_glide_native import NativeResult, NativeMetrics
     c = controller
     c.assistant_active = True
     d = Dialogue(Event(), Mock(), Mock(sequence=1))
@@ -473,7 +473,7 @@ def test_native_head_command_during_reply(controller, command):
 @pytest.mark.parametrize("phrase,count", [("Click.", 1), ("Double click", 2), ("Right click", 1)])
 def test_armed_native_click(controller, phrase, count):
     from voice.handsfree import TurnFilter
-    from voice.recognition.glide_native_stt import NativeResult, NativeMetrics
+    from test_glide_native import NativeResult, NativeMetrics
     result = NativeResult(phrase, phrase, NativeMetrics(40), 700)
     assert not TurnFilter().accept(result, 100, 500)
     turn = TurnFilter().accept(result, 100, 500, head=True)

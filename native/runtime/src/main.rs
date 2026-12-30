@@ -1,24 +1,25 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
-#[path = "../vendor/app/confirm.rs"]
-mod confirm;
-#[allow(dead_code)]
-#[path = "../vendor/app/mcp.rs"]
-mod mcp;
-#[path = "../vendor/app/voice_route.rs"]
-mod voice_route;
 mod agent;
 mod autonomous;
+#[path = "../vendor/app/confirm.rs"]
+mod confirm;
 mod desktop;
 mod execution;
 #[allow(dead_code)]
 #[path = "../vendor/installer/install.rs"]
 mod install;
+#[path = "../vendor/app/mcp.rs"]
+pub mod mcp;
 mod planner;
+#[path = "../vendor/app/voice_route.rs"]
+mod voice_route;
 
 use anyhow::{Context, Result, ensure};
 use glide_core::SpeechModel;
-use glide_voice::{ContextSpeechCorrector, IncrementalWordSteerer, TranscribeEngine};
-use serde_json::{Value, json};
+use glide_voice::TranscribeEngine;
+use serde_json::Value;
+#[cfg(windows)]
+use serde_json::json;
 use std::{
     io::{self, BufRead, Read, Write},
     path::PathBuf,
@@ -40,78 +41,6 @@ fn receive(input: &mut impl BufRead) -> Result<Option<Value>> {
     Ok(Some(serde_json::from_str(&line)?))
 }
 
-fn voice(model: SpeechModel, vulkan: bool) -> Result<()> {
-    let root = pack(model)?;
-    let mut engine = TranscribeEngine::load(
-        &root.join("transcribe.dll"),
-        &root.join(model.file_name()),
-        3,
-        vulkan,
-    )?;
-    let mut steering = IncrementalWordSteerer::new(3);
-    let corrector = ContextSpeechCorrector::new();
-    let apps = glide_cursor::AppCatalog::new_indexed();
-    corrector.set_installed_apps(apps.search(None, 200).into_iter().map(|a| a.name).collect());
-    let mut input = io::stdin().lock();
-    let mut active = None;
-    let mut total = 0;
-    send(json!({"ready":1,"model":engine.model_label()}))?;
-    while let Some(req) = receive(&mut input)? {
-        if req["reset"] == true {
-            engine.reset();
-            steering.reset();
-            active = None;
-            total = 0;
-            send(json!({"cleared":true}))?;
-            continue;
-        }
-        let id = req["id"].as_u64().context("missing turn")?;
-        let n = req["samples"].as_u64().context("missing sample count")?;
-        let done = req["final"].as_bool().context("missing boundary")?;
-        if active != Some(id) {
-            engine.reset();
-            steering.reset();
-            active = Some(id);
-            total = 0;
-        }
-        ensure!(n <= 272000 && total + n <= 272000, "oversize audio");
-        total += n;
-        let mut bytes = vec![0u8; n as usize * 4];
-        input.read_exact(&mut bytes)?;
-        let pcm: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
-            .collect();
-        ensure!(pcm.iter().all(|x| x.is_finite()), "invalid audio");
-        let partial = engine.feed(&pcm)?;
-        let raw = if done { engine.finalize()? } else { partial };
-        let corrected = corrector.correct_with(&raw, done).corrected;
-        let text = if done {
-            active = None;
-            steering
-                .finalize_utterance(&corrected)
-                .map(|s| s.full)
-                .unwrap_or_default()
-        } else {
-            steering.on_partial_adaptive(&corrected, false);
-            [steering.stable_prefix(), steering.provisional_tail()]
-                .join(" ")
-                .trim()
-                .to_string()
-        };
-        // Only a completed utterance can request status. The controller has
-        // no desktop executor here. GLIDE owns authorization and dispatch.
-        let status = done && matches!(
-            glide_agent::controller::decide(
-                &glide_core::SteerEvent::voice_final(text.clone(), text.split_whitespace().count()),
-                None, None),
-            glide_agent::controller::ControllerDecision::AnswerStatus
-        );
-        send(json!({"id":id,"text":text,"final":done,"status":status}))?;
-    }
-    Ok(())
-}
-
 fn pack(model: SpeechModel) -> Result<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
         .join("GLIDE")
@@ -122,8 +51,18 @@ fn pack(model: SpeechModel) -> Result<PathBuf> {
     install::folder()
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let key = std::env::var("GLIDE_PROVIDER_KEY").unwrap_or_default();
+    // SAFETY: entry point, before starting Tokio or any worker threads. Never
+    // propagate the provider credential to applications launched by the agent.
+    unsafe { std::env::remove_var("GLIDE_PROVIDER_KEY") };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(start(key))
+}
+
+async fn start(key: String) -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     #[cfg(windows)]
     if args.get(1).is_some_and(|x| x == "resolve") {
@@ -152,13 +91,10 @@ async fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|x| x == "mcp") {
         ensure!(args.len() == 2, "Only local MCP stdio is supported");
-        return mcp::run_stdio_server().await;
+        return mcp::run_stdio_server(autonomous::config()).await;
     }
     if args.get(1).is_some_and(|x| x == "install-vision") {
         return install::download_ultra_fast_packs(|p| eprintln!("Local pack {p}%")).await;
-    }
-    if args.get(1).is_some_and(|x| x == "autonomous") {
-        return autonomous::run().await.map_err(|_| anyhow::anyhow!("Desktop session stopped"));
     }
     if args.get(1).is_some_and(|x| x == "agent") {
         return agent::run().await;
@@ -169,20 +105,27 @@ async fn main() -> Result<()> {
     if args.get(1).is_some_and(|x| x == "planner") {
         return planner::run();
     }
-    if args.get(1).is_some_and(|x| x == "microphone") {
-        let mut out = io::stdout().lock();
-        return glide_voice::capture::glide_microphone(|packet| {
-            let mut bytes = Vec::with_capacity(packet.len() * 4);
-            for sample in packet {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            out.write_all(&bytes)?;
-            out.flush()?;
-            Ok(())
-        });
-    }
     if args.get(1).is_some_and(|x| x == "desktop") {
         return desktop::run().await;
+    }
+    if args.get(1).is_some_and(|x| x == "check") {
+        let hub = glide_core::SteeringHub::new();
+        let mut rx = hub.subscribe();
+        hub.set_paused(true);
+        ensure!(hub.is_paused());
+        hub.set_paused(false);
+        ensure!(!hub.is_paused());
+        hub.send(glide_core::SteerEvent::voice_final("revision", 1));
+        ensure!(rx.try_recv()?.text == "revision");
+        hub.request_cancel();
+        ensure!(hub.is_cancelled() && rx.try_recv()?.signal == glide_core::SteerSignal::Stop);
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|x| x == "check-mic") {
+        for _ in 0..2 {
+            println!("{}", glide_voice::probe_microphone(1500)?);
+        }
+        return Ok(());
     }
     let model = match args.get(2).map(String::as_str) {
         Some("cohere") => SpeechModel::Cohere2Nano,
@@ -201,7 +144,23 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        "voice" => voice(model, args.get(3).is_some_and(|x| x == "vulkan")),
+        "resident" => autonomous::run(model, args.get(3).is_some_and(|x| x == "vulkan"), key).await,
+        "check-voice" => {
+            let root = pack(model)?;
+            let mut engine = TranscribeEngine::load(
+                &root.join("transcribe.dll"),
+                &root.join(model.file_name()),
+                3,
+                args.get(3).is_some_and(|x| x == "vulkan"),
+            )?;
+            for _ in 0..2 {
+                engine.feed(&[0.; 8192])?;
+                engine.feed(&[0.; 8192])?;
+                engine.finalize()?;
+                engine.reset();
+            }
+            Ok(())
+        }
         _ => anyhow::bail!("unknown mode"),
     }
 }

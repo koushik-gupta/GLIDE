@@ -260,13 +260,7 @@ async fn dispatch_tool_call(
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
-pub async fn run_stdio_server() -> Result<()> {
-    let mut cfg = AppConfig::load();
-    cfg.confirm_dialog_enabled = true;
-    if let Ok(entries) = std::env::var("GLIDE_PRIVATE") {
-        cfg.excluded_apps.extend(entries.split(';').map(str::trim)
-            .filter(|entry| !entry.is_empty()).map(String::from));
-    }
+pub async fn run_stdio_server(cfg: AppConfig) -> Result<()> {
     let hub = SteeringHub::new();
     let lens = DiveLensStore::new();
     let uia = UiaEngine::start()?.with_exclusions(cfg.excluded_apps.clone());

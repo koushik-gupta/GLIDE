@@ -1,7 +1,7 @@
 //! Route continuous microphone input before it can steer a task or trigger a local action.
 //! While a task is running, both partial and final transcripts need evidence of
 //! a request. Unrelated speech must never reach the interruption queue.
-fn words(raw: &str) -> String {
+pub fn words(raw: &str) -> String {
     raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
@@ -86,7 +86,7 @@ pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
     !side_conversation(raw) && instruction(&words(raw))
 }
 
-fn instruction(mut line: &str) -> bool {
+pub fn instruction(mut line: &str) -> bool {
     // A connective only joins clauses. "And he tried..." needs to stay
     // silent, whereas "and then open the browser" has its own instruction.
     while let Some(rest) = [
@@ -198,7 +198,7 @@ pub(crate) fn navigation_head(previous: &str, current: &str, user_activated: boo
     Some(head.to_string())
 }
 
-fn payload(clean: &str) -> Option<&str> {
+pub fn payload(clean: &str) -> Option<&str> {
     let mut rest = clean;
     while let Some(tail) = ["uh ", "um ", "hey ", "ok ", "okay ", "hi ", "hello ", "yo ", "hej "]
         .iter()

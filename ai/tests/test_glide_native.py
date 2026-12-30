@@ -1,7 +1,6 @@
 """Portable tests of the native boundary. No installed model or desktop required."""
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 
 import glide_native
@@ -10,36 +9,29 @@ from agent_runner import Runner
 from agent_workflow import classify
 from voice.handsfree import TurnFilter, retry_candidate
 from voice.interruption import recognize
-from voice.recognition import glide_native_stt as stt
+from dataclasses import dataclass
 
 
-def test_pcm_sent_once_and_abandoned_turn_reset(monkeypatch):
-    sent = []
+@dataclass(frozen=True)
+class NativeMetrics:
+    inference_latency_ms: float
+    # transcribe.cpp does not provide Whisper log probabilities.
+    avg_logprob: None = None
+    no_speech_prob: None = None
 
-    def decode(header, payload, **kwargs):
-        sent.append((header["id"], np.frombuffer(payload, "<f4").tolist()))
-        return dict(header, text="hello")
 
-    worker = Mock()
-    worker.call.side_effect = decode
-    monkeypatch.setattr(stt, "Worker", lambda *args: worker)
-    recognizer = stt.RustSpeech("cohere")
-    wave = np.arange(4)
-    recognizer.transcribe(wave[:2], 1, turn="old", final=False)
-    recognizer.transcribe(wave[:3], 1, turn="a", final=False)
-    result = recognizer.transcribe(wave, 1, turn="a")
-    recognizer.transcribe(wave[:1], 1)
-    assert sent == [(1, [0, 1]), (2, [0, 1, 2]), (2, [3]), (3, [0])]
-    assert result.metrics.avg_logprob is None
-    worker.call.side_effect = lambda *a, **kw: {"id": 1, "final": True, "text": "click"}
-    with pytest.raises(RuntimeError):
-        recognizer.transcribe(wave, 1)
-    recognizer.close()
-    worker.close.assert_called_once()
+@dataclass(frozen=True)
+class NativeResult:
+    transcript_raw: str
+    transcript_normalized: str
+    metrics: NativeMetrics
+    t_stt_complete_monotonic_ms: int
+    native: bool = True
+    task_status: bool = False
 
 
 def speech(text, when=1050):
-    return stt.NativeResult(text, text, stt.NativeMetrics(50), when)
+    return NativeResult(text, text, NativeMetrics(50), when)
 
 
 @pytest.mark.parametrize("text", ["Glide continue explaining", "Glide click the first video",

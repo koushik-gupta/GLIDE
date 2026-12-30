@@ -95,7 +95,7 @@ impl SpeakerVerifier {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn requires_verification(&self) -> bool {
         self.enabled && self.profile.is_some()
     }
