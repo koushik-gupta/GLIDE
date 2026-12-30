@@ -806,7 +806,9 @@ impl AgentHarness {
         let mut offline_attempts = 0u8;
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
-        let mut model_ready = cfg.saves_model_requests() || providers.is_ready_cached(
+        // Resident Gemini can run complete catalog actions without a cloud READY probe.
+        let mut model_ready = (self.executor.voice.is_some() && cfg.provider == glide_core::ProviderKind::GeminiByok)
+            || cfg.saves_model_requests() || providers.is_ready_cached(
             &cfg.provider,
             cfg.api(),
             &cfg.model,
@@ -3885,6 +3887,10 @@ impl AgentHarness {
                 }
                 Some(Err(e)) => {
                     let error = format!("{e:#}");
+                    let transient = self.executor.voice.is_some() && (error.contains("HTTP 503")
+                        || glide_core::detect_quota_or_rate_limit(&error, cfg.provider_label()).is_some()
+                        || error.to_ascii_lowercase().contains("timed out")
+                        || error.to_ascii_lowercase().contains("timeout"));
                     let net = if cfg.network_health_monitoring {
                         providers.network_monitor().probe(true).await
                     } else {
@@ -3906,7 +3912,7 @@ impl AgentHarness {
                     }
                     // Only restart an untouched first turn. Re-enter planning to drain
                     // new speech and rebuild the request, never replay a committed tool.
-                    if cfg.network_health_monitoring && retry_initial_turn(
+                    if !transient && cfg.network_health_monitoring && retry_initial_turn(
                         &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
                     ) {
                         offline_attempts += 1;
@@ -3917,7 +3923,11 @@ impl AgentHarness {
                         round -= 1;
                         continue 'planning;
                     }
-                    provider_blocked = matches!(diag, FailureDiagnosis::QuotaExceeded);
+                    if transient {
+                        // Drop speech queued during the rejected request, before returning to idle.
+                        *steer_rx = steer_rx.resubscribe();
+                    }
+                    provider_blocked = transient || matches!(diag, FailureDiagnosis::QuotaExceeded);
                     {
                         let mut st = self.live_status.write();
                         st.network_badge = net.notch_badge();

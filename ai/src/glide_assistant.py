@@ -88,7 +88,7 @@ def _credentials(path):
         raise AssistantError("Choose GLIDE_LLM_MODEL for this provider.")
     variable = PROVIDERS[config.provider][3]
     key = values.get(variable, "")
-    if variable and not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key):
+    if variable and not re.fullmatch(r"[A-Za-z0-9_.-]{16,256}", key):
         raise AssistantError(f"Set {variable} in the project root .env and restart.")
     return key, config
 

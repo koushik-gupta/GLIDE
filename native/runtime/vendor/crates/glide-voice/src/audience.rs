@@ -57,10 +57,22 @@ pub fn follow_up(raw: &str) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
+// Apply the steerer to the request itself. A wake word otherwise counts as
+// meaningful content and turns a bare verb into an apparent instruction.
+fn wake_fragment(raw: &str) -> bool {
+    use crate::steerer::{classify_dormant_wake, classify_speech_signal, DormantWakeDecision};
+    match classify_dormant_wake(raw, "GLIDE") {
+        DormantWakeDecision::AmbiguousBare => true,
+        DormantWakeDecision::Direct { command } =>
+            classify_speech_signal(&command) == glide_core::SteerSignal::PrepareSession,
+        DormantWakeDecision::None => false,
+    }
+}
+
 pub fn can_steer_early(raw: &str, active: bool) -> bool {
     let line = words(raw);
     if let Some(request) = payload(&line) {
-        return request.split_whitespace().count() >= 2;
+        return request.split_whitespace().count() >= 2 && !wake_fragment(raw);
     }
     let eligible = if active { instruction(&line) } else { site_clause(&line).is_some() };
     eligible && !side_conversation(raw)
@@ -75,6 +87,7 @@ pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> boo
 /// Check the final text independently. A rejected partial can otherwise
 /// interrupt a task as soon as the recognizer finishes the same sentence.
 pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
+    if wake_fragment(raw) { return false; }
     if !active {
         return !side_conversation(raw);
     }

@@ -81,6 +81,7 @@ fn settings(
             ensure!(!key.trim().is_empty(), "Missing provider credential");
             cfg.provider = ProviderKind::GeminiByok;
             cfg.byok.gemini_api_key = key;
+            cfg.byok.fallback_model = fast.filter(|m| m.starts_with("gemini-") && *m != cfg.model);
             cfg.byok.endpoint_label = Some("Gemini");
             return Ok(cfg);
         }
@@ -276,7 +277,24 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     glide_providers::jev::is_aside(&initial.text)).await { continue; }
             let original = initial.clone();
             let Some(reply_only) = prepare(&mut initial, continuing) else { continue };
+            if initial.signal == SteerSignal::PrepareSession { continue; }
             if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            if cfg.provider == ProviderKind::GeminiByok
+                && let Some(wait) = agent.providers.gemini_cooldown(&cfg.model, cfg.api())
+                && !matches!(glide_agent::controller::decide(&initial, None, Some(&agent.executor.apps)),
+                    glide_agent::controller::ControllerDecision::ExecuteLocal { has_trailing_clause: false, .. }
+                    | glide_agent::controller::ControllerDecision::AnswerStatus
+                    | glide_agent::controller::ControllerDecision::Stop
+                    | glide_agent::controller::ControllerDecision::Hold { .. })
+            {
+                let message = format!("Gemini cooling down. Retry in {}s.", wait.as_secs_f64().ceil());
+                if let Some(log) = &log {
+                    log.begin(initial.utterance.unwrap_or_default(), initial.raw_transcript.as_deref().unwrap_or(&initial.text), &initial.text);
+                    log.reply(&message, false);
+                }
+                println!("{message}");
+                continue;
+            }
             hub.reset_for_run();
             let window = uia.foreground_window_info().await?;
             if cfg.is_app_excluded(&window.process_name, &window.title) {
@@ -320,6 +338,9 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     }
             };
             hub.finish_voice_turn();
+            if outcome.is_none() {
+                events = hub.subscribe();
+            }
             emergency_release_all_inputs();
             if let Some(ref outcome) = outcome {
                 if let Some(log) = &log { log.reply(&outcome.summary, outcome.success); }

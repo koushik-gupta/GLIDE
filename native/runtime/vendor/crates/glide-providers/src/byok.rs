@@ -130,15 +130,20 @@ impl WarmByokClient {
     }
 
     /// The chosen model and its stand-ins, without those that are resting.
-    fn gemini_models(&self, chosen: &str, free_key: bool) -> Vec<String> {
-        let stand_ins = if free_key { gemini_stand_ins(chosen) } else { &[] };
+    pub(crate) fn gemini_models(&self, chosen: &str, api: &ByokConfig) -> std::result::Result<Vec<String>, Duration> {
+        let stand_ins = if api.gemini_free_key { gemini_stand_ins(chosen) } else { &[] };
         let resting = self.resting.lock().unwrap();
-        let ready: Vec<String> = std::iter::once(&chosen)
-            .chain(stand_ins)
-            .filter(|m| resting.get(**m).is_none_or(|until| *until <= Instant::now()))
-            .map(|m| m.to_string())
-            .collect();
-        if ready.is_empty() { vec![chosen.to_string()] } else { ready }
+        let now = Instant::now();
+        let mut wait = Duration::MAX;
+        let mut ready: Vec<String> = Vec::new();
+        for model in std::iter::once(chosen).chain(api.fallback_model.as_deref()).chain(stand_ins.iter().copied()) {
+            if let Some(until) = resting.get(model).filter(|&&until| until > now) {
+                wait = wait.min(*until - now);
+            } else if !ready.iter().any(|m| m == model) {
+                ready.push(model.to_owned());
+            }
+        }
+        if ready.is_empty() { Err(wait) } else { Ok(ready) }
     }
 
     pub fn cancel_inflight(&self) {
@@ -533,6 +538,9 @@ impl WarmByokClient {
         if key.is_empty() {
             return Err(anyhow!("Gemini API key is empty — set it in Settings"));
         }
+        let mut models = self.gemini_models(&req.model, byok)
+            .map_err(|wait| anyhow!("Gemini cooling down. Resets in {}s.", wait.as_secs_f64().ceil()))?
+            .into_iter().peekable();
         let base = if byok.gemini_base_url.trim().is_empty() {
             "https://generativelanguage.googleapis.com"
         } else {
@@ -561,7 +569,6 @@ impl WarmByokClient {
             body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
         }
 
-        let mut models = self.gemini_models(&req.model, byok.gemini_free_key).into_iter().peekable();
         let mut refusals: Vec<String> = Vec::new();
         *self.handover.lock().unwrap() = None;
         loop {
@@ -571,7 +578,7 @@ impl WarmByokClient {
                 ReasoningEffort::None
             } else { req.effort };
             body["generationConfig"] = gemini_generation_config(&model, effort);
-            if req.effort == ReasoningEffort::None {
+            if effort == ReasoningEffort::None {
                 body["generationConfig"]["responseMimeType"] = json!("application/json");
                 // Newer models may still think a little, which counts as output.
                 if !takes_thinking_level(&model) {
@@ -989,6 +996,7 @@ pub(crate) fn gemini_generation_config(model: &str, effort: ReasoningEffort) -> 
     if takes_thinking_level(&m) {
         let level = match effort {
             // The lowest level there is. Neon and Carbon start at "low".
+            ReasoningEffort::None if m.starts_with("gemini-3.8-") => "low",
             ReasoningEffort::None if m.contains("flash") || m.contains("helium") => "minimal",
             ReasoningEffort::None => "low",
             ReasoningEffort::XHigh if m.contains("gemini-3") || m.contains("carbon") => "high",

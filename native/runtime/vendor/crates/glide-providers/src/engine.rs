@@ -443,6 +443,10 @@ impl ProviderEngine {
     }
 
     /// Why another Gemini model took the last turn, if one did.
+    pub fn gemini_cooldown(&self, model: &str, api: &ByokConfig) -> Option<Duration> {
+        self.warm_byok.gemini_models(model, api).err()
+    }
+
     pub fn take_usage(&self) -> Option<(u64, u64)> {
         self.warm_byok.take_usage()
     }
