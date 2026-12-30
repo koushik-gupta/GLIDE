@@ -77,10 +77,13 @@ fn settings(
                 .map(str::to_owned);
             ("Groq", "https://api.groq.com/openai/v1")
         }
-        "gemini" => (
-            "Gemini",
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-        ),
+        "gemini" => {
+            ensure!(!key.trim().is_empty(), "Missing provider credential");
+            cfg.provider = ProviderKind::GeminiByok;
+            cfg.byok.gemini_api_key = key;
+            cfg.byok.endpoint_label = Some("Gemini");
+            return Ok(cfg);
+        }
         "ollama" => ("Ollama", "http://127.0.0.1:11434/v1"),
         "lmstudio" => ("LM Studio", "http://127.0.0.1:1234/v1"),
         _ => anyhow::bail!("unknown provider"),
@@ -170,7 +173,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
         cfg.dom_debounce_ms,
         tokio::runtime::Handle::current(),
     )?;
-    let log = crate::conversation::Conversation::open(&cfg.api().openai_api_key);
+    let credential = if cfg.provider == ProviderKind::GeminiByok {
+        &cfg.api().gemini_api_key
+    } else {
+        &cfg.api().openai_api_key
+    };
+    let log = crate::conversation::Conversation::open(credential);
     let voice = VoiceEngine::start_with_observer(cfg.voice.clone(), hub.clone(),
         log.as_ref().map(|l| l.observer()));
     let corrector = voice.corrector().clone();
@@ -244,7 +252,13 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     if matches!(cmd?, glide_core::AppCommand::StopListening) {voice.stop_listening();}
                     continue;
                 }
-                event = events.recv() => event?,
+                event = events.recv() => {
+                    let event = event?;
+                    // Drain stale finals already queued before the previous run took ownership.
+                    // Leave other requests and stop signals in their original order.
+                    if hub.duplicate_voice(&event) { continue; }
+                    event
+                },
             };
             if initial.signal == SteerSignal::Stop {
                 last_completed = None;
@@ -260,6 +274,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             }
             if super::voice_route::skip(&initial, &hub, cfg.onejev_enabled,
                     glide_providers::jev::is_aside(&initial.text)).await { continue; }
+            let original = initial.clone();
             let Some(reply_only) = prepare(&mut initial, continuing) else { continue };
             if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
             hub.reset_for_run();
@@ -271,6 +286,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 continue;
             }
             if hub.is_cancelled() || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            hub.begin_voice_turn(&original);
             if let Some(log) = &log {
                 log.begin(initial.utterance.unwrap_or_default(), initial.raw_transcript.as_deref().unwrap_or(&initial.text), &initial.text);
             }
@@ -298,12 +314,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                         Err(error) => {
                             let message = error.to_string();
                             if let Some(log) = &log { log.reply(&message, false); }
-                            let key = &cfg.api().openai_api_key;
-                            eprintln!("Task failed: {}", message.replace(key, "[redacted]"));
+                            eprintln!("Task failed: {}", message.replace(credential, "[redacted]"));
                             None
                         }
                     }
             };
+            hub.finish_voice_turn();
             emergency_release_all_inputs();
             if let Some(ref outcome) = outcome {
                 if let Some(log) = &log { log.reply(&outcome.summary, outcome.success); }

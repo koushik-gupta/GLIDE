@@ -270,26 +270,39 @@ impl WarmByokClient {
         // Only a rejected HTTP request is eligible. Once a stream starts, no
         // retry can replay tool calls already emitted to the agent.
         let vision = byok.vision.as_ref().filter(|_| byok.endpoint_label == Some("Groq"));
-        let gemini = vision.map(|v| ByokConfig {
-            endpoint_label: Some("Gemini"),
-            openai_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
-            openai_api_key: v.key.clone(),
-            ..Default::default()
-        });
         let visual = vision.is_some() && !req.images.is_empty();
-        let fast = byok.fallback_model.as_deref().filter(|m| *m != req.model);
-        let mut routes = std::iter::once(req.model.as_str()).chain(fast)
-            .filter(|_| !visual).map(|model| (byok, model))
-            .chain(gemini.as_ref().zip(vision).map(|(api, v)| (api, v.model.as_str())))
-            .peekable();
+        let mut routes = Vec::new();
+        if !visual {
+            routes.push(req.model.clone());
+            if let Some(fast) = byok.fallback_model.as_ref().filter(|m| *m != &req.model) {
+                routes.push(fast.clone());
+            }
+        }
+        let mut routes = routes.into_iter();
         let mut retried = false;
-        let (mut api, mut model) = routes.next().expect("primary or vision endpoint");
+        let mut route = routes.next();
         let resp = loop {
-            let id = format!("{}|{}", api.openai_base_url, model);
+            let Some(model) = route.as_deref() else {
+                let v = vision.expect("Gemini fallback configured");
+                let api = ByokConfig {
+                    endpoint_label: Some("Gemini"),
+                    gemini_api_key: v.key.clone(),
+                    ..Default::default()
+                };
+                let mut next = req.clone();
+                next.model.clone_from(&v.model);
+                let answer = self.send_gemini(&api, &next, history, delta_tx).await?;
+                if !visual {
+                    *self.handover.lock().unwrap() = Some(format!("Groq unavailable. Using {}.", v.model));
+                }
+                return Ok(answer);
+            };
+            let last = routes.len() == 0 && vision.is_none();
+            let id = format!("{}|{}", byok.openai_base_url, model);
             let remaining = self.resting.lock().unwrap().get(&id)
                 .and_then(|until| until.checked_duration_since(Instant::now()));
             if let Some(wait) = remaining {
-                if routes.peek().is_none() {
+                if last {
                     let seconds = wait.as_secs_f64().ceil() as u64;
                     return Err(anyhow!("HTTP 429 Too Many Requests. Resets in {seconds}s."));
                 }
@@ -306,7 +319,19 @@ impl WarmByokClient {
                     }
                     &next
                 };
-                let resp = self.openai_request(api, current, history, session_id)?.send().await?;
+                let resp = self.openai_request(byok, current, history, session_id)?.send().await?;
+                if resp.status().as_u16() == 503 {
+                    if !last {
+                        route = routes.next();
+                        continue;
+                    }
+                    if !retried {
+                        retried = true;
+                        drop(resp);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                }
                 // A rejected HTTP request has emitted no deltas. Never restart an SSE stream.
                 // The enclosing task deadline and cancellation select remain live during sleep.
                 if resp.status().as_u16() == 429 && !retried && vision.is_none() {
@@ -325,15 +350,16 @@ impl WarmByokClient {
                 {
                     self.resting.lock().unwrap().insert(id, until);
                 }
-                if routes.peek().is_none() {
+                if last {
                     break resp;
                 }
             }
-            (api, model) = routes.next().expect("checked fallback");
+            route = routes.next();
         };
-        if resp.status().is_success() && !visual && model != req.model {
+        let model = route.expect("OpenAI-compatible response");
+        if resp.status().is_success() && model != req.model {
             *self.handover.lock().unwrap() = Some(format!(
-                "{} rate limited. Using {}.", req.model, model
+                "{} unavailable. Using {}.", req.model, model
             ));
         }
         if resp.status().as_u16() == 429 {
@@ -341,7 +367,7 @@ impl WarmByokClient {
                 return Err(anyhow!("HTTP 429 Too Many Requests. Resets in {seconds}s."));
             }
         }
-        let resp = ensure_success(resp, api.openai_api_key.trim()).await?;
+        let resp = ensure_success(resp, byok.openai_api_key.trim()).await?;
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx, Some(&self.usage)).await
     }
 
@@ -381,9 +407,7 @@ impl WarmByokClient {
             for img in &req.images {
                 let detail = if img.base64_data.len() <= 24_000 { "low" } else { "auto" };
                 let mut image = json!({"url": format!("data:{};base64,{}", img.mime_type, img.base64_data)});
-                if byok.endpoint_label != Some("Gemini") {
-                    image["detail"] = json!(detail);
-                }
+                image["detail"] = json!(detail);
                 user_parts.push(json!({"type": "image_url", "image_url": image}));
             }
             messages.push(json!({ "role": "user", "content": user_parts }));
@@ -523,8 +547,8 @@ impl WarmByokClient {
         let mut parts = Vec::with_capacity(req.images.len() + 1);
         for img in &req.images {
             parts.push(json!({
-                "inline_data": {
-                    "mime_type": img.mime_type,
+                "inlineData": {
+                    "mimeType": img.mime_type,
                     "data": img.base64_data
                 }
             }));
@@ -543,7 +567,10 @@ impl WarmByokClient {
         loop {
             let model = models.next().unwrap_or_else(|| req.model.clone());
             let last = models.peek().is_none();
-            body["generationConfig"] = gemini_generation_config(&model, req.effort);
+            let effort = if byok.endpoint_label == Some("Gemini") {
+                ReasoningEffort::None
+            } else { req.effort };
+            body["generationConfig"] = gemini_generation_config(&model, effort);
             if req.effort == ReasoningEffort::None {
                 body["generationConfig"]["responseMimeType"] = json!("application/json");
                 // Newer models may still think a little, which counts as output.
@@ -555,7 +582,7 @@ impl WarmByokClient {
             let patience = (!last).then_some(self.gemini_patience);
             let (answer, started) = self.ask_gemini(&url, key, &body, delta_tx, patience).await;
             let refusal = match &answer {
-                Ok((text, _)) if text.trim().is_empty() => Some("empty answer".to_string()),
+                Ok((text, _)) if !started && text.trim().is_empty() => Some("empty answer".to_string()),
                 // After the first word its actions may already run, so an error stands.
                 Err(e) if !started => {
                     let e = format!("{e:#}");
@@ -592,7 +619,13 @@ impl WarmByokClient {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let answer = async {
             // reqwest errors include the URL, so the key must not be part of it.
-            let resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
+            let mut resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
+            // Earlier candidates already have a stand-in. Only retry the last one, before SSE.
+            if patience.is_none() && resp.status().as_u16() == 503 {
+                drop(resp);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
+            }
             read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx), None).await
         };
         let silence = tokio::time::sleep(patience.unwrap_or_default());
