@@ -16,6 +16,7 @@ use serde_json::Value;
 #[derive(Clone)]
 pub(crate) struct VoiceRequest {
     pub reply_only: bool,
+    pub approved: std::sync::Arc<std::sync::Mutex<Option<(u64, isize, String)>>>,
     pub close_attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     destinations: Vec<String>,
     draft: bool,
@@ -47,7 +48,35 @@ impl VoiceRequest {
         let send = draft && !negated && (request.starts_with(&["send"]) || matches!(request,
             [.., "and" | "then", "send" | "submit"] |
             [.., "and" | "then", "send" | "submit", "it"]));
-        Self { close_attempted: Default::default(), destinations, reply_only, draft, send, generation, hub }
+        Self { approved: Default::default(), close_attempted: Default::default(), destinations, reply_only, draft, send, generation, hub }
+    }
+
+    pub fn risk_class(tool: &str, args: &Value, live: &UiSnapshot, label: &str) -> String {
+        let key = extract_hotkey_string(args).to_ascii_lowercase();
+        let focused = live.nodes.iter().find(|n| n.has_focus);
+        if matches!(tool, "hotkey" | "press" | "press_key" | "keypress" | "key")
+            && focused.is_some_and(|n| (is_text_box(n) || n.role == "doc") && !is_message_field(&n.name))
+            && key.split('+').all(|k| matches!(k.trim(), "shift" | "ctrl" | "control" | "home" |
+                "end" | "up" | "down" | "left" | "right" | "delete" | "del" | "backspace" | "bksp")) {
+            return "edit text".into();
+        }
+        if label == "Activate unverified control" && is_canvas_app_snap(live)
+            && live.nodes.iter().any(|n| n.is_enabled && !n.is_protected
+                && (n.name.eq_ignore_ascii_case("canvas") || n.automation_id.eq_ignore_ascii_case("canvas"))
+                && args["x"].as_i64().zip(args["y"].as_i64())
+                    .is_some_and(|(x,y)| n.rect.contains_point(x as i32, y as i32))) {
+            return "canvas input".into();
+        }
+        if label.starts_with("Activate ") && label != "Activate unverified control"
+            && hit(live, args).is_some_and(|n| !n.name.trim().is_empty()
+                && !is_consequential_label(&n.name) && !is_consequential_label(&n.automation_id)) {
+            return "activate named control".into();
+        }
+        // Preserve the specific effect for sensitive or unknown controls.
+        if label == UNLABELED || label == "Activate unverified control" {
+            return format!("{tool}:{args}");
+        }
+        format!("{tool}:{label}")
     }
 
     pub fn needs_check(&self, tool: &str, args: &Value) -> anyhow::Result<bool> {
@@ -205,7 +234,13 @@ impl CloseTarget {
         let tabs = &live.browser_tabs;
         anyhow::ensure!(!tabs.is_empty() || (!glide_uia::is_browser_process(&live.window.process_name)
             && !live.nodes.iter().any(|n| n.role == "tab")), "Cannot verify the open tabs");
-        if tab && !tabs.is_empty() {
+        let active_document = tabs.len() > 1 && live.window.process_name.eq_ignore_ascii_case("notepad.exe")
+            && (window || (keyboard && keys == "alt+f4") ||
+                (matches!(tool, "click" | "click_number") && node.is_some_and(|n|
+                    (n.name.eq_ignore_ascii_case("close") || n.name.eq_ignore_ascii_case("close tab")
+                        || n.automation_id.eq_ignore_ascii_case("CloseButton"))
+                    && n.ancestor.as_ref().is_none_or(|a| !tabs.iter().any(|t| &t.title == a && !t.is_selected)))));
+        if (tab || active_document) && !tabs.is_empty() {
             let selected: Vec<_> = tabs.iter().filter(|t| t.is_selected).collect();
             anyhow::ensure!(selected.len() == 1 && !selected[0].title.is_empty()
                 && tabs.iter().filter(|t| t.title == selected[0].title).count() == 1, "Ambiguous selected tab");
@@ -214,6 +249,10 @@ impl CloseTarget {
         }
         anyhow::ensure!(tabs.len() <= 1, "Window contains other tabs. Select the requested tab and use Ctrl+W.");
         Ok(Some(Self { hwnd, description: format!("Close window {}", live.window.title), remaining: None }))
+    }
+
+    pub fn is_tab(&self) -> bool {
+        self.remaining.is_some()
     }
 
     pub fn verified(&self, present: bool, tabs: &[glide_uia::BrowserTab]) -> bool {

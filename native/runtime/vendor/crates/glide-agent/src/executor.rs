@@ -303,7 +303,11 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         #[cfg(not(target_os = "linux"))]
         let frame_follows_keys = false;
+        if matches!(tool, "drag" | "drag_drop" | "draw_strokes") {
+            ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
+        }
         let mut closing = None;
+        let mut approved_tabs = Vec::new();
         if let Some(voice) = &self.voice {
             let generation = voice.hub.intent_generation();
             let input = voice.needs_check(tool, args)?;
@@ -352,13 +356,17 @@ impl ToolExecutor {
                     closing = crate::consent::CloseTarget::resolve(tool, args, &before, label.as_deref())?;
                 }
                 if let Some(label) = closing.as_ref().map(|c| c.description.clone()).or(label) {
-                    let ask = self.voice_prompt.as_ref().ok_or_else(|| anyhow!("Confirmation unavailable"))?;
-                    let prompt = format!("{} · {}", short_label(&label, 90), short_label(&live.window.title, 70));
-                    let response = ask(prompt)?;
-                    tokio::select! {
-                        biased;
-                        _ = voice.hub.cancelled() => anyhow::bail!("Stopped"),
-                        result = response => result.map_err(|_| anyhow!("Confirmation cancelled"))?,
+                    let grant = (generation, live.window.hwnd,
+                        crate::consent::VoiceRequest::risk_class(tool, args, &live, &label));
+                    if voice.approved.lock().unwrap().as_ref() != Some(&grant) {
+                        let ask = self.voice_prompt.as_ref().ok_or_else(|| anyhow!("Confirmation unavailable"))?;
+                        let prompt = format!("{} · {}", short_label(&label, 90), short_label(&live.window.title, 70));
+                        let response = ask(prompt)?;
+                        tokio::select! {
+                            biased;
+                            _ = voice.hub.cancelled() => anyhow::bail!("Stopped"),
+                            result = response => result.map_err(|_| anyhow!("Confirmation cancelled"))?,
+                        }
                     }
                     let fresh = self.uia.observe_foreground(160).await?;
                     voice.check(tool, args, last_snap, &fresh)?;
@@ -367,9 +375,11 @@ impl ToolExecutor {
                     if closing.is_some() {
                         anyhow::ensure!(self.uia.list_browser_tabs(fresh.window.hwnd).await? == before.browser_tabs,
                             "Confirmation expired. Tabs changed.");
+                        approved_tabs = before.browser_tabs;
                         anyhow::ensure!(!voice.close_attempted.swap(true, std::sync::atomic::Ordering::AcqRel),
                             "A close was already attempted. Check the result.");
                     }
+                    *voice.approved.lock().unwrap() = Some(grant);
                 }
                 anyhow::ensure!(generation == voice.hub.intent_generation() && !voice.hub.is_cancelled()
                     && !voice.hub.is_paused(), "Input interrupted");
@@ -530,6 +540,19 @@ impl ToolExecutor {
         check_cancel()?;
         let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
         match tool {
+            _ if closing.as_ref().is_some_and(|c| c.is_tab()) => {
+                let close = closing.as_ref().unwrap();
+                anyhow::ensure!(self.uia.list_browser_tabs(close.hwnd).await? == approved_tabs,
+                    "Confirmation expired. Tabs changed.");
+                let live = self.uia.foreground_window_info().await?;
+                anyhow::ensure!(live.hwnd == close.hwnd && !cfg.is_app_excluded(&live.process_name, &live.title),
+                    "Active window changed before closing tab");
+                check_cancel()?;
+                send_hotkey("ctrl+w")?;
+                summary = close.description.clone();
+                output = summary.clone();
+                need_dom_refresh = true;
+            }
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if url.is_empty() {
@@ -1617,7 +1640,6 @@ impl ToolExecutor {
             }
 
             "drag" => {
-                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag")?;
                 let req = parse_drag_request(args, last_snap)?;
                 let mod_prefix = req
                     .modifiers
@@ -1717,7 +1739,6 @@ impl ToolExecutor {
             }
 
             "drag_drop" => {
-                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag_drop")?;
                 // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
                 let mut src_points: Vec<(i32, i32)> = Vec::new();
                 let mut src_labels: Vec<String> = Vec::new();
@@ -1945,7 +1966,6 @@ impl ToolExecutor {
             }
 
             "draw_strokes" => {
-                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "draw_strokes")?;
                 let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
                 let strokes = parse_draw_strokes_args(args)?;
                 summary = format!("Drawing {} stroke(s)", strokes.len());

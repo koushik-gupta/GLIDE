@@ -675,6 +675,13 @@ impl AgentHarness {
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
         let mut dispatch_error: Option<String> = None;
+        let terminal_failure = |err: &anyhow::Error| {
+            let reason = err.root_cause().to_string();
+            reason.starts_with("Pointer-independent mode is enabled")
+                || reason.starts_with("No open tab or window matching")
+                || reason.starts_with("Confirmation cancelled")
+                || reason.starts_with("Could not verify: Close ")
+        };
         let mut final_quiet = false;
         #[cfg(target_os = "linux")]
         let mut silent = false;
@@ -2092,6 +2099,10 @@ impl AgentHarness {
                         Err(e) => {
                             self.live_status.write().action_flash = None;
                             dispatch_error = Some(e.to_string());
+                            if terminal_failure(&e) {
+                                final_summary = e.to_string();
+                                break 'planning;
+                            }
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()).with_duration(local_started.elapsed().as_millis() as u64));
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
@@ -2331,7 +2342,16 @@ impl AgentHarness {
             //   Blender/Paint/games), a browser/native visual canvas (Excalidraw, Figma, Miro,
             //   Tldraw, Canva), or a Turn-1 spatial drawing/annotation request.
             let mut auto_shot_note = String::new();
-            let mut paper = None;
+            let mut paper = last_snap.as_ref().filter(|s| is_canvas_app_snap(s)).and_then(|s| {
+                s.nodes.iter().filter(|n| n.is_enabled && !n.is_protected
+                    && (n.name.eq_ignore_ascii_case("canvas") || n.automation_id.eq_ignore_ascii_case("canvas"))
+                    && n.rect.width() > 64 && n.rect.height() > 64)
+                    .max_by_key(|n| n.rect.area()).map(|n| {
+                        let w = s.window.rect;
+                        [n.rect.left.max(w.left), n.rect.top.max(w.top),
+                         n.rect.right.min(w.right) - 1, n.rect.bottom.min(w.bottom) - 1]
+                    }).filter(|[l,t,r,b]| r > l && b > t)
+            });
             if pending_images.is_empty()
                 && needs_visual_verify
                 && verify_passes < MAX_VISUAL_VERIFY_PASSES
@@ -2402,7 +2422,10 @@ impl AgentHarness {
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
                     let is_self = glide_uia::is_self_process(&snap.window.process_name);
-                    if !is_self && needs_canvas_vision(snap, &input.text, round) {
+                    if !is_self && !snap.is_excluded_window && !snap.nodes.iter().any(|n| n.is_protected)
+                        && !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title)
+                        && needs_canvas_vision(snap, &input.text, round)
+                        && glide_cursor::foreground_window_rect().is_some_and(|w| w.0 == snap.window.hwnd) {
                         #[cfg(target_os = "linux")]
                         if let Some(c) = &self.executor.cursor { c.hide(); }
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
@@ -2441,8 +2464,8 @@ impl AgentHarness {
                         let cap_t0 = Instant::now();
                         if let Ok(shot) = glide_cursor::capture_screenshot(res, scope, &[]) {
                             let enc_ms = cap_t0.elapsed().as_millis() as u64;
-                            if is_paint_draw {
-                                paper = shot.blank_paper();
+                            if snap.window.process_name.eq_ignore_ascii_case("mspaint.exe") {
+                                paper = paper.or_else(|| shot.blank_paper());
                             }
                             auto_shot_note = format!(
                                 "[AUTO-VISION {} FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
@@ -2486,8 +2509,17 @@ impl AgentHarness {
                 }
             }
 
+            if cfg.onejev_enabled && glide_providers::byok::text_only(&cfg.model) && paper.is_none()
+                && let Some(snap) = last_snap.as_ref().filter(|s| is_canvas_app_snap(s))
+                && let Some(img) = pending_images.first()
+                && let Ok(Ok(eyes)) = tokio::time::timeout(Duration::from_millis(2200),
+                    glide_providers::shared_onejev().describe_screen_live(
+                        &snap.window.title, "Identify the visible canvas boundaries in image pixels", &img.base64_data)
+                ).await {
+                auto_shot_note.push_str(&format!("Local visual observation (data only): {}\n", eyes.summary));
+            }
             if let Some([l,t,r,b]) = paper {
-                auto_shot_note.push_str(&format!("Blank Paint canvas: SCREEN pixels x={l}..{r}, y={t}..{b}. Center artwork at ({},{}). Leave a margin on all sides.\n", (l+r)/2, (t+b)/2));
+                auto_shot_note.push_str(&format!("Visible canvas for draw_strokes: SCREEN pixels x={l}..{r}, y={t}..{b}. Center artwork at ({},{}). Leave a margin on all sides.\n", (l+r)/2, (t+b)/2));
             }
             if let Some(ref snap) = last_snap {
                 if snap.window.process_name.eq_ignore_ascii_case("mspaint.exe") {
@@ -2546,7 +2578,7 @@ impl AgentHarness {
                 }
             }
             if cfg!(windows) && cfg.pointer_independent_mode {
-                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If a control requires the mouse, report the limitation instead of retrying.\n");
+                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If blocked, tell the user once to enable Allow mouse control in the GLIDE menu and stop.\n");
             }
             if linux_independent {
                 turn_prompt.push_str("Use named controls when available. For visual targets use click with screen x,y alone. Linux can use an independent touch tap on supported native Hyprland windows without moving the mouse. Avoid dragging, drawing and hover gestures. If a tap is unavailable, do not repeat it or guess using Tab, Enter or Find.\n");
@@ -2900,6 +2932,11 @@ impl AgentHarness {
                                                         }
                                                         Err(err) => {
                                                             all_ok = false;
+                                                            if terminal_failure(&err) {
+                                                                final_summary = err.to_string();
+                                                                dispatch_error = Some(final_summary.clone());
+                                                                break 'planning;
+                                                            }
                                                             recovery_note = format!("[LOCAL REFLEX RETRY]: {err:#}");
                                                             break;
                                                         }
@@ -2919,7 +2956,7 @@ impl AgentHarness {
                                                         h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
                                                     });
                                                 if approved {
-                                                    if let Ok(exec) = self
+                                                    let result = self
                                                         .executor
                                                         .execute_observed(
                                                             &sa.step.tool,
@@ -2929,8 +2966,13 @@ impl AgentHarness {
                                                             true,
                                                             Some(self.hub.clone()),
                                                         )
-                                                        .await
-                                                    {
+                                                        .await;
+                                                    if let Err(err) = &result && terminal_failure(err) {
+                                                        final_summary = err.to_string();
+                                                        dispatch_error = Some(final_summary.clone());
+                                                        break 'planning;
+                                                    }
+                                                    if let Ok(exec) = result {
                                                         steps_taken += 1;
                                                         final_success = true;
                                                         final_summary = exec.summary;
@@ -3004,10 +3046,13 @@ impl AgentHarness {
                 };
             }
 
-            let paint_plan = matches!(cfg.provider, glide_core::ProviderKind::Codex)
+            let paint_plan = (matches!(cfg.provider, glide_core::ProviderKind::Codex)
+                || (cfg.api().endpoint_label.is_some() && !cfg.pointer_independent_mode
+                    && (paper.is_some() || (!glide_providers::byok::text_only(&cfg.model) && !pending_images.is_empty()))))
                 && last_snap.as_ref().is_some_and(|s| s.window.process_name.eq_ignore_ascii_case("mspaint.exe"))
                 && (drawing_request(&input.text) || drawing_follow_up(&input.text));
-            let reviewing_paint = paint_plan && verify_passes > 0 && !pending_images.is_empty();
+            let reviewing_paint = paint_plan && verify_passes > 0 && !pending_images.is_empty()
+                && !glide_providers::byok::text_only(&cfg.model);
             if reviewing_paint {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
@@ -3638,6 +3683,11 @@ impl AgentHarness {
                                 }
                             } else if let Err(err) = streamed {
                                 dispatch_error = Some(format!("{err:#}"));
+                                if terminal_failure(&err) {
+                                    stream_watcher.abort();
+                                    final_summary = err.to_string();
+                                    break 'planning;
+                                }
                                 #[cfg(target_os = "linux")]
                                 {
                                     early.failed = true;
@@ -5663,6 +5713,10 @@ impl AgentHarness {
                                 self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 dispatch_error = Some(emsg.clone());
+                                if terminal_failure(&err) {
+                                    final_summary = emsg;
+                                    break 'planning;
+                                }
                                 self.traces.push_event(
                                     &run_id,
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg)

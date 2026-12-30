@@ -270,14 +270,20 @@ impl WarmByokClient {
         // Only a rejected HTTP request is eligible. Once a stream starts, no
         // retry can replay tool calls already emitted to the agent.
         let mut alternate = byok.fallback_model.as_deref().filter(|m| *m != req.model);
-        let id = format!("{}|{}", byok.openai_base_url, req.model);
-        let resting = self.resting.lock().unwrap()
-            .get(&id).is_some_and(|until| *until > Instant::now());
+
         let mut retried = false;
         let mut current = req;
         let mut next;
         let resp = loop {
-            if !resting || alternate.is_none() {
+            let id = format!("{}|{}", byok.openai_base_url, current.model);
+            let remaining = self.resting.lock().unwrap().get(&id)
+                .and_then(|until| until.checked_duration_since(Instant::now()));
+            if let Some(wait) = remaining {
+                if alternate.is_none() {
+                    let seconds = wait.as_secs_f64().ceil() as u64;
+                    return Err(anyhow!("HTTP 429 Too Many Requests. Resets in {seconds}s."));
+                }
+            } else {
                 let resp = self.openai_request(byok, current, history, session_id)?.send().await?;
                 // A rejected HTTP request has emitted no deltas. Never restart an SSE stream.
                 // The enclosing task deadline and cancellation select remain live during sleep.
@@ -289,13 +295,16 @@ impl WarmByokClient {
                         continue;
                     }
                 }
-                if resp.status().as_u16() != 429 || alternate.is_none() {
+                if resp.status().as_u16() != 429 {
                     break resp;
                 }
                 if let Some(until) = retry_after(&resp)
                     .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)))
                 {
-                    self.resting.lock().unwrap().insert(id.clone(), until);
+                    self.resting.lock().unwrap().insert(id, until);
+                }
+                if alternate.is_none() {
+                    break resp;
                 }
             }
             let Some(model) = alternate.take() else { unreachable!() };
@@ -357,13 +366,11 @@ impl WarmByokClient {
             let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
             for img in &req.images {
                 let detail = if img.base64_data.len() <= 24_000 { "low" } else { "auto" };
-                user_parts.push(json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": format!("data:{};base64,{}", img.mime_type, img.base64_data),
-                        "detail": detail
-                    }
-                }));
+                let mut image = json!({"url": format!("data:{};base64,{}", img.mime_type, img.base64_data)});
+                if byok.endpoint_label != Some("Gemini") {
+                    image["detail"] = json!(detail);
+                }
+                user_parts.push(json!({"type": "image_url", "image_url": image}));
             }
             messages.push(json!({ "role": "user", "content": user_parts }));
         }
@@ -604,9 +611,9 @@ impl WarmByokClient {
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 const MAX_ERROR_SNIPPET_CHARS: usize = 320;
 
-const NO_SCREENSHOT: &str = "No screenshot is available. Use the supplied text and accessibility data. Do not guess visual targets.\n\n";
+const NO_SCREENSHOT: &str = "No screenshot is available. Use the supplied text, local vision and accessibility bounds. Do not guess visual targets.\n\n";
 
-fn text_only(model: &str) -> bool {
+pub fn text_only(model: &str) -> bool {
     model.rsplit('/').next().is_some_and(|id| id.starts_with("gpt-oss-"))
 }
 

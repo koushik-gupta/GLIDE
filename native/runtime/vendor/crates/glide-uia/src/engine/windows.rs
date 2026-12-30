@@ -1049,7 +1049,7 @@ fn collect_browser_tab_elements(
     )
 }
 
-/// Fast shallow child walk (max depth 6, skipping web `Document` / `ArcWebContents` subtrees)
+/// Bounded child walk (including nested Chromium tab strips, skipping web `Document` / `ArcWebContents` subtrees)
 /// that reads open browser tabs from Dia/Arc (`TabListScrollViewer` -> `ListItem`) and
 /// Chrome/Edge/Brave/Firefox (`TabItem`) even while the browser window is minimized or in the background.
 fn collect_browser_tab_elements_from_root(
@@ -1073,12 +1073,14 @@ fn collect_browser_tab_elements_from_root(
         visited: &mut usize,
         out: &mut Vec<(BrowserTab, bool, IUIAutomationElement)>,
     ) {
-        if depth > 6 || *visited > 96 || out.len() >= 48 {
+        let nested = is_browser_process(process_name) || process_name.eq_ignore_ascii_case("notepad.exe");
+        if depth > (if nested { 20 } else { 6 }) || *visited > (if nested { 384 } else { 96 }) || out.len() >= 48 {
             return;
         }
         *visited += 1;
 
-        let Ok(children) = (unsafe { elem.FindAllBuildCache(TreeScope_Children, true_cond, cache_req) }) else {
+        let Ok(children) = (unsafe { elem.FindAllBuildCache(TreeScope_Children, true_cond, cache_req)
+            .or_else(|_| elem.FindAll(TreeScope_Children, true_cond)) }) else {
             return;
         };
         let len = unsafe { children.Length().unwrap_or(0) }.min(80);
@@ -1086,7 +1088,8 @@ fn collect_browser_tab_elements_from_root(
             let Ok(child) = (unsafe { children.GetElement(i) }) else {
                 continue;
             };
-            let ct = unsafe { child.CachedControlType().map(|c| c.0).unwrap_or(0) };
+            let ct = unsafe { child.CachedControlType().or_else(|_| child.CurrentControlType())
+                .map(|c| c.0).unwrap_or(0) };
             if ct == UIA_DocumentControlTypeId.0
                 || ct == UIA_MenuBarControlTypeId.0
                 || ct == UIA_TextControlTypeId.0
@@ -1096,7 +1099,8 @@ fn collect_browser_tab_elements_from_root(
             {
                 continue;
             }
-            let name = unsafe { child.CachedName().map(|b| b.to_string()).unwrap_or_default() };
+            let name = unsafe { child.CachedName().or_else(|_| child.CurrentName())
+                .map(|b| b.to_string()).unwrap_or_default() };
             let trimmed_name = name.trim();
             if trimmed_name == "ArcWebContents" {
                 continue;
@@ -1206,6 +1210,16 @@ fn collect_browser_tab_elements_from_root(
         &mut out,
     );
 
+    if !out.iter().any(|(tab, _, _)| tab.is_selected) {
+        for (tab, _, elem) in &mut out {
+            tab.is_selected = unsafe {
+                elem.GetCurrentPattern(UIA_SelectionItemPatternId)
+                    .and_then(|p| p.cast::<IUIAutomationSelectionItemPattern>())
+                    .and_then(|p| p.CurrentIsSelected())
+                    .is_ok_and(|selected| selected.as_bool())
+            };
+        }
+    }
     // Prefer tabs from the currently active space/strip (finite rect) before background spaces
     out.sort_by_key(|(_, has_rect, _)| !*has_rect);
     Ok(out)

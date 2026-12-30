@@ -106,7 +106,8 @@ fn prepare(event: &mut glide_core::SteerEvent, continuing: bool) -> Option<bool>
             event.word_count = event.text.split_whitespace().count();
             event.stable_prefix = event.text.clone();
         }
-        DormantWakeDecision::None if continuing && audience::follow_up(&event.text) => {}
+        DormantWakeDecision::None if continuing && !audience::side_conversation(&event.text)
+            && (audience::follow_up(&event.text) || audience::can_steer_early(&event.text, true)) => {}
         _ => return None,
     }
     event.signal = classify_speech_signal(&event.text);
@@ -217,7 +218,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
         let _ = closed.send(());
     });
     let mut active_session = None;
-    let mut last_completed = std::time::Instant::now();
+    let mut last_completed = None::<std::time::Instant>;
     voice.start_listening();
     let result = async {
         let mut health = tokio::time::interval(Duration::from_millis(250));
@@ -236,23 +237,26 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
                 event = events.recv() => event?,
             };
             if initial.signal == SteerSignal::Stop {
+                last_completed = None;
                 active_session = None;
                 emergency_release_all_inputs();
                 continue;
             }
             if !initial.is_user_intent() || !initial.is_final || initial.text.trim().is_empty()
                 || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
-            if active_session.is_some() && last_completed.elapsed() >= Duration::from_secs(120) {
+            let continuing = last_completed.is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+            if !continuing {
                 active_session = None;
             }
             if super::voice_route::skip(&initial, &hub, cfg.onejev_enabled,
                     glide_providers::jev::is_aside(&initial.text)).await { continue; }
-            let Some(reply_only) = prepare(&mut initial, active_session.is_some()) else { continue };
+            let Some(reply_only) = prepare(&mut initial, continuing) else { continue };
             if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
             hub.reset_for_run();
             let window = uia.foreground_window_info().await?;
             if cfg.is_app_excluded(&window.process_name, &window.title) {
                 active_session = None;
+                last_completed = None;
                 eprintln!("Private application excluded");
                 continue;
             }
@@ -295,7 +299,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String) -> R
                 if let Some(log) = &log { log.reply(&outcome.summary, outcome.success); }
                 println!("{}", outcome.summary);
             }
-            last_completed = std::time::Instant::now();
+            last_completed = (!hub.is_cancelled()).then(std::time::Instant::now);
             active_session = outcome.filter(|o| o.success && !hub.is_cancelled());
         }
         Ok(())
