@@ -54,21 +54,43 @@ fn settings(
         vision.summary()
     );
     ensure!((1..=10).contains(&limit), "invalid step limit");
+    let kind = match provider {
+        "groq" | "ollama" | "lmstudio" => ProviderKind::OpenAiByok,
+        _ => ProviderKind::from_id(provider).ok_or_else(|| anyhow::anyhow!("unknown provider"))?,
+    };
+    let model = if model.trim().is_empty() {
+        fast.clone().filter(|m| !m.trim().is_empty())
+            .or_else(|| cfg.default_models.get(&kind).map(|(m, _)| m.clone()))
+            .or_else(|| glide_providers::discovery::fallback_models(&kind).into_iter().next().map(|m| m.id))
+            .ok_or_else(|| anyhow::anyhow!("No model configured for {provider}"))?
+    } else { model };
     cfg = AppConfig {
-        provider: ProviderKind::OpenAiByok,
+        provider: kind,
         model,
         max_steps: limit,
         confirm_dialog_enabled: true,
         pointer_independent_mode: !allow_mouse,
         local_reflex_enabled: reflex.is_ready(),
         onejev_enabled: vision.is_ready(),
-        network_health_monitoring: matches!(provider, "openai" | "groq" | "gemini"),
+        network_health_monitoring: matches!(provider, "openai" | "groq" | "gemini" | "anthropic" | "freebuff"),
 
         accounts: Vec::new(),
         byok: Default::default(),
         ..cfg
     };
+    if ProviderKind::all_byos().contains(&cfg.provider) {
+        return Ok(cfg);
+    }
     let (label, base) = match provider {
+        "anthropic" | "freebuff" => {
+            ensure!(!key.trim().is_empty(), "Missing provider credential");
+            if cfg.provider == ProviderKind::AnthropicByok {
+                cfg.byok.anthropic_api_key = key;
+            } else {
+                cfg.byok.freebuff_api_key = key;
+            }
+            return Ok(cfg);
+        }
         "openai" => ("OpenAI", "https://api.openai.com/v1"),
         "groq" => {
             cfg.byok.fallback_model = fast
@@ -79,7 +101,6 @@ fn settings(
         }
         "gemini" => {
             ensure!(!key.trim().is_empty(), "Missing provider credential");
-            cfg.provider = ProviderKind::GeminiByok;
             cfg.byok.gemini_api_key = key;
             cfg.byok.fallback_model = fast.filter(|m| m.starts_with("gemini-") && *m != cfg.model);
             cfg.byok.endpoint_label = Some("Gemini");
@@ -126,7 +147,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
     let mut cfg = settings(
         config(),
         &var("GLIDE_PROVIDER")?,
-        var("GLIDE_REASONING_MODEL")?,
+        var("GLIDE_REASONING_MODEL").unwrap_or_default(),
         var("GLIDE_FAST_MODEL").ok(),
         key,
         var("GLIDE_MAX_AGENT_STEPS")?.parse()?,
@@ -174,10 +195,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
         cfg.dom_debounce_ms,
         tokio::runtime::Handle::current(),
     )?;
-    let credential = if cfg.provider == ProviderKind::GeminiByok {
-        &cfg.api().gemini_api_key
-    } else {
-        &cfg.api().openai_api_key
+    let credential = match &cfg.provider {
+        ProviderKind::GeminiByok => cfg.api().gemini_api_key.as_str(),
+        ProviderKind::AnthropicByok => cfg.api().anthropic_api_key.as_str(),
+        ProviderKind::FreebuffByok => cfg.api().freebuff_api_key.as_str(),
+        ProviderKind::OpenAiByok => cfg.api().openai_api_key.as_str(),
+        _ => "",
     };
     let log = crate::conversation::Conversation::open(credential);
     let voice = VoiceEngine::start_with_observer(cfg.voice.clone(), hub.clone(),
@@ -330,9 +353,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     match result {
                         Ok(outcome) => Some(outcome),
                         Err(error) => {
-                            let message = error.to_string();
+                            let mut message = error.to_string();
+                            if !credential.is_empty() {
+                                message = message.replace(credential, "[redacted]");
+                            }
                             if let Some(log) = &log { log.reply(&message, false); }
-                            eprintln!("Task failed: {}", message.replace(credential, "[redacted]"));
+                            eprintln!("Task failed: {message}");
                             None
                         }
                     }

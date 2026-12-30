@@ -23,6 +23,11 @@ PROVIDERS = {
     "ollama": ("Ollama", "127.0.0.1:11434", "/v1/chat/completions", None),
     "lmstudio": ("LM Studio", "127.0.0.1:1234", "/v1/chat/completions", None),
 }
+NATIVE_PROVIDERS = {
+    **dict.fromkeys(("opencode", "codex", "antigravity", "claude", "cursor", "grok", "kiro", "pi")),
+    "anthropic": "ANTHROPIC_API_KEY",
+    "freebuff": "FREEBUFF_API_KEY",
+}
 
 
 class AssistantError(Exception):
@@ -40,7 +45,8 @@ class Routing:
 
 def _values(path):
     names = ("GLIDE_PROVIDER", "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY", "GLIDE_LLM_MODEL", "GLIDE_FAST_MODEL",
-             "GLIDE_REASONING_MODEL", "GLIDE_MAX_AGENT_STEPS", "GLIDE_MAX_RETRIES")
+             "GLIDE_REASONING_MODEL", "GLIDE_MAX_AGENT_STEPS", "GLIDE_MAX_RETRIES",
+             "ANTHROPIC_API_KEY", "FREEBUFF_API_KEY", "CODEBUFF_API_KEY")
     values = {}
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -62,11 +68,12 @@ def routing(path=ROOT / ".env"):
 def _routing(v):
     legacy = v["GLIDE_LLM_MODEL"]
     provider = (v.get("GLIDE_PROVIDER") or "groq").lower()
-    if provider not in PROVIDERS:
+    native = provider in NATIVE_PROVIDERS
+    if provider not in PROVIDERS and not native:
         raise AssistantError("Unknown GLIDE_PROVIDER.")
-    fast = v["GLIDE_FAST_MODEL"] or legacy or Routing.fast
-    reasoning = v["GLIDE_REASONING_MODEL"] or legacy or Routing.reasoning
-    if not all(re.fullmatch(r"[A-Za-z0-9._/:-]{1,120}", m) for m in (fast, reasoning)):
+    fast = v["GLIDE_FAST_MODEL"] or legacy or ("" if native else Routing.fast)
+    reasoning = v["GLIDE_REASONING_MODEL"] or legacy or ("" if native else Routing.reasoning)
+    if not all(re.fullmatch(r"[A-Za-z0-9._/:-]{1,120}", m) for m in (fast, reasoning) if m):
         raise AssistantError("Invalid GLIDE model name.")
     steps = v["GLIDE_MAX_AGENT_STEPS"] or "10"
     retries = v["GLIDE_MAX_RETRIES"] or "2"
@@ -83,11 +90,14 @@ def settings(path=ROOT / ".env"):
 def _credentials(path):
     values = _values(path)
     config = _routing(values)
-    if config.provider != "groq" and not values["GLIDE_LLM_MODEL"] and not (
+    if config.provider in PROVIDERS and config.provider != "groq" and not values["GLIDE_LLM_MODEL"] and not (
             values["GLIDE_FAST_MODEL"] and values["GLIDE_REASONING_MODEL"]):
         raise AssistantError("Choose GLIDE_LLM_MODEL for this provider.")
-    variable = PROVIDERS[config.provider][3]
+    variable = (NATIVE_PROVIDERS[config.provider] if config.provider in NATIVE_PROVIDERS
+                else PROVIDERS[config.provider][3])
     key = values.get(variable, "")
+    if config.provider == "freebuff" and not key:
+        key = values["CODEBUFF_API_KEY"]
     if variable and not re.fullmatch(r"[A-Za-z0-9_.-]{16,256}", key):
         raise AssistantError(f"Set {variable} in the project root .env and restart.")
     return key, config
@@ -117,6 +127,8 @@ def ask(question, *, system=SYSTEM, response_format=None, tier=None, history=(),
     if not 1 <= len(question) <= 4000:
         raise AssistantError("Use 1 to 4000 characters.")
     key, config = _credentials(ROOT / ".env")
+    if config.provider in NATIVE_PROVIDERS:
+        raise AssistantError("This provider requires the resident native assistant.")
     expected = getattr(agent_requests.current.get(), "provider", None)
     if expected and expected != config.provider:
         raise AssistantError("Model provider changed. Restart GLIDE to use it.")

@@ -1589,9 +1589,8 @@ def run(args, link=None):
                                  "--voice-controls", *(["--hands-free"] if args.hands_free else []),
                                  "--parent-pid", str(os.getpid()),
                                  "--endpoint", endpoint],
-                                env={k: v for k, v in os.environ.items() if k.upper() not in {
-                                    "GROQ_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY",
-                                    "GLIDE_PROVIDER_KEY", "GLIDE_VISION_API_KEY"}})
+                                env={k: v for k, v in os.environ.items()
+                                     if not k.upper().endswith("_API_KEY") and k.upper() != "GLIDE_PROVIDER_KEY"})
         stack.callback(stop_engine, proc)
         client = InputClient(endpoint=endpoint, auto_reconnect=False, auto_recover_quarantine=False)
         stack.callback(close_session, client)
@@ -1612,14 +1611,19 @@ def run(args, link=None):
             from glide_assistant import _credentials
             key_value, config = _credentials(ROOT / ".env")
             env = {k: v for k, v in os.environ.items() if k.upper() in {
-                "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATH",
+                "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATH", "PATHEXT", "COMSPEC",
                 "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
                 "GLIDE_REFLEX_MODEL", "GLIDE_LOCAL_NGL", "GLIDE_VISION_MODEL", "GLIDE_VISION_MMPROJ",
                 "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS", "GLIDE_ALLOW_MOUSE"}}
-            env.update(GLIDE_PROVIDER=config.provider, GLIDE_PROVIDER_KEY=key_value,
+            env.update(GLIDE_PROVIDER=config.provider,
                        GLIDE_CONVERSATION_LOG="0" if getattr(args, "no_conversation_log", False) else "1",
-                       GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout),
-                       GLIDE_REASONING_MODEL=config.reasoning, GLIDE_FAST_MODEL=config.fast)
+                       GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout))
+            if key_value:
+                env["GLIDE_PROVIDER_KEY"] = key_value
+            if config.reasoning:
+                env["GLIDE_REASONING_MODEL"] = config.reasoning
+            if config.fast:
+                env["GLIDE_FAST_MODEL"] = config.fast
             if config.provider == "groq" and key_value:
                 # Forward optional credentials only to the resident process.
                 names = ("GEMINI_API_KEY", "GLIDE_VISION_API_KEY", "GLIDE_VISION_PROVIDER", "GLIDE_VISION_MODEL")
