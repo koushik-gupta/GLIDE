@@ -67,6 +67,17 @@ jobs:
             results.xml
             build/Testing/Temporary/LastTest.log
 
+  native-runtime-windows:
+    name: Build GLIDE Windows voice runtime
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python tools/build_native.py
+
   ui-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
