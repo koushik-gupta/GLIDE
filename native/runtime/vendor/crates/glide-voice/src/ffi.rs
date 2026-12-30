@@ -428,6 +428,7 @@ fn join_clauses(left: &str, right: &str) -> String {
 /// (Moonshine Medium Streaming, Nemotron 3.5 Streaming, Parakeet, etc.).
 pub struct TranscribeEngine {
     _lib: Library,
+    cpu_retry: Option<(std::path::PathBuf, std::path::PathBuf, i32)>,
     session: *mut c_void,
     version: String,
     model_family: SttModelFamily,
@@ -456,14 +457,50 @@ pub struct TranscribeEngine {
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
 
+// The transcription ABI has no allocation cap. Only attempt offload when
+// Windows reports space for the weights, scratch buffers and a vision reserve.
+#[cfg(windows)]
+fn vulkan_headroom(model: &Path) -> bool {
+    use windows::{core::Interface, Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO,
+    }};
+    let Ok(file) = model.metadata() else { return false };
+    let required = file.len().saturating_mul(2).saturating_add(3 * 1024 * 1024 * 1024);
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
+        for index in 0..16 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if (desc.DedicatedVideoMemory as u64) < required { continue; }
+            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else { continue };
+            let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory).is_ok()
+                && memory.Budget.saturating_sub(memory.CurrentUsage) >= required {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &glide_core::VoiceConfig) -> Result<Self> {
-        let mut engine = Self::load(
-            Path::new(&cfg.transcribe_dll_path),
-            Path::new(&cfg.stt_model_path),
-            cfg.n_threads,
-            cfg.use_vulkan,
-        )?;
+        let model = Path::new(&cfg.stt_model_path);
+        let load = |gpu| Self::load(Path::new(&cfg.transcribe_dll_path), model, cfg.n_threads, gpu);
+        #[cfg(windows)]
+        let gpu = cfg.use_vulkan && vulkan_headroom(model);
+        #[cfg(not(windows))]
+        let gpu = cfg.use_vulkan;
+        let mut engine = if gpu {
+            load(true).or_else(|_| {
+                eprintln!("Vulkan STT initialization failed. Retrying on CPU.");
+                load(false)
+            })?
+        } else {
+            if cfg.use_vulkan { eprintln!("Insufficient or unknown video memory budget. Using CPU STT."); }
+            load(false)?
+        };
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
         engine.romanian_speech = cfg.romanian_speech;
         Ok(engine)
@@ -578,6 +615,7 @@ impl TranscribeEngine {
 
             Ok(Self {
                 _lib: lib,
+                cpu_retry: use_vulkan.then(|| (dll_path.to_owned(), model_path.to_owned(), n_threads)),
                 session,
                 version,
                 model_family,
@@ -649,6 +687,18 @@ impl TranscribeEngine {
                 &run_params,
             );
             if !self.model_family.has_transcript(rc) {
+                // Some Vulkan scratch allocations are deferred until the first decode.
+                // Preserve the current window and retry its audio only once, locally.
+                if let Some((dll, model, threads)) = self.cpu_retry.take() {
+                    eprintln!("Vulkan STT decode failed. Switching to CPU.");
+                    let mut cpu = Self::load(&dll, &model, threads, false)?;
+                    cpu.cohere_vietnamese = self.cohere_vietnamese;
+                    cpu.romanian_speech = self.romanian_speech;
+                    cpu.stream_active = self.stream_active;
+                    std::mem::swap(&mut cpu.moonshine_window, &mut self.moonshine_window);
+                    *self = cpu;
+                    return self.run_oneshot(samples_16k);
+                }
                 return Err(anyhow!(
                     "transcribe_run failed: {}",
                     status_to_str(self.fn_status_string, rc)

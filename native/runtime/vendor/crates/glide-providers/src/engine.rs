@@ -791,12 +791,12 @@ impl ProviderEngine {
     }
 
     async fn get_or_connect_acp(&self, kind: ProviderKind) -> Result<Arc<WarmAcpClient>> {
-        {
-            let guard = self.warm_acp.lock().await;
-            if let Some(existing) = guard.get(&(kind.clone(), self.account)) {
-                if existing.is_alive().await {
-                    return Ok(Arc::clone(existing));
-                }
+        // Startup prewarming and the first spoken turn can arrive together.
+        // Serialize connection so a late warm-up cannot replace a live client.
+        let mut clients = self.warm_acp.lock().await;
+        if let Some(existing) = clients.get(&(kind.clone(), self.account)) {
+            if existing.is_alive().await {
+                return Ok(Arc::clone(existing));
             }
         }
 
@@ -805,10 +805,7 @@ impl ProviderEngine {
             Self::cli_startup_label(&kind).unwrap_or("Starting CLI…"),
         );
         let connected = Arc::new(WarmAcpClient::connect(kind.clone(), self.account).await?);
-        self.warm_acp
-            .lock()
-            .await
-            .insert((kind, self.account), Arc::clone(&connected));
+        clients.insert((kind, self.account), Arc::clone(&connected));
         Ok(connected)
     }
 }

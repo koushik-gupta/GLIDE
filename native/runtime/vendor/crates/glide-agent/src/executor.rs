@@ -284,6 +284,7 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         #[cfg(not(target_os = "linux"))]
         let frame_follows_keys = false;
+        anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()), "Cancelled by user");
         anyhow::ensure!(!self.reply_only || matches!(tool, "inspect" | "screenshot" | "list_windows" | "list_apps" | "done"),
             "Conversational replies cannot control the desktop");
         anyhow::ensure!(!last_snap.is_some_and(|s| s.is_excluded_window

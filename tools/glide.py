@@ -172,6 +172,7 @@ def run(args, link=None):
             env_mouse = "1" if os.getenv("GLIDE_ALLOW_MOUSE") == "1" else "0"
             model = config.reasoning or config.fast or ""
             chord_down = muted = False
+            last_recovery = None
         session = stack.enter_context(ExitStack())
         stack.callback(control.release)
         if link is None:
@@ -218,7 +219,20 @@ def run(args, link=None):
                 enabled = control.assistant_active and not muted
                 mouse = ("1" if link.allow_mouse.is_set() else "0") if link else env_mouse
                 if runtime and runtime.poll() is not None:
-                    raise RuntimeError(f"Native runtime exited ({runtime.returncode}). Check the console.")
+                    now = perf_counter()
+                    if runtime.returncode != 75 and not (runtime.returncode & 0x80000000):
+                        raise RuntimeError(f"Native runtime exited ({runtime.returncode}). Check the console.")
+                    if last_recovery is not None and now - last_recovery < 10:
+                        raise RuntimeError("Native runtime repeatedly failed. Stopped for safety.")
+                    last_recovery = now
+                    if runtime.returncode != 75:
+                        args.rust_vulkan = False
+                    if speaker:
+                        speaker.cancel.set()
+                    pending_speech = ""
+                    detail = "Native task interrupted. Restarting voice control."
+                    session.close()
+                    runtime = None
                 if runtime and (not enabled or env["GLIDE_ALLOW_MOUSE"] != mouse or key in (88, 120)):
                     if speaker:
                         speaker.cancel.set()

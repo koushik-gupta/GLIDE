@@ -60,8 +60,10 @@ impl Turn {
 
 enum Event {
     Speech(u64, String, String, Vec<f32>),
+    Checking(u64),
     Begin(u64, String, String),
     Reply(Value),
+    Abort(&'static str, mpsc::Sender<()>),
     Close,
 }
 
@@ -98,8 +100,11 @@ impl Conversation {
         let writer = thread::Builder::new().name("conversation-log".into()).spawn(move || {
             let mut pending = VecDeque::new();
             let mut turn = None;
+            let mut checking = None;
+            let mut accepted = 0;
             while let Ok((ms, event)) = rx.recv() {
                 let mut pcm = None;
+                let mut ack = None;
                 let mut item = match event {
                     Event::Speech(id, source, text, samples) => {
                         if turn.is_none() && source == "voice" {
@@ -108,13 +113,31 @@ impl Conversation {
                             pending.push_back((id, samples));
                             continue;
                         }
+                        if turn.is_none() { continue; }
                         pcm = Some((id, samples));
                         json!({"event":"user","source":source,"text":text,"utterance_id":id})
                     }
+                    Event::Checking(id) => {
+                        checking = Some(id);
+                        accepted = ms;
+                        continue;
+                    }
                     Event::Begin(id, text, goal) => {
+                        checking = None;
                         turn = Some(id);
+                        accepted = ms;
                         pcm = pending.iter().position(|(n,_)| *n == id).and_then(|i| pending.remove(i));
                         json!({"event":"user","source":"voice","text":text,"goal":goal,"utterance_id":id})
+                    }
+                    Event::Abort(reason, done) => {
+                        if turn.is_none() { turn = checking.take(); }
+                        if turn.is_none() {
+                            let _ = done.send(());
+                            continue;
+                        }
+                        ack = Some(done);
+                        json!({"event":"assistant","source":"native","text":reason,"success":false,
+                               "total_ms":ms.saturating_sub(accepted)})
                     }
                     Event::Reply(value) => value,
                     Event::Close => json!({"event":"end"}),
@@ -144,6 +167,10 @@ impl Conversation {
                     break;
                 }
                 if item["event"] == "assistant" { turn = None; }
+                if let Some(done) = ack {
+                    let _ = file.flush();
+                    let _ = done.send(());
+                }
                 if item["event"] == "end" { break; }
             }
         })?;
@@ -166,6 +193,16 @@ impl Conversation {
         let _ = self
             .tx
             .send((self.start.elapsed().as_millis() as u64, event));
+    }
+
+    pub fn checking(&self, id: u64) {
+        self.send(Event::Checking(id));
+    }
+
+    pub fn abort(&self, reason: &'static str) {
+        let (done, written) = mpsc::channel();
+        self.send(Event::Abort(reason, done));
+        let _ = written.recv_timeout(std::time::Duration::from_millis(250));
     }
 
     pub fn observer(&self) -> SpeechObserver {
@@ -225,6 +262,36 @@ fn save_wav(folder: &Path, id: u64, samples: &[f32]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_closes_one_turn_even_when_foreground_check_stalls() {
+        let root = std::env::temp_dir().join(format!("glide-deadline-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let log = Conversation::create(&root, "", "").unwrap();
+            log.checking(18);
+            log.abort("Cannot inspect foreground window");
+            log.checking(19);
+            log.begin(19, "draw", "draw");
+            log.abort("Task timed out");
+            log.abort("Stopped");
+            log.begin(20, "open", "open");
+            log.reply("Opened the editor", true, &Turn::new(None));
+        }
+        let path = fs::read_dir(&root).unwrap().map(|p| p.unwrap().path())
+            .find(|p| p.is_file()).unwrap();
+        let replies: Vec<Value> = fs::read_to_string(path).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["event"] == "assistant").collect();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["turn_id"], 18);
+        assert_eq!(replies[1]["turn_id"], 19);
+        assert_eq!(replies[1]["success"], false);
+        assert_eq!(replies[1]["text"], "Task timed out");
+        assert_eq!(replies[2]["turn_id"], 20);
+        assert_eq!(replies[2]["text"], "Opened the editor");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn records_only_admitted_turns_and_drains_clips_on_close() {

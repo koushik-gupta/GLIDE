@@ -15,6 +15,66 @@ fn stop(hub: &SteeringHub) {
     emergency_release_all_inputs();
 }
 
+// A blocked Win32 call cannot be cancelled by dropping a Tokio future. Never
+// reset the hub under a detached worker. The tracking host replaces this process.
+fn restart(hub: &SteeringHub, log: Option<&crate::conversation::Conversation>, reason: &'static str) -> ! {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if EXITING.swap(true, Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(400));
+        std::process::exit(75);
+    }
+    // A driver or a panic while holding an input lock must not trap recovery itself.
+    let _ = std::thread::Builder::new().spawn(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(75);
+    });
+    stop(hub);
+    if let Some(log) = log { log.abort(reason); }
+    emergency_release_all_inputs();
+    std::process::exit(75)
+}
+
+struct Deadline(std::sync::mpsc::Sender<()>, Option<std::thread::JoinHandle<()>>);
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        // No watchdog from the previous turn may observe the next turn's Stop.
+        let _ = self.0.send(());
+        if let Some(worker) = self.1.take() { let _ = worker.join(); }
+    }
+}
+
+fn watch_turn(hub: SteeringHub, log: Option<Arc<crate::conversation::Conversation>>, seconds: u64)
+    -> std::io::Result<Deadline>
+{
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    let (guard, done) = channel();
+    let worker = std::thread::Builder::new().name("turn-deadline".into()).spawn(move || loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match done.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Err(RecvTimeoutError::Timeout) => {}
+            _ => return,
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
+            if [VK_CONTROL.0, VK_SHIFT.0, b'Q' as u16].iter()
+                .all(|&key| unsafe { GetAsyncKeyState(key as i32) < 0 }) {
+                restart(&hub, log.as_deref(), "Emergency stop");
+            }
+        }
+        if hub.is_cancelled() {
+            restart(&hub, log.as_deref(), "Stopped");
+        }
+        if std::time::Instant::now() >= deadline {
+            restart(&hub, log.as_deref(), "Task timed out");
+        }
+    })?;
+    Ok(Deadline(guard, Some(worker)))
+}
+
 struct Cleanup(SteeringHub);
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -186,9 +246,6 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             "Missing voice pack file: {path}"
         );
     }
-    std::panic::set_hook(Box::new(|_| {
-        emergency_release_all_inputs();
-    }));
     let hub = SteeringHub::new();
     let _cleanup = Cleanup(hub.clone());
     #[cfg(windows)]
@@ -214,14 +271,25 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
         _ => "",
     };
     let log = crate::conversation::Conversation::open(credential, cfg.byok.vision.as_ref().map_or("", |v| v.key.as_str()));
+    let log = log.map(Arc::new);
+    let panic_log = log.as_ref().map(Arc::downgrade);
+    let panic_hub = hub.clone();
+    std::panic::set_hook(Box::new(move |_| {
+        let log = panic_log.as_ref().and_then(std::sync::Weak::upgrade);
+        restart(&panic_hub, log.as_deref(), "Native task panicked");
+    }));
     let voice = VoiceEngine::start_with_observer(cfg.voice.clone(), hub.clone(),
         log.as_ref().map(|l| l.observer()));
     // Only marked presentation lines go to the island. Never speak runtime diagnostics.
-    let emit = |kind: &str, text: &str| {
+    let redact = |text: &str| {
         let mut clean = text.to_owned();
         for secret in [credential, cfg.byok.vision.as_ref().map_or("", |v| v.key.as_str())] {
             if !secret.is_empty() { clean = clean.replace(secret, "[redacted]"); }
         }
+        clean
+    };
+    let emit = |kind: &str, text: &str| {
+        let clean = redact(text);
         if feedback.is_some() {
             println!("GLIDE\t{kind}\t{}", serde_json::Value::String(clean));
         } else if matches!(kind, "reply" | "error") {
@@ -328,27 +396,42 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             if !initial.is_user_intent() || !initial.is_final || initial.text.trim().is_empty()
                 || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
             let continuing = last_completed.is_some_and(|t| t.elapsed() < Duration::from_secs(120));
-            if !continuing {
-                active_session = None;
-            }
             if super::voice_route::skip(&initial, &hub, cfg.onejev_enabled,
                     glide_providers::jev::is_aside(&initial.text)).await { continue; }
             let bare = matches!(glide_voice::steerer::classify_dormant_wake(&initial.text, "GLIDE"),
                 glide_voice::steerer::DormantWakeDecision::AmbiguousBare);
             let Some(reply_only) = prepare(&mut initial, continuing) else { continue };
             if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            hub.reset_for_run();
+            if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
             let timing = crate::conversation::Turn::new(initial.stt_final_ms);
+            // Record only the id until UIA clears the foreground privacy check.
+            if let Some(log) = &log { log.checking(initial.utterance.unwrap_or_default()); }
+            let _deadline = watch_turn(hub.clone(), log.clone(), seconds)?;
             voice.speech_guard().cancel_on_barge_in();
             emit("interrupt", "");
-            hub.reset_for_run();
-            let window = uia.foreground_window_info().await?;
+            let window = match uia.foreground_window_info().await {
+                Ok(window) => window,
+                Err(_) => {
+                    emergency_release_all_inputs();
+                    active_session = None;
+                    last_completed = None;
+                    if let Some(log) = &log { log.abort("Cannot inspect foreground window"); }
+                    emit("error", "Cannot inspect foreground window");
+                    continue;
+                }
+            };
             if cfg.is_app_excluded(&window.process_name, &window.title) {
                 active_session = None;
                 last_completed = None;
+                if let Some(log) = &log { log.abort("Private application excluded"); }
                 emit("error", "Private application excluded");
                 continue;
             }
-            if hub.is_cancelled() || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            if hub.is_cancelled() || initial.queued_epoch != Some(hub.cancel_epoch()) {
+                if let Some(log) = &log { log.abort("Stopped"); }
+                continue;
+            }
             if let Some(log) = &log {
                 log.begin(initial.utterance.unwrap_or_default(), initial.raw_transcript.as_deref().unwrap_or(&initial.text), &initial.text);
             }
@@ -361,49 +444,33 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             agent.executor.reply_only = reply_only;
             let outcome = tokio::select! {
                 biased;
-                _ = &mut shutdown => {
-                    if let Some(log) = &log { log.reply("Session closed", false, &timing); }
-                    break;
-                }
-                _ = hub.cancelled() => {
-                    emit("stop", "Stopped");
-                    if let Some(log) = &log { log.reply("Stopped", false, &timing); }
-                    None
-                }
-                _ = tokio::time::sleep(Duration::from_secs(seconds)) => {
-                    stop(&hub);
-                    emit("error", "Task timed out");
-                    if let Some(log) = &log { log.reply("Task timed out", false, &timing); }
-                    None
-                }
+                _ = &mut shutdown => restart(&hub, log.as_deref(), "Session closed"),
+                _ = hub.cancelled() => restart(&hub, log.as_deref(), "Stopped"),
                 result = glide_core::trace::VOICE_STAGE.scope(timing.observer(),
                     agent.run_with_events(initial, cfg.clone(), None, active_session.as_ref(), &mut events)) =>
                     match result {
                         Ok(outcome) => Some(outcome),
                         Err(error) => {
-                            let mut message = error.to_string();
-                            if !credential.is_empty() {
-                                message = message.replace(credential, "[redacted]");
-                            }
+                            let message = redact(&error.to_string());
                             emit("error", &format!("Task failed: {message}"));
                             if let Some(log) = &log { log.reply("Task failed", false, &timing); }
                             None
                         }
                     }
             };
+            if hub.is_cancelled() {
+                restart(&hub, log.as_deref(), "Stopped");
+            }
             if outcome.is_none() {
                 events = hub.subscribe();
             }
             emergency_release_all_inputs();
             if let Some(ref outcome) = outcome {
-                if !hub.is_cancelled() {
-                    speech_end = speak(&outcome.summary);
-                }
-                // Provider output can reproduce arbitrary private screen text.
-                if let Some(log) = &log {
-                    let ok = outcome.success && !hub.is_cancelled();
-                    log.reply(if ok { "Completed" } else { "Stopped or failed" }, ok, &timing);
-                }
+                let summary = redact(&outcome.summary).split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut brief: String = summary.chars().take(500).collect();
+                if brief.len() < summary.len() { brief.push('…'); }
+                speech_end = speak(&brief);
+                if let Some(log) = &log { log.reply(&brief, outcome.success, &timing); }
             }
             last_completed = (!hub.is_cancelled()).then(std::time::Instant::now);
             active_session = outcome.filter(|o| o.success && !hub.is_cancelled());

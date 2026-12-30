@@ -755,7 +755,12 @@ impl AgentHarness {
         let mut offline_attempts = 0u8;
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
-        let mut model_ready = cfg.saves_model_requests() || providers.is_ready_cached(
+        // A live, previously successful session already answered a real request.
+        // A readiness probe starts a new provider session and evicts that context.
+        let warm = same_acp_context && !cfg.provider.is_byok()
+            && resume.is_some_and(|p| p.success && p.cancel_epoch == cancel_epoch)
+            && providers.is_cli_warm(&cfg.provider).await;
+        let mut model_ready = warm || cfg.saves_model_requests() || providers.is_ready_cached(
             &cfg.provider,
             cfg.api(),
             &cfg.model,

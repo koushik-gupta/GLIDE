@@ -1067,9 +1067,13 @@ pub fn send_hotkey(combo: &str) -> Result<()> {
         hold_synthetic_escape(220);
     }
     if vks.len() == 1 {
+        track_key_down(vks[0].0);
+        let mut held = ModifierReleaseGuard(vec![vks[0]]);
         send_inputs(&[vk_input(vks[0], false)])?;
         std::thread::sleep(Duration::from_millis(8));
         send_inputs_raw(&[vk_input(vks[0], true)])?;
+        untrack_key(vks[0].0);
+        held.0.clear();
         if sends_escape {
             hold_synthetic_escape(180);
         }
@@ -1080,18 +1084,26 @@ pub fn send_hotkey(combo: &str) -> Result<()> {
     let main_vk = main_keys[0];
 
     let mod_downs: Vec<INPUT> = mods.iter().map(|&vk| vk_input(vk, false)).collect();
-    send_inputs(&mod_downs)?;
     let mut held = ModifierReleaseGuard(mods.to_vec());
+    for vk in mods { track_key_down(vk.0); }
+    send_inputs(&mod_downs)?;
     std::thread::sleep(Duration::from_millis(10));
 
+    track_key_down(main_vk.0);
+    held.0.push(main_vk);
     send_inputs(&[vk_input(main_vk, false)])?;
     std::thread::sleep(Duration::from_millis(10));
     send_inputs_raw(&[vk_input(main_vk, true)])?;
+    untrack_key(main_vk.0);
+    held.0.pop();
     std::thread::sleep(Duration::from_millis(6));
 
     let mod_ups: Vec<INPUT> = mods.iter().rev().map(|&vk| vk_input(vk, true)).collect();
     let res = send_inputs_raw(&mod_ups);
-    if res.is_ok() { held.0.clear(); }
+    if res.is_ok() {
+        for vk in mods { untrack_key(vk.0); }
+        held.0.clear();
+    }
     if sends_escape {
         hold_synthetic_escape(180);
     }

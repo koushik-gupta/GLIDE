@@ -532,9 +532,18 @@ impl WarmAcpClient {
         let mut attempts = 0usize;
         loop {
             attempts += 1;
-            let need_new = force_new_session || self.active_session_id.lock().await.is_none();
+            let active = if force_new_session { None } else { self.active_session_id.lock().await.clone() };
+            let need_new = active.is_none();
             let mut warm = !need_new;
-            let session_id = if need_new {
+            let session_id = if let Some(sid) = active {
+                let model_changed = *self.current_model.lock().await != req.model;
+                let effort_changed = *self.current_effort.lock().await != req.effort;
+                if model_changed || effort_changed {
+                    self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null, true)
+                        .await?;
+                }
+                sid
+            } else {
                 let inferred = infer_effort_from_model(&req.model).unwrap_or(req.effort);
                 let popped = {
                     let mut guard = self.standby_session.lock().await;
@@ -561,15 +570,6 @@ impl WarmAcpClient {
                     sid
                 };
                 *self.active_session_id.lock().await = Some(sid.clone());
-                sid
-            } else {
-                let sid = self.active_session_id.lock().await.clone().unwrap();
-                let model_changed = *self.current_model.lock().await != req.model;
-                let effort_changed = *self.current_effort.lock().await != req.effort;
-                if model_changed || effort_changed {
-                    self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null, true)
-                        .await?;
-                }
                 sid
             };
 
