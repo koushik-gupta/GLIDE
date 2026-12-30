@@ -201,24 +201,18 @@ impl Drop for BatchCursorScope {
         if !self.active {
             return;
         }
-        let restore_pt = {
-            let mut guard = BATCH_CURSOR_STATE.lock();
-            if let Some((depth, pt)) = guard.as_mut() {
-                if *depth > 1 {
-                    *depth -= 1;
-                    None
-                } else {
-                    let pt = *pt;
-                    *guard = None;
-                    SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
-                    pt
-                }
-            } else {
-                None
+        let mut guard = BATCH_CURSOR_STATE.lock();
+        if let Some((depth, pt)) = guard.as_mut() {
+            if *depth > 1 {
+                *depth -= 1;
+                return;
             }
-        };
-        if let Some((x, y)) = restore_pt {
-            platform::set_cursor_pos(x, y);
+            // Restoration is itself a synthetic move.
+            if let Some((x, y)) = *pt {
+                platform::set_cursor_pos(x, y);
+            }
+            *guard = None;
+            SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
         }
     }
 }

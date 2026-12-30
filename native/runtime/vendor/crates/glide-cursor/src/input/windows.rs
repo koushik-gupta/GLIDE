@@ -377,9 +377,10 @@ impl Drop for ModifierReleaseGuard {
 
 impl MouseButtonReleaseGuard {
     fn release_now(&mut self) -> Result<()> {
-        if let Some((btn, up_flag)) = self.0.take() {
+        if let Some((btn, up_flag)) = self.0 {
+            send_inputs_raw(&[mouse_button_input(up_flag)])?;
+            self.0 = None;
             untrack_button(btn);
-            send_inputs(&[mouse_button_input(up_flag)])?;
         }
         Ok(())
     }
@@ -389,7 +390,35 @@ impl Drop for MouseButtonReleaseGuard {
     fn drop(&mut self) {
         if let Some((btn, up_flag)) = self.0.take() {
             untrack_button(btn);
-            let _ = send_inputs(&[mouse_button_input(up_flag)]);
+            let _ = send_inputs_raw(&[mouse_button_input(up_flag)]);
+        }
+    }
+}
+
+// The tracking loop holds this session mutex only while updating the pointer.
+struct PointerLease(windows::Win32::Foundation::HANDLE);
+
+impl PointerLease {
+    fn acquire() -> Result<Option<Self>> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{OpenMutexW, WaitForSingleObject, MUTEX_ALL_ACCESS};
+        let Ok(name) = std::env::var("GLIDE_POINTER_MUTEX") else { return Ok(None) };
+        let name = windows::core::HSTRING::from(name.as_str());
+        let handle = unsafe { OpenMutexW(MUTEX_ALL_ACCESS, false, &name) }?;
+        let status = unsafe { WaitForSingleObject(handle, 1500) };
+        if status != WAIT_OBJECT_0 && status != WAIT_ABANDONED {
+            unsafe { let _ = CloseHandle(handle); }
+            anyhow::bail!("Could not acquire the tracking pointer");
+        }
+        Ok(Some(Self(handle)))
+    }
+}
+
+impl Drop for PointerLease {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
         }
     }
 }
@@ -405,6 +434,8 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     cursor: Option<&crate::CursorAnimator>,
     cancelled: F,
 ) -> Result<()> {
+    let _lease = PointerLease::acquire()?;
+    anyhow::ensure!(!cancelled(), "Drag cancelled by user");
     let button = opts.button.unwrap_or(MouseButton::Left);
     let use_relative = opts.relative || button == MouseButton::Middle;
     let _start = PointerTarget::at(window, fx, fy)?;
@@ -793,14 +824,23 @@ pub fn draw_paced(
     if strokes.is_empty() {
         return Err(anyhow!("draw_strokes requires at least one stroke"));
     }
+    let _lease = PointerLease::acquire()?;
+    anyhow::ensure!(!cancelled(), "Drawing cancelled");
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
     }
     let _batch = BatchCursorScope::enter();
     let mut drawn = 0usize;
 
+    let check = |drawn: usize| -> Result<()> {
+        anyhow::ensure!(!cancelled(), "Drawing cancelled after {drawn} complete strokes");
+        anyhow::ensure!(window == 0 || unsafe { GetForegroundWindow().0 as isize == window },
+            "Drawing lost focus after {drawn} complete strokes");
+        Ok(())
+    };
+
     for raw in strokes {
-        if cancelled() {return Err(anyhow!("Drawing cancelled"));}
+        check(drawn)?;
         if raw.len() < 2 {
             continue;
         }
@@ -819,31 +859,20 @@ pub fn draw_paced(
         send_inputs(&[mouse_abs_input(first.0, first.1, Default::default())])?;
         if let Some(c) = cursor { c.follow(first.0, first.1); }
         std::thread::sleep(Duration::from_millis(5));
-        send_inputs(&[mouse_abs_input(first.0, first.1, MOUSEEVENTF_LEFTDOWN)])?;
+        check(drawn)?;
+        send_inputs(&[mouse_button_input(MOUSEEVENTF_LEFTDOWN)])?;
+        track_button_down(MouseButton::Left);
+        let mut button = MouseButtonReleaseGuard(Some((MouseButton::Left, MOUSEEVENTF_LEFTUP)));
         std::thread::sleep(Duration::from_millis(6));
 
-        // One SendInput packet per stroke prevents physical mouse moves from being
-        // interleaved between vertices. Keep each vertex visible to WM_MOUSEMOVE.
+        // Deliver vertices separately so the canvas can consume corners before button-up.
         use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE;
-        let mut packet = Vec::with_capacity(dense.len() + 1);
         for &(px, py) in &dense[1..] {
-            packet.push(mouse_abs_input(px, py, MOUSEEVENTF_MOVE_NOCOALESCE));
+            check(drawn)?;
+            send_inputs(&[mouse_abs_input(px, py, MOUSEEVENTF_MOVE_NOCOALESCE)])?;
+            std::thread::sleep(Duration::from_millis(if browser { 12 } else { 3 }));
         }
-        packet.push(mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP));
-        // Browser canvases coalesce pointer moves into animation frames. Preserve
-        // corners and endpoints instead of delivering a whole path in one frame.
-        let sent = if browser {
-            packet.chunks(1).try_for_each(|sample| {
-                if cancelled() {return Err(anyhow!("Drawing cancelled"));}
-                send_inputs(sample)?;
-                std::thread::sleep(Duration::from_millis(12));
-                Ok::<(),anyhow::Error>(())
-            })
-        } else { send_inputs(&packet) };
-        if let Err(err) = sent {
-            let _ = send_inputs(&[mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP)]);
-            return Err(err);
-        }
+        button.release_now()?;
         if let Some(c) = cursor { c.follow(last.0, last.1); }
         std::thread::sleep(Duration::from_millis(10));
         drawn += 1;

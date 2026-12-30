@@ -1966,14 +1966,16 @@ impl ToolExecutor {
             }
 
             "draw_strokes" => {
+                let interrupted = |err: anyhow::Error| anyhow!("Drawing interrupted: {err:#}");
                 let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
-                let strokes = parse_draw_strokes_args(args)?;
+                let strokes = parse_draw_strokes_args(args).map_err(interrupted)?;
                 summary = format!("Drawing {} stroke(s)", strokes.len());
-                cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
+                cue(strokes.iter().flatten().next().copied(), "Drawing", false).map_err(interrupted)?;
                 let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 let drawn = draw_paced(window, &strokes, smooth, cursor, browser,
-                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))?;
-                output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
+                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))
+                    .map_err(interrupted)?;
+                output = format!("Drew {drawn} stroke(s) on canvas.");
                 need_dom_refresh = true;
                 settle_ms = 24;
             }

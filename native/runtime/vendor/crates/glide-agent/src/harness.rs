@@ -678,6 +678,7 @@ impl AgentHarness {
         let terminal_failure = |err: &anyhow::Error| {
             let reason = err.root_cause().to_string();
             reason.starts_with("Pointer-independent mode is enabled")
+                || reason.starts_with("Drawing interrupted:")
                 || reason.starts_with("No open tab or window matching")
                 || reason.starts_with("Confirmation cancelled")
                 || reason.starts_with("Could not verify: Close ")
@@ -3048,9 +3049,8 @@ impl AgentHarness {
                 };
             }
 
-            let paint_plan = (matches!(cfg.provider, glide_core::ProviderKind::Codex)
-                || (cfg.api().endpoint_label.is_some() && !cfg.pointer_independent_mode
-                    && (paper.is_some() || (!glide_providers::byok::text_only(&cfg.model) && !pending_images.is_empty()))))
+            let paint_plan = !cfg.pointer_independent_mode
+                && (paper.is_some() || (!glide_providers::byok::text_only(&cfg.model) && !pending_images.is_empty()))
                 && last_snap.as_ref().is_some_and(|s| s.window.process_name.eq_ignore_ascii_case("mspaint.exe"))
                 && (drawing_request(&input.text) || drawing_follow_up(&input.text));
             let reviewing_paint = paint_plan && verify_passes > 0 && !pending_images.is_empty()
@@ -3107,7 +3107,7 @@ impl AgentHarness {
             } else {
                 cfg.reasoning_effort
             };
-            let native_form = pending_images.is_empty() && last_snap.as_ref().is_some_and(|snap| {
+            let native_form = !paint_plan && pending_images.is_empty() && last_snap.as_ref().is_some_and(|snap| {
                     let goal = input.text.to_ascii_lowercase();
                     !snap.nodes.iter().any(|n| n.role == "doc")
                         && snap.nodes.iter().any(|n| matches!(n.role.as_str(), "edit"|"chk"|"combo"))
@@ -3200,7 +3200,11 @@ impl AgentHarness {
                 } else if reviewing_paint {
                     crate::prompt::PAINT_REVIEW.to_string()
                 } else if paint_plan {
-                    crate::prompt::PAINT_PLAN.to_string()
+                    let mut prompt = crate::prompt::PAINT_PLAN.to_string();
+                    if let Some([l, t, r, b]) = paper {
+                        prompt.push_str(&format!("\nLive canvas in screen pixels: [{l},{t}] to [{r},{b}]. Keep all outlines and fills inside. Return all closed contours together, smooth:false for straight edges."));
+                    }
+                    prompt
                 } else {
                     let base = model_profile.build_system_prompt(crate::prompt::core_system_prompt());
                     if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
@@ -3225,7 +3229,8 @@ impl AgentHarness {
                 AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
             });
             let turn_plan_rev = exec_gate.next_plan_revision();
-            let stream_enabled = cfg.streaming_execution
+            // Wait for all contours and fill targets before touching the canvas.
+            let stream_enabled = cfg.streaming_execution && !paint_plan
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
             // Do not dispatch speculative tools for ambiguous microphone speech.
             #[cfg(target_os = "linux")]
@@ -4581,6 +4586,21 @@ impl AgentHarness {
                     // Don't transform outlines independently of subsequent bucket fills.
                     if batch_steps.iter().skip_while(|s| s.tool != "draw_strokes").skip(1)
                         .any(|s| matches!(s.tool.as_str(), "click" | "drag" | "draw_strokes")) {
+                        if let Some([l, t, r, b]) = paper.filter(|_| paint_plan) {
+                            let outside = batch_steps.iter().filter(|s| s.tool == "draw_strokes").any(|s| {
+                                crate::executor::parse_draw_strokes_args(&s.args).is_ok_and(|lines|
+                                    lines.iter().flatten().any(|&(x, y)| x < l || x > r || y < t || y > b))
+                            });
+                            if outside {
+                                if reminded_renderer {
+                                    final_summary = "Drawing interrupted: outlines outside the Paint canvas.".into();
+                                    break 'planning;
+                                }
+                                reminded_renderer = true;
+                                recovery_note = "Refit the entire drawing including fills inside the live canvas bounds.".into();
+                                continue 'planning;
+                            }
+                        }
                         paper = None;
                     }
                     let in_static_canvas = pre_batch_snap

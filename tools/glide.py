@@ -1607,6 +1607,10 @@ def run(args, link=None):
         runtime = None
         if args.assistant:
             import win32api
+            import win32event
+            pointer_name = "Local\\GLIDE-Pointer-" + uuid.uuid4().hex
+            pointer_mutex = win32event.CreateMutex(None, False, pointer_name)
+            stack.callback(pointer_mutex.Close)
             from glide_native import EXE
             from glide_assistant import _credentials
             key_value, config = _credentials(ROOT / ".env")
@@ -1615,7 +1619,7 @@ def run(args, link=None):
                 "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
                 "GLIDE_REFLEX_MODEL", "GLIDE_LOCAL_NGL", "GLIDE_VISION_MODEL", "GLIDE_VISION_MMPROJ",
                 "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS", "GLIDE_ALLOW_MOUSE"}}
-            env.update(GLIDE_PROVIDER=config.provider,
+            env.update(GLIDE_PROVIDER=config.provider, GLIDE_POINTER_MUTEX=pointer_name,
                        GLIDE_CONVERSATION_LOG="0" if getattr(args, "no_conversation_log", False) else "1",
                        GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout))
             if key_value:
@@ -1675,7 +1679,17 @@ def run(args, link=None):
                 if link.stop.is_set():
                     break
                 key, typed = link.read()
-            progress = control.step(frame, clock(), center=key in (67, 99))
+            guarded = runtime is not None and env["GLIDE_ALLOW_MOUSE"] == "1"
+            if guarded and win32event.WaitForSingleObject(pointer_mutex, 0) == win32event.WAIT_TIMEOUT:
+                # Keep emergency stop live without moving or releasing the native pointer.
+                control.assistant_active = control.hand.health().get("assistant_active") is True
+                progress = None
+            else:
+                try:
+                    progress = control.step(frame, clock(), center=key in (67, 99))
+                finally:
+                    if guarded:
+                        win32event.ReleaseMutex(pointer_mutex)
             if progress:
                 control.message = progress
                 event += 1
@@ -1685,7 +1699,7 @@ def run(args, link=None):
                     muted = not muted
                 chord_down = pressed
                 enabled = control.assistant_active and not muted
-                mouse = "1" if link and link.allow_mouse.is_set() else "0"
+                mouse = "1" if (os.getenv("GLIDE_ALLOW_MOUSE") == "1" or (link and link.allow_mouse.is_set())) else "0"
                 if runtime and runtime.poll() is not None:
                     raise RuntimeError(f"Native runtime exited ({runtime.returncode}). Check the console.")
                 if runtime and (not enabled or env["GLIDE_ALLOW_MOUSE"] != mouse or key in (88, 120)):
