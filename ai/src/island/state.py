@@ -1,4 +1,5 @@
 """The UI receives immutable snapshots, never a client, camera or credential."""
+import os
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from threading import Event
@@ -72,6 +73,8 @@ class Link:
         self.ui_pulse = None
         self.stop = Event()
         self.allow_mouse = Event()
+        if os.getenv("GLIDE_ALLOW_MOUSE") == "1":
+            self.allow_mouse.set()
         self.done = Event()
         self.actions = Queue(maxsize=4)
         self.error = ""

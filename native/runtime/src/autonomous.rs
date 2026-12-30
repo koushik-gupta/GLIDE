@@ -125,7 +125,9 @@ fn prepare(event: &mut glide_core::SteerEvent, continuing: bool) -> Option<bool>
     use glide_voice::steerer::{
         DormantWakeDecision, classify_dormant_wake, classify_speech_signal,
     };
+    let greeting = audience::greeting(&event.text);
     match classify_dormant_wake(&event.text, "GLIDE") {
+        DormantWakeDecision::AmbiguousBare if greeting => return Some(true),
         DormantWakeDecision::Direct { command } => {
             event.text = command;
             event.word_count = event.text.split_whitespace().count();
@@ -137,7 +139,7 @@ fn prepare(event: &mut glide_core::SteerEvent, continuing: bool) -> Option<bool>
     }
     event.signal = classify_speech_signal(&event.text);
     event.text_changed = true;
-    Some(!audience::can_steer_early(&event.text, true))
+    Some(greeting || !audience::can_steer_early(&event.text, true))
 }
 
 pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, vision_key: String) -> Result<()> {
@@ -163,6 +165,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             || b"-._".contains(&c)), "Invalid Gemini vision model");
         cfg.byok.vision = Some(glide_core::config::GeminiVision { key: vision_key, model });
     }
+    let feedback = var("GLIDE_FEEDBACK").ok();
+    cfg.voice.feedback_mode = match feedback.as_deref() {
+        Some("brief") => glide_core::VoiceFeedbackMode::Brief,
+        Some("conversation") => glide_core::VoiceFeedbackMode::Conversational,
+        _ => glide_core::VoiceFeedbackMode::Silent,
+    };
     ensure!(cfg.voice.enabled, "Voice disabled in native settings");
     let root = super::pack(model)?;
     cfg.voice.transcribe_dll_path = root.join("transcribe.dll").to_string_lossy().into_owned();
@@ -205,6 +213,26 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
     let log = crate::conversation::Conversation::open(credential);
     let voice = VoiceEngine::start_with_observer(cfg.voice.clone(), hub.clone(),
         log.as_ref().map(|l| l.observer()));
+    // Only marked presentation lines go to the island. Never speak runtime diagnostics.
+    let emit = |kind: &str, text: &str| {
+        let mut clean = text.to_owned();
+        for secret in [credential, cfg.byok.vision.as_ref().map_or("", |v| v.key.as_str())] {
+            if !secret.is_empty() { clean = clean.replace(secret, "[redacted]"); }
+        }
+        if feedback.is_some() {
+            println!("GLIDE\t{kind}\t{}", serde_json::Value::String(clean));
+        } else if matches!(kind, "reply" | "error") {
+            println!("{clean}");
+        }
+    };
+    emit("model", &cfg.model);
+    let speak = |text: &str| {
+        let duration = (text.chars().count() as u64 * 75 + 500).min(40_000);
+        let _ = voice.speech_guard().begin_utterance(text, duration);
+        emit("reply", text);
+        std::time::Instant::now() + Duration::from_millis(duration)
+    };
+    let mut speech_end = std::time::Instant::now();
     let corrector = voice.corrector().clone();
     corrector.set_installed_apps(apps.search(None, 200).into_iter().map(|a| a.name).collect());
     let mut executor =
@@ -269,6 +297,9 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 biased;
                 _ = &mut shutdown => break,
                 _ = health.tick() => {
+                    if voice.speech_guard().is_speaking() && std::time::Instant::now() >= speech_end {
+                        voice.speech_guard().finish_utterance();
+                    }
                     if let Some(error) = voice.ui_state().last_error { anyhow::bail!("{error}"); }
                     continue;
                 }
@@ -285,10 +316,16 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 },
             };
             if initial.signal == SteerSignal::Stop {
+                voice.speech_guard().cancel_on_barge_in();
+                emit("stop", "Stopped");
                 last_completed = None;
                 active_session = None;
                 emergency_release_all_inputs();
                 continue;
+            }
+            if initial.is_user_intent() && !initial.is_final && audience::addressed(&initial.text)
+                && voice.speech_guard().cancel_on_barge_in() {
+                emit("interrupt", "");
             }
             if !initial.is_user_intent() || !initial.is_final || initial.text.trim().is_empty()
                 || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
@@ -300,8 +337,23 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     glide_providers::jev::is_aside(&initial.text)).await { continue; }
             let original = initial.clone();
             let Some(reply_only) = prepare(&mut initial, continuing) else { continue };
-            if initial.signal == SteerSignal::PrepareSession { continue; }
+            let greeting = reply_only && audience::greeting(&original.text);
+            if !greeting && initial.signal == SteerSignal::PrepareSession { continue; }
             if initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
+            voice.speech_guard().cancel_on_barge_in();
+            emit("interrupt", "");
+            if greeting {
+                let message = "Hi! I'm doing well. How can I help?";
+                hub.begin_voice_turn(&original);
+                if let Some(log) = &log {
+                    log.begin(initial.utterance.unwrap_or_default(), original.raw_transcript.as_deref().unwrap_or(&original.text), &initial.text);
+                    log.reply(message, true);
+                }
+                speech_end = speak(message);
+                hub.finish_voice_turn();
+                last_completed = Some(std::time::Instant::now());
+                continue;
+            }
             if cfg.provider == ProviderKind::GeminiByok
                 && let Some(wait) = agent.providers.gemini_cooldown(&cfg.model, cfg.api())
                 && !matches!(glide_agent::controller::decide(&initial, None, Some(&agent.executor.apps)),
@@ -315,7 +367,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     log.begin(initial.utterance.unwrap_or_default(), initial.raw_transcript.as_deref().unwrap_or(&initial.text), &initial.text);
                     log.reply(&message, false);
                 }
-                println!("{message}");
+                emit("error", &message);
                 continue;
             }
             hub.reset_for_run();
@@ -323,7 +375,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             if cfg.is_app_excluded(&window.process_name, &window.title) {
                 active_session = None;
                 last_completed = None;
-                eprintln!("Private application excluded");
+                emit("error", "Private application excluded");
                 continue;
             }
             if hub.is_cancelled() || initial.queued_epoch != Some(hub.cancel_epoch()) { continue; }
@@ -340,13 +392,14 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     break;
                 }
                 _ = hub.cancelled() => {
+                    emit("stop", "Stopped");
                     if let Some(log) = &log { log.reply("Stopped", false); }
                     None
                 }
                 _ = tokio::time::sleep(Duration::from_secs(seconds)) => {
                     stop(&hub);
                     if let Some(log) = &log { log.reply("Task timed out", false); }
-                    eprintln!("Task timed out");
+                    emit("error", "Task timed out");
                     None
                 }
                 result = agent.run_with_events(initial, cfg.clone(), None, active_session.as_ref(), &mut events) =>
@@ -358,7 +411,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                                 message = message.replace(credential, "[redacted]");
                             }
                             if let Some(log) = &log { log.reply(&message, false); }
-                            eprintln!("Task failed: {message}");
+                            emit("error", &format!("Task failed: {message}"));
                             None
                         }
                     }
@@ -370,7 +423,9 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             emergency_release_all_inputs();
             if let Some(ref outcome) = outcome {
                 if let Some(log) = &log { log.reply(&outcome.summary, outcome.success); }
-                println!("{}", outcome.summary);
+                if !hub.is_cancelled() {
+                    speech_end = speak(&outcome.summary);
+                }
             }
             last_completed = (!hub.is_cancelled()).then(std::time::Instant::now);
             active_session = outcome.filter(|o| o.success && !hub.is_cancelled());

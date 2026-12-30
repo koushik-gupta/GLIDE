@@ -817,7 +817,8 @@ fn run_continuous_listening(
 
             if !stream_active {
                 if voiced {
-                    // Cancel any active spoken feedback immediately on user barge-in!
+                    // Windows waits for accepted speech. Raw microphone activity can be our own TTS.
+                    #[cfg(not(windows))]
                     speech_guard.cancel_on_barge_in();
                     stt.begin_stream()?;
                     stream_active = true;

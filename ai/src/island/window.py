@@ -301,7 +301,7 @@ class Island(QWidget):
             MenuItem(self.body, 70, "activity", "Recent activity", "", self.toggle_history),
             MenuItem(self.body, 119, "keyboard", "Keyboard shortcuts", "", self.toggle_help),
             MenuItem(self.body, 168, "fold", "Back to logo", "Esc", self.toggle),
-            MenuItem(self.body, 217, "mouse", "Allow mouse control", "Off", self.toggle_mouse),
+            MenuItem(self.body, 217, "mouse", "Allow mouse control", "On" if link.allow_mouse.is_set() else "Off", self.toggle_mouse),
             MenuItem(self.body, 271, "power", "Quit Glide", "Q", self.close),
         ]
         self.edit = QLineEdit(self.body)
@@ -418,6 +418,8 @@ class Island(QWidget):
                         "Enter    Submit typed text       Y    Confirm\n\nX    Cancel or stop speech       Q    Quit\n\n/    Type a request     Esc    Back or collapse")
             else:
                 text = v.detail
+                if v.hands_free and v.activity and not v.assistant and v.phase in ("reply", "speaking"):
+                    text = v.activity + "\n\n" + text
                 if v.phase == "proposal":
                     text = v.detail[:1].upper() + v.detail[1:] + "\n\nPress Y to approve or X to cancel."
                     if v.detail in ("click", "double click", "right click", "hold"):
@@ -620,7 +622,11 @@ class Island(QWidget):
                     self.panel_offset = None
                     self.move(pos)
             text = thought_text(old, v)
-            if v.voice_preview and old.voice_preview != v.voice_preview:
+            if v.hands_free and not v.assistant and v.detail and v.event != old.event:
+                self.thought.caption(v.detail.splitlines()[0], now)
+            elif v.hands_free and not v.assistant and v.activity and v.activity != old.activity:
+                self.thought.caption(v.activity, now)
+            elif v.voice_preview and old.voice_preview != v.voice_preview:
                 self.thought.caption(v.voice_preview, now)
             elif text:
                 self.thought.pulse(text, now, explicit=v.event != old.event and v.message in CALIBRATION_FEEDBACK)
@@ -836,6 +842,8 @@ class Island(QWidget):
             sub = {"starting": "Starting local voice recognition",
                    "idle": "Press A to simulate voice or type below" if self.preview else prompt,
                    "listening": v.detail, "thinking": v.activity or "Waiting for your assistant"}[phase]
+            if phase == "idle" and v.hands_free and not v.assistant and v.activity:
+                title, _, sub = v.activity.partition(" · ")
             if phase == "idle" and v.voice_preview:
                 title = "Listening…"
             label(p, title, 12, 195, W-24, 27, INK, CENTER, 600, -.75)

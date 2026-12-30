@@ -1,5 +1,6 @@
 """Windows head, hand and local voice control with optional local or hosted models."""
 import argparse
+import json
 from contextlib import ExitStack
 from dataclasses import dataclass
 import os
@@ -27,7 +28,7 @@ from voice.intent import resolve, Reply
 from voice.interruption import CLEAR, RESUME
 from voice import languages, streaming
 from voice.questions import FOLLOW, ordinary_question, refers_back, small_talk, requires_disclosure_review
-from desktop_audio import Media
+from desktop_audio import Media, Speaker
 from voice.commands import COMMANDS, MEDIA, interpret
 from input_client import InputClient
 from island.state import View
@@ -1604,8 +1605,27 @@ def run(args, link=None):
         if (info["bridge_active"] and not args.hands_free) or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
         stop = Event()
-        runtime = None
+        runtime = speaker = None
+        detail = activity = pending_speech = ""
         if args.assistant:
+            feedback = "silent" if args.no_speech else args.feedback
+            if feedback != "silent":
+                speaker = Speaker(feedback=feedback)
+                stack.callback(speaker.close)
+
+            def read_output(stream, messages):
+                with stream:
+                    for line in stream:
+                        marker, _, record = line.partition("\t")
+                        kind, _, payload = record.partition("\t")
+                        if marker == "GLIDE" and kind in ("model", "reply", "error", "interrupt", "stop"):
+                            try:
+                                messages.put((kind, json.loads(payload)))
+                            except ValueError:
+                                continue
+                        else:
+                            print(line, end="")
+
             import win32api
             import win32event
             pointer_name = "Local\\GLIDE-Pointer-" + uuid.uuid4().hex
@@ -1619,7 +1639,7 @@ def run(args, link=None):
                 "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
                 "GLIDE_REFLEX_MODEL", "GLIDE_LOCAL_NGL", "GLIDE_VISION_MODEL", "GLIDE_VISION_MMPROJ",
                 "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS", "GLIDE_ALLOW_MOUSE"}}
-            env.update(GLIDE_PROVIDER=config.provider, GLIDE_POINTER_MUTEX=pointer_name,
+            env.update(GLIDE_PROVIDER=config.provider, GLIDE_POINTER_MUTEX=pointer_name, GLIDE_FEEDBACK=feedback,
                        GLIDE_CONVERSATION_LOG="0" if getattr(args, "no_conversation_log", False) else "1",
                        GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout))
             if key_value:
@@ -1645,6 +1665,8 @@ def run(args, link=None):
                     env.update(GLIDE_VISION_API_KEY=second,
                                GLIDE_VISION_PROVIDER=vision.get("GLIDE_VISION_PROVIDER") or "gemini",
                                GLIDE_VISION_MODEL=vision.get("GLIDE_VISION_MODEL", ""))
+            env_mouse = "1" if os.getenv("GLIDE_ALLOW_MOUSE") == "1" else "0"
+            model = config.reasoning or config.fast or ""
             chord_down = muted = False
         else:
             events = Queue(maxsize=64)
@@ -1699,20 +1721,46 @@ def run(args, link=None):
                     muted = not muted
                 chord_down = pressed
                 enabled = control.assistant_active and not muted
-                mouse = "1" if (os.getenv("GLIDE_ALLOW_MOUSE") == "1" or (link and link.allow_mouse.is_set())) else "0"
+                mouse = ("1" if link.allow_mouse.is_set() else "0") if link else env_mouse
                 if runtime and runtime.poll() is not None:
                     raise RuntimeError(f"Native runtime exited ({runtime.returncode}). Check the console.")
                 if runtime and (not enabled or env["GLIDE_ALLOW_MOUSE"] != mouse or key in (88, 120)):
+                    if speaker:
+                        speaker.cancel.set()
+                    detail = pending_speech = ""
                     session.close()
                     runtime = None
                 if enabled and runtime is None:
                     env["GLIDE_ALLOW_MOUSE"] = mouse
                     runtime = subprocess.Popen([str(EXE), "resident", args.rust_model,
                                                 "vulkan" if args.rust_vulkan else "cpu"],
-                                               env=env, stdin=subprocess.PIPE)
+                                               env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               text=True, encoding="utf-8", errors="replace")
+                    messages = Queue()
+                    reader = Thread(target=read_output, args=(runtime.stdout, messages), daemon=True)
+                    reader.start()
+                    session.callback(reader.join, timeout=1)
                     session.callback(runtime.wait, timeout=5)
                     session.callback(runtime.stdin.close)
                 ready = runtime is not None
+                while ready and not messages.empty():
+                    kind, text = messages.get_nowait()
+                    if kind == "model":
+                        model = text
+                        continue
+                    if speaker:
+                        speaker.cancel.set()
+                    pending_speech = text if kind == "reply" else ""
+                    detail = text
+                    if text:
+                        print(text)
+                    event += 1
+                if pending_speech and speaker and not speaker.busy.is_set():
+                    speaker.say(pending_speech)
+                    pending_speech = ""
+                activity = f"{config.provider} · Allow mouse {'On' if mouse == '1' else 'Off'}"
+                if model:
+                    activity += " · " + model
                 if link and typed:
                     control.message = "Use the microphone for native commands."
             else:
@@ -1749,8 +1797,9 @@ def run(args, link=None):
                     control.message = feedback
             status = control.pointer.status if control.armed else "paused"
             if link:
-                link.view = View("idle", "", control.mode, status, control.message,
-                                 ready, False, level, event=event, ambient=ready,
+                phase = "speaking" if speaker and speaker.busy.is_set() and detail else "reply" if detail else "idle"
+                link.view = View(phase, detail, control.mode, status, control.message,
+                                 ready, False, level, event=event, activity=activity, ambient=ready,
                                  hands_free=args.hands_free, mic_state="ready" if ready else "muted")
                 continue
             lines = [f"{control.mode.upper()} / {status.upper()} / {control.message}",

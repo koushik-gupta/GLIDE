@@ -14,6 +14,10 @@ pub fn addressed(raw: &str) -> bool {
     payload(&words(raw)).is_some()
 }
 
+pub fn greeting(raw: &str) -> bool {
+    matches!(payload(&words(raw)), Some("" | "how are you" | "how are you doing"))
+}
+
 pub fn follow_up(raw: &str) -> bool {
     let line = words(raw);
     if !instruction(&line) {
@@ -87,6 +91,7 @@ pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> boo
 /// Check the final text independently. A rejected partial can otherwise
 /// interrupt a task as soon as the recognizer finishes the same sentence.
 pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
+    if !active && greeting(raw) { return true; }
     if wake_fragment(raw) { return false; }
     if !active {
         return !side_conversation(raw);
