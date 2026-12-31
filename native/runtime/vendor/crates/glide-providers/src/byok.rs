@@ -59,7 +59,8 @@ impl Default for WarmByokClient {
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a Gemini model may stay silent before another one takes the turn.
-const GEMINI_PATIENCE: Duration = Duration::from_secs(25);
+const GEMINI_PATIENCE: Duration = Duration::from_secs(4);
+const GEMINI_ATTEMPT: Duration = Duration::from_secs(10);
 
 /// Google limits each model separately and free keys reach those limits quickly, so other models
 /// that free keys can use take the turn when the chosen one is at its limit, busy or silent.
@@ -506,10 +507,11 @@ impl WarmByokClient {
                 }
             }
             let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
-            let patience = (!last).then_some(self.gemini_patience);
+            let patience = byok.gemini_free_key.then_some(self.gemini_patience);
             let (answer, started) = self.ask_gemini(&url, key, &body, delta_tx, patience).await;
             let refusal = match &answer {
-                Ok((text, _)) if text.trim().is_empty() => Some("empty answer".to_string()),
+                Ok((text, _)) if !started && text.trim().is_empty() => Some("empty answer".to_string()),
+                Ok((text, _)) if text.trim().is_empty() => return Err(anyhow!("Gemini stream ended without a plan")),
                 // After the first word its actions may already run, so an error stands.
                 Err(e) if !started => {
                     let e = format!("{e:#}");
@@ -550,27 +552,30 @@ impl WarmByokClient {
             read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx)).await
         };
         let silence = tokio::time::sleep(patience.unwrap_or_default());
-        tokio::pin!(answer, silence);
+        let deadline = tokio::time::sleep(GEMINI_ATTEMPT);
+        tokio::pin!(answer, silence, deadline);
         let mut started = false;
-        let mut forward = |delta| {
-            started = true;
-            if let Some(tx) = delta_tx {
-                let _ = tx.send(delta);
-            }
-            true
-        };
-        let mut waiting = patience.is_some();
         loop {
             tokio::select! {
                 biased;
-                Some(delta) = rx.recv() => waiting &= !forward(delta),
+                // The final stand-in has the same deadlines. Never retry after forwarding a delta.
+                _ = &mut deadline, if patience.is_some() => {
+                    return (Err(anyhow!("Gemini stream timed out")), started);
+                }
+                _ = &mut silence, if patience.is_some() && !started => {
+                    return (Err(anyhow!("The model {SILENT}")), false);
+                }
+                Some(delta) = rx.recv() => {
+                    started = true;
+                    if let Some(tx) = delta_tx { let _ = tx.send(delta); }
+                }
                 res = &mut answer => {
                     while let Ok(delta) = rx.try_recv() {
-                        forward(delta);
+                        started = true;
+                        if let Some(tx) = delta_tx { let _ = tx.send(delta); }
                     }
                     return (res, started);
                 }
-                _ = &mut silence, if waiting => return (Err(anyhow!("The model {SILENT}")), false),
             }
         }
     }
@@ -1477,6 +1482,18 @@ mod tests {
         let seen = seen.lock().await;
         let models: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(models, ["gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]);
+    }
+
+    #[tokio::test]
+    async fn final_free_gemini_attempt_has_a_silence_deadline() {
+        let (cfg, seen) = gemini_server(|_| None).await;
+        let mut client = WarmByokClient::new();
+        client.gemini_patience = Duration::from_millis(300);
+        let turn = gemini_turn("gemini-helium", true);
+        let result = tokio::time::timeout(Duration::from_secs(5),
+            client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None)).await.unwrap();
+        assert!(result.err().unwrap().to_string().contains(SILENT));
+        assert_eq!(seen.lock().await.len(), 1 + gemini_stand_ins("gemini-helium").len());
     }
 
     #[tokio::test]

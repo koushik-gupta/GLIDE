@@ -145,6 +145,7 @@ impl CompactedMemory {
 pub struct AgentRunOutcome {
     pub run_id: String,
     pub latest_input: SteerEvent,
+    pub next_request: Option<SteerEvent>,
     pub used_provider: bool,
     pub provider_turns_in_session: usize,
     pub model_signature: String,
@@ -638,6 +639,7 @@ impl AgentHarness {
         #[cfg(not(target_os = "linux"))]
         let silent = false;
         let mut final_summary = String::new();
+        let mut next_request = None;
         let mut steps_taken = 0usize;
         let mut task_actions_taken = 0usize;
         let mut committed_prefix = String::new();
@@ -1496,7 +1498,8 @@ impl AgentHarness {
                     .or_else(|| {
                         input
                             .is_final
-                            .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?))
+                            .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?,
+                                input.source == SteerSource::VoiceFinal))
                             .flatten()
                     });
                 // Only classify an unresolved, complete request. Cache the hint over
@@ -3647,7 +3650,7 @@ impl AgentHarness {
                     }
                     _ = &mut slow_turn, if !slow_shown => {
                         slow_shown = true;
-                        let net = if cfg.network_health_monitoring {
+                        let net = if cfg.network_health_monitoring && !cfg.saves_model_requests() {
                             providers.network_monitor().probe(false).await
                         } else {
                             providers.network_monitor().snapshot()
@@ -3705,6 +3708,33 @@ impl AgentHarness {
                                 let unchanged_end = false;
                                 let correction = !unchanged_end && is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
+                                // An independent command gets a fresh voice turn when Gemini is still
+                                // planning the first action. Dropping turn_future cancels the HTTP request.
+                                if cfg.saves_model_requests() && streamed_batch_reports.is_empty()
+                                    && last_action_report.is_empty() && pending.is_empty()
+                                    && ev.utterance.is_some() && ev.utterance != input.utterance
+                                    && !matches!(ev.signal, SteerSignal::Stop | SteerSignal::Hold)
+                                    && matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal)
+                                    && glide_voice::audience::addressed(&ev.text)
+                                {
+                                    if !ev.is_final { continue; }
+                                    if let glide_voice::steerer::DormantWakeDecision::Direct { command } =
+                                        glide_voice::steerer::classify_dormant_wake(&ev.text, "GLIDE")
+                                    {
+                                        let mut request = ev.clone();
+                                        request.text = command;
+                                        request.text_changed = true;
+                                        request.signal = glide_voice::steerer::classify_speech_signal(&request.text);
+                                        if !is_explicit_correction(&request.text)
+                                            && matches!(agenda::route(&input, &request), Some(Change::Interrupt(_)))
+                                        {
+                                            self.hub.bump_intent_generation();
+                                            next_request = Some(ev);
+                                            final_summary = "Superseded by a new voice request.".into();
+                                            break None;
+                                        }
+                                    }
+                                }
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
                                     self.hub.bump_intent_generation();
@@ -3814,7 +3844,13 @@ impl AgentHarness {
                 }
                 Some(Err(e)) => {
                     let error = format!("{e:#}");
-                    let net = if cfg.network_health_monitoring {
+                    // Free Gemini already exhausted its safe pre-stream handovers.
+                    if cfg.saves_model_requests() && (error.contains("did not answer in time")
+                        || error.contains("Gemini stream timed out")) {
+                        final_summary = "Gemini timed out. Please try again.".into();
+                        break;
+                    }
+                    let net = if cfg.network_health_monitoring && !cfg.saves_model_requests() {
                         providers.network_monitor().probe(true).await
                     } else {
                         providers.network_monitor().snapshot()
@@ -3835,7 +3871,7 @@ impl AgentHarness {
                     }
                     // Retry only when this turn dispatched nothing. Re-enter planning to drain
                     // new speech and rebuild the request, never replay a committed tool.
-                    if retry_network_turn(
+                    if !cfg.saves_model_requests() && retry_network_turn(
                         &diag, retry_attempts, local_actions_count + streamed_actions_count != actions_before_turn,
                     ) {
                         retry_attempts += 1;
@@ -5839,6 +5875,7 @@ impl AgentHarness {
 
         Ok(AgentRunOutcome {
             latest_input: input,
+            next_request,
             run_id,
             used_provider,
             provider_turns_in_session,

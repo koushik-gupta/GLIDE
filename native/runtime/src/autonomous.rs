@@ -367,6 +367,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
         let _ = closed.send(());
     });
     let mut active_session: Option<glide_agent::AgentRunOutcome> = None;
+    let mut next_request = None;
     let mut last_completed = None::<std::time::Instant>;
     voice.start_listening();
     let result = async {
@@ -386,7 +387,12 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                     if matches!(cmd?, glide_core::AppCommand::StopListening) {voice.stop_listening();}
                     continue;
                 }
-                event = events.recv() => event?,
+                event = async {
+                    match next_request.take() {
+                        Some(request) => Ok(request),
+                        None => events.recv().await,
+                    }
+                } => event?,
             };
             if initial.signal == SteerSignal::Stop {
                 voice.speech_guard().cancel_on_barge_in();
@@ -470,7 +476,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 continue;
             }
             agent.executor.reply_only = reply_only;
-            let outcome = tokio::select! {
+            let mut outcome = tokio::select! {
                 biased;
                 _ = &mut shutdown => restart(&hub, log.as_deref(), "Session closed"),
                 _ = hub.cancelled() => restart(&hub, log.as_deref(), "Stopped"),
@@ -493,15 +499,13 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             if hub.is_cancelled() {
                 restart(&hub, log.as_deref(), "Stopped");
             }
-            if outcome.is_none() {
-                events = hub.subscribe();
-            }
             emergency_release_all_inputs();
+            next_request = outcome.as_mut().and_then(|o| o.next_request.take());
             if let Some(ref outcome) = outcome {
                 let summary = redact(&outcome.summary).split_whitespace().collect::<Vec<_>>().join(" ");
                 let mut brief: String = summary.chars().take(500).collect();
                 if brief.len() < summary.len() { brief.push('…'); }
-                speech_end = speak(&brief);
+                if next_request.is_none() { speech_end = speak(&brief); }
                 if let Some(log) = &log { log.reply(&brief, outcome.success, &timing); }
             }
             last_completed = (!hub.is_cancelled()).then(std::time::Instant::now);

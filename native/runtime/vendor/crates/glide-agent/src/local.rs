@@ -402,6 +402,13 @@ pub fn launch_with_catalog_state(
     .iter()
     .find_map(|sfx| name.strip_suffix(sfx).map(|s| (s.trim(), sfx.contains("browser"))))
     .unwrap_or((name, false));
+    // Only normalize a whole host. Do not rewrite search terms, paths or userinfo.
+    let domain = name.contains(" dot ").then(|| name.replace(" dot ", "."));
+    let name = domain.as_deref().filter(|host| host.len() <= 253
+        && host.split('.').all(|label| (1..=63).contains(&label.len())
+            && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')))
+        .unwrap_or(name);
     match name {
         "youtube" | "you tube" => Some(("open_url", json!({"url":"https://www.youtube.com/"}))),
         "google docs" | "docs" | "google doc" | "a google doc" if is_go_to => {
@@ -1166,7 +1173,7 @@ pub(crate) fn click_unique_menu_link(goal: &str, snap: &UiSnapshot) -> Option<Lo
 
 /// Zero-LLM local click when a finalized spoken/typed command directly names a unique
 /// visible enabled UIA button (e.g. `"show full message"`, `"click show full message"`).
-pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot, spoken: bool) -> Option<LocalLaunch> {
     let cmd = command(goal);
     let raw = cmd
         .strip_prefix("click on ")
@@ -1186,18 +1193,40 @@ pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<Loca
     if target.len() < 4 || target.contains(" and ") || target.contains(" then ") {
         return None;
     }
-    let mut matches = snap.nodes.iter().filter(|n| {
-        matches!(n.role.as_str(), "btn" | "link" | "tab")
-            && n.is_enabled
-            && !n.is_protected
+    let controls = snap.nodes.iter().filter(|n| {
+        matches!(n.role.as_str(), "btn" | "link" | "tab" | "menu" | "menuitem")
             && !n.rect.is_empty()
-            && n.name.trim().eq_ignore_ascii_case(target)
     });
-    let node = matches.next()?;
-    // Must be unique and non-consequential so Send/Delete/Submit still go through full safety gates
-    if matches.next().is_some() {
-        return None;
-    }
+    let mut exact = controls.clone().filter(|n| n.name.trim().eq_ignore_ascii_case(target));
+    let node = if let Some(node) = exact.next() {
+        if exact.next().is_some() { return None; }
+        node
+    } else {
+        // A near match is only meaningful for an explicit spoken click.
+        if !spoken || raw == cmd.as_str() || target.len() > 160 || target.contains(char::is_numeric) {
+            return None;
+        }
+        let target = target.to_lowercase();
+        let words = target.split_whitespace().count();
+        let edits = if words > 1 && target.chars().count() >= 8 { 2 } else { 1 };
+        let mut near = controls.filter(|n| {
+            let label = n.name.trim();
+            if label.len() > 168 || label.contains(char::is_numeric) { return false; }
+            let label = label.to_lowercase();
+            if words != label.split_whitespace().count() { return false; }
+            let mut different = target.split_whitespace().zip(label.split_whitespace())
+                .filter(|(a, b)| a != b);
+            let Some((a, b)) = different.next() else { return true; };
+            let min = a.chars().count().min(b.chars().count());
+            different.next().is_none() && min >= 3 && (words > 1 || min >= 5)
+                && a.chars().take(2).eq(b.chars().take(2))
+                && glide_voice::corrector::levenshtein(a, b) <= edits
+        });
+        let node = near.next()?;
+        if near.next().is_some() { return None; }
+        node
+    };
+    if !node.is_enabled || node.is_protected { return None; }
     let args = json!({"id": node.id, "name": node.name});
     if glide_providers::is_consequential_step("click", &args) {
         return None;
@@ -1393,6 +1422,38 @@ mod tests {
         assert!(early_launch(&partial("Open YouTube Music"), None).is_none());
         assert!(early_launch(&partial("Open my account"), None).is_none());
         assert!(early_launch(&partial("Don't open YouTube"), None).is_none());
+    }
+
+    #[test]
+    fn spoken_domains_preserve_the_host_and_leave_search_terms_alone() {
+        for suffix in ["com", "org", "net", "io", "dev"] {
+            let (_, args) = launch(&format!("Open help dot example dot {suffix} on browser.")).unwrap();
+            assert_eq!(args["url"], format!("https://help.example.{suffix}"));
+        }
+        let (_, args) = launch("Open red dot pattern in browser").unwrap();
+        assert!(args["url"].as_str().unwrap().contains("red+dot+pattern"));
+    }
+
+    #[test]
+    fn spoken_click_requires_one_safe_visible_candidate() {
+        let mut snap = UiSnapshot::default();
+        let mut button = glide_uia::UiNode {
+            id: "e1".into(), role: "btn".into(), name: "View Logs".into(),
+            rect: glide_uia::Rect { left: 10, top: 10, right: 50, bottom: 35 },
+            is_enabled: true, ..Default::default()
+        };
+        snap.nodes.push(button.clone());
+        let goal = "Please click view lox.";
+        assert_eq!(click_visible_button(goal, &snap, true).unwrap().args["id"], "e1");
+        assert!(click_visible_button(goal, &snap, false).is_none());
+        assert!(click_visible_button("view lox", &snap, true).is_none());
+        button.id = "e2".into();
+        button.name = "View Log".into();
+        snap.nodes.push(button);
+        assert!(click_visible_button(goal, &snap, true).is_none());
+        snap.nodes.pop();
+        snap.nodes[0].is_protected = true;
+        assert!(click_visible_button(goal, &snap, true).is_none());
     }
 
     #[test]
@@ -1707,7 +1768,7 @@ mod tests {
             is_enabled: true,
             ..Default::default()
         });
-        let btn = click_visible_button("Uh, can you show full message?", &snap).unwrap();
+        let btn = click_visible_button("Uh, can you show full message?", &snap, true).unwrap();
         assert_eq!(btn.tool, "click");
         assert_eq!(btn.args["id"], "e56");
         assert_eq!(early_launch(&final_ev("play tic-tac-toe for me"), None).unwrap().args["url"],
