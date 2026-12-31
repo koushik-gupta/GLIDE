@@ -69,6 +69,8 @@ pub struct SteerEvent {
     pub queued_epoch: Option<u64>,
     #[serde(skip)]
     pub stt_final_ms: Option<u64>,
+    #[serde(skip)]
+    pub speech_endpoint_ms: Option<u64>,
     /// Whether this event's transcript text changed relative to the previous emitted event
     /// in the same utterance (false on unchanged final end-of-utterance confirmations).
     #[serde(default = "default_true_bool")]
@@ -112,6 +114,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
             text,
@@ -139,6 +142,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
             text,
@@ -169,6 +173,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
             text,
@@ -196,6 +201,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: true,
             source: SteerSource::TextPartial,
             text,
@@ -223,6 +229,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: true,
             source: SteerSource::TextFinal,
             text,
@@ -250,6 +257,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: true,
             source: SteerSource::DomChange,
             text,
@@ -277,6 +285,7 @@ impl SteerEvent {
             intent_generation: 0,
             queued_epoch: None,
             stt_final_ms: None,
+            speech_endpoint_ms: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,
             text: raw_s.clone(),

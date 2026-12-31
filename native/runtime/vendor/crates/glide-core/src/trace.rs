@@ -989,6 +989,14 @@ fn trace_store_caps_events_and_renders_linearly_for_1k_tool_results() {
 
 /// Optional, turn-scoped observer. Never carries prompts, tool arguments or credentials.
 pub enum VoiceStage {
+    SpeechFinal(Option<u64>, Option<u64>),
+    Blocked(&'static str),
+    ScreenCapture(std::time::Duration),
+    Uia(std::time::Duration),
+    Reflex(std::time::Duration),
+    Vision(std::time::Duration),
+    ProviderReady(std::time::Duration),
+    Verification(std::time::Duration),
     Request(bool),
     Delta,
     Dispatch,

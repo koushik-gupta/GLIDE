@@ -584,7 +584,9 @@ impl OneJevClient {
             "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
             "stop": ["»", "<|im_end|>"]
         });
-        self.post_ril_completion(port, body, started, Some(target_rect)).await
+        let result = self.post_ril_completion(port, body, started, Some(target_rect)).await;
+        glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Vision(started.elapsed()));
+        result
     }
 
     /// Mode C (`Dive-Vision-0.8B`): 2-frame DXGI live motion/game stream control (`Frame 1 -> Frame 2`).
@@ -619,7 +621,9 @@ impl OneJevClient {
             "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
             "stop": ["»", "<|im_end|>"]
         });
-        self.post_ril_completion(port, body, started, Some(target_rect)).await
+        let result = self.post_ril_completion(port, body, started, Some(target_rect)).await;
+        glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Vision(started.elapsed()));
+        result
     }
 
     /// Mode D (`Dive-Vision-0.8B` Continuous Eyes): produces one ultra-compact factual scene

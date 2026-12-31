@@ -8,6 +8,7 @@ mod confirm;
 mod install;
 #[path = "../vendor/app/mcp.rs"]
 pub mod mcp;
+#[cfg(test)]
 #[path = "../vendor/app/voice_route.rs"]
 mod voice_route;
 

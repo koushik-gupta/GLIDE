@@ -16,6 +16,16 @@ use std::sync::Arc;
 
 #[derive(Default)]
 struct Stages {
+    endpoint: Option<u64>,
+    final_ms: Option<u64>,
+    route_ms: Option<u64>,
+    blocked: Option<&'static str>,
+    screen_capture: Option<std::time::Duration>,
+    uia: Option<std::time::Duration>,
+    reflex: Option<std::time::Duration>,
+    vision: Option<std::time::Duration>,
+    provider_ready: Option<std::time::Duration>,
+    verification: Option<std::time::Duration>,
     request: Option<Instant>,
     warm: Option<bool>,
     ttft: Option<u64>,
@@ -34,6 +44,12 @@ impl Turn {
         Self { start: Instant::now(), stt, stages: Default::default() }
     }
 
+    pub fn route(&self, duration: std::time::Duration, endpoint: Option<u64>) {
+        let mut s = self.stages.lock();
+        s.route_ms = Some(duration.as_millis() as u64);
+        s.endpoint = endpoint;
+    }
+
     pub fn observer(&self) -> Arc<dyn Fn(VoiceStage) + Send + Sync> {
         let stages = self.stages.clone();
         let start = self.start;
@@ -41,6 +57,17 @@ impl Turn {
             let now = Instant::now();
             let mut s = stages.lock();
             match stage {
+                VoiceStage::SpeechFinal(stt, endpoint) => {
+                    s.final_ms = stt;
+                    s.endpoint = endpoint;
+                }
+                VoiceStage::Blocked(reason) => s.blocked = Some(reason),
+                VoiceStage::ScreenCapture(d) => *s.screen_capture.get_or_insert_default() += d,
+                VoiceStage::Uia(d) => *s.uia.get_or_insert_default() += d,
+                VoiceStage::Reflex(d) => *s.reflex.get_or_insert_default() += d,
+                VoiceStage::Vision(d) => *s.vision.get_or_insert_default() += d,
+                VoiceStage::ProviderReady(d) => *s.provider_ready.get_or_insert_default() += d,
+                VoiceStage::Verification(d) => *s.verification.get_or_insert_default() += d,
                 VoiceStage::Request(warm) if s.ttft.is_none() => {
                     s.request = Some(now);
                     s.warm = Some(warm);
@@ -136,7 +163,7 @@ impl Conversation {
                             continue;
                         }
                         ack = Some(done);
-                        json!({"event":"assistant","source":"native","text":reason,"success":false,
+                        json!({"event":"assistant","source":"native","text":reason,"blocked_reason":reason,"success":false,
                                "total_ms":ms.saturating_sub(accepted)})
                     }
                     Event::Reply(value) => value,
@@ -224,7 +251,16 @@ impl Conversation {
         let s = turn.stages.lock();
         self.send(Event::Reply(
             json!({"event":"assistant","source":"native","text":text,"success":success,
-                "stt_final_ms":turn.stt, "session_warm":s.warm, "model_ttft_ms":s.ttft,
+                "stt_final_ms":turn.stt.or(s.final_ms),
+                "speech_endpoint_ms":s.endpoint, "voice_route_ms":s.route_ms,
+                "blocked_reason":if success || s.first_action.is_some() { None }
+                    else { Some(s.blocked.unwrap_or("failed_before_dispatch")) },
+                "screen_capture_ms":s.screen_capture.map(|d| d.as_millis() as u64),
+                "uia_ms":s.uia.map(|d| d.as_millis() as u64),
+                "reflex_ms":s.reflex.map(|d| d.as_millis() as u64),
+                "vision_ms":s.vision.map(|d| d.as_millis() as u64),
+                "provider_ready_ms":s.provider_ready.map(|d| d.as_millis() as u64),
+                "verification_ms":s.verification.map(|d| d.as_millis() as u64), "session_warm":s.warm, "model_ttft_ms":s.ttft,
                 "first_action_ms":s.first_action, "exec_ms":s.execution.as_millis() as u64, "total_ms":total}),
         ));
     }

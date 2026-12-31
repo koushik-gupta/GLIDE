@@ -46,7 +46,7 @@ class DesktopBridge:
         self.status = "paused"
 
     def health(self):
-        info = self.client.query_health(timeout=2.0)
+        info = self.client.query_health(timeout=5.0)
         if (not info or type(info.get("bridge_epoch")) is not int
                 or type(info.get("bridge_active")) is not bool
                 or type(info.get("bridge_center")) is not bool

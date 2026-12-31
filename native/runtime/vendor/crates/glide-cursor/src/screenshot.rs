@@ -263,6 +263,7 @@ pub fn capture_screenshot_with_som(
     annotate_rects: &[(i32, i32, i32, i32)],
     som_candidates: &[crate::som::SomCandidate],
 ) -> Result<(ScreenshotResult, Vec<crate::som::SomCandidate>)> {
+    let started = std::time::Instant::now();
     let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
 
     if width <= 0 || height <= 0 {
@@ -348,6 +349,7 @@ pub fn capture_screenshot_with_som(
     let bytes = buf.into_inner();
     let size_bytes = bytes.len();
     let base64_data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    glide_core::trace::voice_stage(glide_core::trace::VoiceStage::ScreenCapture(started.elapsed()));
 
     Ok((
         ScreenshotResult {

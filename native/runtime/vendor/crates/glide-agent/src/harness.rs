@@ -1580,6 +1580,7 @@ impl AgentHarness {
                             ready_reply,
                         ) => res,
                     };
+                    glide_core::trace::voice_stage(glide_core::trace::VoiceStage::ProviderReady(check.elapsed()));
                     match result {
                         Ok((ms, cached)) => {
                             let check_ms = if cached { ms } else { check.elapsed().as_millis() as u64 };
@@ -1812,8 +1813,10 @@ impl AgentHarness {
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
-                    #[cfg(target_os = "linux")]
                     let started_on_partial = !input.is_final;
+                    #[cfg(not(target_os = "linux"))]
+                    let early_navigation = started_on_partial && input.source == SteerSource::VoicePartial
+                        && input.signal == glide_core::SteerSignal::DirectLocal;
                     #[cfg(target_os = "linux")]
                     let early_navigation = started_on_partial
                         && input.source == SteerSource::VoicePartial
@@ -1845,7 +1848,6 @@ impl AgentHarness {
                                     break None;
                                 }
                                 Some(ev) = next_user_intent(steer_rx, &input) => {
-                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -1972,7 +1974,6 @@ impl AgentHarness {
                             // locally rather than asking the planner to perform it again.
                             let wait_for_end = verified_scroll;
                             let timeout = Duration::from_millis(1600);
-                            #[cfg(target_os = "linux")]
                             let (wait_for_end, timeout) = if early_navigation {
                                 // Capture caps an utterance at 900 × 32 ms. Do not start
                                 // a planner turn for an already executed first clause.
@@ -1981,6 +1982,7 @@ impl AgentHarness {
                             if wait_for_end && !input.is_final && !local_steered_in_flight {
                                 match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, timeout).await {
                                     PendingSpeechWake::Cancelled => continue 'planning,
+                                    PendingSpeechWake::Event(ev) if consume_unchanged_end(&mut input, &ev) => {}
                                     PendingSpeechWake::Event(ev) => {
                                         if let Some(change) = agenda::route(&input, &ev) {
                                             transition = Some(change);
@@ -1989,7 +1991,6 @@ impl AgentHarness {
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         task_record.ingest_utterance(&input);
                                     }
-                                    #[cfg(target_os = "linux")]
                                     PendingSpeechWake::LostStream if early_navigation => {
                                         final_quiet = true;
                                         final_summary = std::mem::take(&mut last_action_report);
@@ -1998,15 +1999,9 @@ impl AgentHarness {
                                     PendingSpeechWake::LostStream => {}
                                 }
                             }
-                            #[cfg(not(target_os = "linux"))]
-                            let mut redirected = if verified_scroll {
-                                !crate::local::is_scroll_command(&input.text)
-                            } else { has_trailing || local_steered_in_flight || tool == "scroll" };
-                            #[cfg(target_os = "linux")]
                             let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
-                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -2019,7 +2014,6 @@ impl AgentHarness {
                                     redirected = true;
                                 }
                             }
-                            #[cfg(target_os = "linux")]
                             {
                                 // Partial launches conservatively assume more speech will follow.
                                 // Only retire that assumption if the finalized command is exactly
@@ -2035,7 +2029,6 @@ impl AgentHarness {
                                 };
                             }
                             if redirected {
-                                #[cfg(target_os = "linux")]
                                 if early_navigation && tool == "open_url" {
                                     // A cumulative final still names the opening action. Keep
                                     // the completed dispatch recorded even for an empty result.
@@ -2306,6 +2299,7 @@ impl AgentHarness {
             }
 
             if !continuous_mode && progress.stalled(&input.text) {
+                glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Blocked("no_progress"));
                 final_summary = "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                     "No progress", &final_summary));
@@ -2747,11 +2741,13 @@ impl AgentHarness {
                                 }
                             } else {
                                 let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &input.text, 16);
+                                let reflex_started = Instant::now();
                                 let mut first = tokio::time::timeout(
                                     Duration::from_millis(1200),
                                     self.local_reflex.infer(&input.text, input.is_final, &recent_actions, &dom_compact),
                                 )
                                 .await;
+                                glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Reflex(reflex_started.elapsed()));
                                 // If Mode A DOM Reflex asks for visual grounding (`find!"..."`) and unified
                                 // `Dive-Vision-0.8B` is installed, resolve it immediately via Mode B locally!
                                 if unified_vision_ready {
@@ -3713,7 +3709,7 @@ impl AgentHarness {
                                 if cfg.saves_model_requests() && streamed_batch_reports.is_empty()
                                     && last_action_report.is_empty() && pending.is_empty()
                                     && ev.utterance.is_some() && ev.utterance != input.utterance
-                                    && !matches!(ev.signal, SteerSignal::Stop | SteerSignal::Hold)
+                                    && !matches!(ev.signal, glide_core::SteerSignal::Stop | glide_core::SteerSignal::Hold)
                                     && matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal)
                                     && glide_voice::audience::addressed(&ev.text)
                                 {
@@ -3833,6 +3829,7 @@ impl AgentHarness {
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
+                        glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Verification(Duration::from_millis(r.elapsed_ms)));
                     }
                     // Clear stale network warning once a real provider turn succeeds cleanly
                     {
@@ -5773,6 +5770,17 @@ impl AgentHarness {
             Some(final_summary.clone()),
         );
         let gstats = exec_gate.stats();
+        let blocked = if gstats.unauthorized_blocked > 0 { Some("authorization_required") }
+            else if gstats.window_mismatch_rejected > 0 { Some("window_changed") }
+            else if gstats.navigation_held > 0 { Some("navigation_pending") }
+            else if gstats.stale_rejected > 0 { Some("stale_action") }
+            else if gstats.duplicate_rejected > 0 { Some("duplicate_action") }
+            else if provider_blocked { Some("provider_unavailable") }
+            else if verification_state == VerificationState::Blocked { Some("action_blocked") }
+            else { None };
+        if let Some(reason) = blocked {
+            glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Blocked(reason));
+        }
         self.traces.update_metrics(&run_id, |m| {
             m.execution_ms = Some(m.execution_ms.unwrap_or(0).saturating_add(exec_total_ms));
             if verify_total_ms > 0 {
@@ -6105,8 +6113,10 @@ fn confirms_partial(input: &SteerEvent, ev: &SteerEvent) -> bool {
 // ASR sends an explicit end even if the last partial was already exact. Keep
 // the accumulated goal (which may contain earlier clauses) and only seal it.
 // Ignore late confirmations for a different utterance.
-#[cfg(target_os = "linux")]
 fn consume_unchanged_end(input: &mut SteerEvent, ev: &SteerEvent) -> bool {
+    if confirms_partial(input, ev) {
+        glide_core::trace::voice_stage(glide_core::trace::VoiceStage::SpeechFinal(ev.stt_final_ms, ev.speech_endpoint_ms));
+    }
     if !is_unchanged_end(ev) {
         return false;
     }

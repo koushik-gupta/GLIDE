@@ -250,7 +250,10 @@ impl UiaEngine {
         op: &str,
         limit: Duration,
     ) -> Result<T> {
-        match tokio::time::timeout(limit, rx).await {
+        let started = std::time::Instant::now();
+        let reply = tokio::time::timeout(limit, rx).await;
+        glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Uia(started.elapsed()));
+        match reply {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("UIA {op} cancelled")),
             Err(_) => Err(anyhow!("UIA {op} timed out after {}ms", limit.as_millis())),

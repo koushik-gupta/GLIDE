@@ -898,7 +898,7 @@ fn run_continuous_listening(
                         last_voiced_ms,
                     });
                     #[cfg(not(target_os = "linux"))]
-                    let steering = !blocked;
+                    let steering = !blocked && !speaker_verifier.requires_verification();
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
@@ -957,8 +957,7 @@ fn run_continuous_listening(
                                     if let Some(lv) = last_voiced_ms {
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
-                                    #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    ev.queued_epoch = Some(speech_epoch);
                                     hub.send(ev);
                                     break;
                                 }
@@ -972,8 +971,7 @@ fn run_continuous_listening(
                                     if let Some(onset) = utterance_onset_ms {
                                         ev = ev.with_speech_onset_ms(onset);
                                     }
-                                    #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    ev.queued_epoch = Some(speech_epoch);
                                     hub.send(ev);
                                     break;
                                 }
@@ -1018,8 +1016,7 @@ fn run_continuous_listening(
                                     if let Some(lv) = last_voiced_ms {
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
-                                    #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    ev.queued_epoch = Some(speech_epoch);
                                     hub.send(ev);
                                 }
                                 SteerDecision::None | SteerDecision::Finalize { .. } => break,
@@ -1045,6 +1042,8 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
+                let speech_endpoint_ms = last_voiced_ms.map(|last|
+                    (session_clock.elapsed().as_millis() as u64).saturating_sub(last));
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
                 let stt_final_ms = last_voiced_ms.map(|last| (session_clock.elapsed().as_millis() as u64).saturating_sub(last));
                 let chosen_raw = if final_text.trim().is_empty() {
@@ -1122,6 +1121,8 @@ fn run_continuous_listening(
                             .with_audio_sample_offset(session_samples_16k)
                             .with_raw_transcript(corr.raw_transcript);
                         ev.stt_final_ms = stt_final_ms;
+                        ev.speech_endpoint_ms = speech_endpoint_ms;
+                        ev.queued_epoch = Some(speech_epoch);
                         if let Some(onset) = utterance_onset_ms {
                             ev = ev.with_speech_onset_ms(onset);
                         }
