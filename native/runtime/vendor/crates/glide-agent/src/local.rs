@@ -175,6 +175,7 @@ fn switch_target_action(
     is_final: bool,
     apps: Option<&AppCatalog>,
 ) -> Option<(&'static str, Value)> {
+    let go_to = cmd.strip_prefix("go to ");
     let raw_target = [
         "go back to ",
         "back to ",
@@ -189,7 +190,8 @@ fn switch_target_action(
         "back on ",
     ]
     .iter()
-    .find_map(|prefix| cmd.strip_prefix(prefix))?
+    .find_map(|prefix| cmd.strip_prefix(prefix))
+    .or(go_to)?
     .trim();
 
     if raw_target.is_empty()
@@ -202,6 +204,19 @@ fn switch_target_action(
     {
         return None;
     }
+
+    // Explicit tab references never authorize opening a URL or launching an app.
+    let target = raw_target.strip_suffix(" please").unwrap_or(raw_target);
+    if let Some((title, qualifier)) = target.rsplit_once(" tab") {
+        let title = title.trim().strip_prefix("the ").unwrap_or(title).trim();
+        let title = title.strip_prefix("my ").unwrap_or(title);
+        if !title.is_empty() && qualifier.split_whitespace().all(|word|
+            matches!(word, "that" | "which" | "is" | "was" | "already" | "open" | "opened"))
+        {
+            return is_final.then(|| ("switch_tab", json!({"target":title, "existing_only":true})));
+        }
+    }
+    if go_to.is_some() { return None; }
 
     // "go back to the previous page" / "go back to last page" IS browser history Back!
     if matches!(
@@ -467,7 +482,8 @@ pub fn launch_with_catalog_state(
         _ => {
             // Direct bare domain like "excalidraw.com", "krea.ai", "rust-lang.org"
             if !name.contains(char::is_whitespace)
-                && [".com", ".ai", ".io", ".org", ".dev", ".app", ".net", ".co", ".gg", ".tv", ".so"]
+                && [".com", ".ai", ".io", ".org", ".dev", ".app", ".net", ".co", ".gg", ".tv", ".so",
+                    ".ci", ".fr", ".be", ".ch", ".ca", ".sn", ".cm", ".ma", ".tn", ".ro", ".id", ".eu"]
                     .iter()
                     .any(|tld| name.ends_with(tld) && name.len() > tld.len() + 1)
             {
@@ -1381,6 +1397,11 @@ mod tests {
 
     #[test]
     fn launch_only_exact_goals() {
+        let (tool, args) = launch("Go to the YouTube tab that is opened.").unwrap();
+        assert_eq!(tool, "switch_tab");
+        assert_eq!(args["target"], "youtube");
+        assert_eq!(args["existing_only"], true);
+        assert!(args.get("fallback_url").is_none());
         assert!(launch("Uh again you open Youtube.").is_some());
         assert_eq!(
             launch("Uh, can you open Google Docs.").unwrap().1["url"],

@@ -15,6 +15,7 @@ pub(crate) fn requested(goal: &str) -> bool {
     let words = g.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
     let has = |w: &str| words.contains(&w);
     (has("checkmate")
+        || (has("play") && has("chess"))
         || ((has("beat") || has("win") || has("play")) && (has("bot") || has("computer"))))
         && ![
             "not", "don", "dont", "stop", "avoid", "explain", "show", "how", "if", "suggest",
@@ -23,6 +24,15 @@ pub(crate) fn requested(goal: &str) -> bool {
         ]
         .iter()
         .any(|w| has(w))
+}
+
+pub(crate) fn interrupts(ev: &glide_core::SteerEvent) -> bool {
+    use glide_core::{SteerSignal, SteerSource};
+    use glide_voice::audience;
+    matches!(ev.signal, SteerSignal::Stop | SteerSignal::Hold)
+        || !matches!(ev.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
+        || (ev.is_final && !audience::side_conversation(&ev.text)
+            && (audience::direct_request(&ev.text) || audience::can_steer_early(&ev.text, true)))
 }
 
 fn computer(s: &UiSnapshot) -> bool {
@@ -226,8 +236,12 @@ impl Game {
                             Some(status == GameStatus::Won && b.side_to_move() != self.color),
                         ));
                     }
-                    if b.side_to_move() == self.color
-                        && moves.len() == required + 1
+                    // Yield a verified opponent-to-move position to the harness periodically.
+                    // next() returns None on their turn, so this never repeats our input.
+                    let replied = b.side_to_move() == self.color && moves.len() == required + 1;
+                    let waiting = b.side_to_move() != self.color && moves.len() == required
+                        && started.elapsed() >= Duration::from_secs(4);
+                    if (replied || waiting)
                         && active(&s)
                         && side(&s) == Some(self.color)
                     {
@@ -338,6 +352,8 @@ mod tests {
     #[test]
     fn require_game_instruction() {
         assert!(requested("Checkmate him as fast as you can!"));
+        assert!(requested("Play chess."));
+        assert!(!requested("How do I play chess?"));
         for s in [
             "How can I checkmate?",
             "don't checkmate",

@@ -42,6 +42,7 @@ pub struct LiveStatus {
     pub activity: Activity,
     pub output_clock: String,
     pub action_flash: Option<(Instant, Instant, String)>,
+    pub game_progress: Option<Instant>,
     pub running: bool,
     pub offline_retry: Option<String>,
     pub step: usize,
@@ -91,13 +92,11 @@ impl LiveStatus {
             "inspect" | "screenshot" | "snippet" => Activity::Reading,
             _ => Activity::Acting,
         };
-        #[cfg(target_os = "linux")]
         if crate::executor::tool_cue(tool) == crate::executor::ToolCue::Keyboard {
             self.action_flash = None;
             self.tool_text.clear();
             return;
         }
-        #[cfg(target_os = "linux")]
         if crate::executor::tool_cue(tool) == crate::executor::ToolCue::Passive {
             if self.activity != Activity::Watching {
                 self.activity = Activity::Reading;
@@ -299,8 +298,8 @@ impl AgentHarness {
         self.live_status.write().status_text = text.into();
     }
 
-    async fn retry_offline(&self, attempt: u8, run_id: &str, step: usize) {
-        let label = format!("Offline - retrying {attempt}/3");
+    async fn retry_network(&self, attempt: u8, run_id: &str, step: usize) {
+        let label = format!("Connection interrupted - retrying {attempt}/3");
         {
             let mut st = self.live_status.write();
             st.network_prompt = Some(label.clone());
@@ -309,7 +308,7 @@ impl AgentHarness {
             st.thinking_text = label.clone();
         }
         self.traces.push_event(run_id, TraceEvent::new(
-            step, TraceEventKind::StatusUpdate, "Offline retry", &label,
+            step, TraceEventKind::StatusUpdate, "Network retry", &label,
         ));
         tokio::select! {
             _ = self.hub.cancelled() => {}
@@ -357,6 +356,7 @@ impl AgentHarness {
             status.draft_text.clear();
             status.output_clock.clear();
             status.action_flash = None;
+            status.game_progress = None;
             status.output_updated_at = None;
         }
         // RAII guard guarantees `live_status.running` ALWAYS resets to `false` and any open
@@ -619,6 +619,7 @@ impl AgentHarness {
         let mut verification_frame = false;
         let mut parse_failures = 0;
         let mut provider_blocked = false;
+        let mut reminded_desktop = false;
         let mut reminded_renderer = false;
         let mut reminded_annotate = false;
         let mut task_created_at = Instant::now();
@@ -752,7 +753,7 @@ impl AgentHarness {
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
-        let mut offline_attempts = 0u8;
+        let mut retry_attempts = 0u8;
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
         // A live, previously successful session already answered a real request.
@@ -964,6 +965,7 @@ impl AgentHarness {
                 view_baseline.clear();
                 verification_frame = false;
                 parse_failures = 0;
+                reminded_desktop = false;
                 reminded_renderer = false;
                 reminded_annotate = false;
                 progress = Progress::default();
@@ -1060,8 +1062,10 @@ impl AgentHarness {
                 snap.open_windows.retain(|w| !cfg.is_app_excluded(&w.process_name, &w.title));
                 snap.browser_tabs.retain(|tab| !cfg.is_app_excluded(&tab.process_name, &tab.title));
             }
+            let actions_before_turn = local_actions_count + streamed_actions_count;
             round += 1;
-            let continuous_mode = is_continuous_until_stop_goal(&input.text);
+            let computer_game = input.is_final && crate::bot::requested(&input.text);
+            let continuous_mode = bot_game.is_some() || is_continuous_until_stop_goal(&input.text);
             if !continuous_mode && cfg.max_steps > 0 && round > cfg.max_steps {
                 break;
             }
@@ -1193,6 +1197,9 @@ impl AgentHarness {
             let mut steer_notes = Vec::new();
             let mut dom_steers = Vec::new();
             while let Ok(ev) = steer_rx.try_recv() {
+                if computer_game && ev.is_user_intent() && !crate::bot::interrupts(&ev) {
+                    continue;
+                }
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
@@ -1239,7 +1246,8 @@ impl AgentHarness {
                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
             }
 
-            if last_action_report.is_empty() && pinned_hwnd.is_none() {
+            let computer_game = input.is_final && crate::bot::requested(&input.text);
+            if !computer_game && last_action_report.is_empty() && pinned_hwnd.is_none() {
                 // DIVE3 §3.3: Zero-LLM `"Show numbers"` / `"Hide numbers"` / `"Click number 7"`
                 // voice fast-path (<20 ms). Malformed/out-of-range numbers cancel cleanly.
                 if input.is_final {
@@ -1521,8 +1529,8 @@ impl AgentHarness {
                 #[cfg(not(target_os = "linux"))]
                 let jev_route = false;
                 if !model_ready
+                    && !direct.as_ref().is_some_and(|act| act.args["existing_only"] == true)
                     && (direct.is_some() || live_board
-                        || crate::bot::requested(&input.text)
                         || crate::tictactoe::requested(&input.text))
                 {
                     // Scoped ReadinessCache with single-flight coalescing (DIVE2.md §1):
@@ -1652,15 +1660,15 @@ impl AgentHarness {
                                 st.network_badge = net.notch_badge();
                                 st.network_prompt = net.user_prompt();
                             }
-                            // Only restart an untouched first turn. Re-enter planning to drain
+                            // Retry only when this turn dispatched nothing. Re-enter planning to drain
                             // new speech and rebuild the request, never replay a committed tool.
-                            if cfg.network_health_monitoring && retry_initial_turn(
-                                &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
+                            if retry_network_turn(
+                                &diag, retry_attempts, local_actions_count + streamed_actions_count != actions_before_turn,
                             ) {
-                                offline_attempts += 1;
+                                retry_attempts += 1;
                                 providers.invalidate_readiness(&cfg.provider);
                                 model_ready = false;
-                                self.retry_offline(offline_attempts, &run_id, step).await;
+                                self.retry_network(retry_attempts, &run_id, step).await;
                                 if pinned_hwnd.is_none() { last_snap = None; }
                                 round -= 1;
                                 continue 'planning;
@@ -1683,6 +1691,7 @@ impl AgentHarness {
                 if let Some(launch) = direct {
                     let tool = launch.tool;
                     let mut args = launch.args;
+                    let existing_tab = tool == "switch_tab" && args["existing_only"] == true;
                     if tool == "type_text" {
                         if let Some(snap) = &last_snap {
                             if let Err(reason) = controller::bind_reply_draft(&input.text, snap, &mut args) {
@@ -2053,6 +2062,10 @@ impl AgentHarness {
                             self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()).with_duration(local_started.elapsed().as_millis() as u64));
+                            if existing_tab {
+                                final_summary = e.to_string();
+                                break;
+                            }
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                             if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
@@ -2060,7 +2073,7 @@ impl AgentHarness {
                 }
             }
 
-            if last_snap.is_none() && pinned_hwnd.is_none() {
+            if !computer_game && last_snap.is_none() && pinned_hwnd.is_none() {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
             }
 
@@ -2112,7 +2125,7 @@ impl AgentHarness {
             }
 
             // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
-            if input.is_final
+            if !computer_game && input.is_final
                 && pinned_hwnd.is_none()
                 && !cfg.pointer_independent_mode
                 && crate::tictactoe::requested(&input.text)
@@ -2174,16 +2187,24 @@ impl AgentHarness {
             }
 
             // Route verified computer games before screenshot capture or provider startup.
-            if input.is_final && pinned_hwnd.is_none() && !cfg.pointer_independent_mode && crate::bot::requested(&input.text) {
+            if computer_game {
+                if pinned_hwnd.is_some() || cfg.pointer_independent_mode || self.executor.reply_only {
+                    final_summary = "Playing requires mouse control on the active computer board.".into();
+                    break;
+                }
                 if bot_game.is_none() {
                     // The normal 90-node budget reserves 40 slots for inputs and controls,
                     // which can silently drop the newest moves even when Resign is visible.
-                    if last_snap.as_ref().is_some_and(is_chess_snap) {
-                        last_snap = self.executor.uia.snapshot_foreground(240).await.ok();
-                    }
-                    if let Some(snap) = &last_snap {
+                    last_snap = self.executor.uia.snapshot_foreground(240).await.ok();
+                    if let Some(snap) = last_snap.as_ref().filter(|s| !s.is_excluded_window
+                        && !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                        && !s.nodes.iter().any(|n| n.is_protected)) {
                         bot_game = crate::bot::Game::start(snap, &self.executor.uia).await;
                     }
+                }
+                if bot_game.is_none() {
+                    final_summary = "I couldn't verify a live computer board. Start a game at chess.com/play/computer and keep the board and moves visible.".into();
+                    break;
                 }
                 if let Some(game) = bot_game.as_mut() {
                     if let Some(ref flag) = self.dom_watch_flag {
@@ -2203,7 +2224,12 @@ impl AgentHarness {
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
-                        Some(ev) = next_user_intent(steer_rx, &input) => {
+                        Some(ev) = async {
+                            while let Some(ev) = next_user_intent(steer_rx, &input).await {
+                                if crate::bot::interrupts(&ev) { return Some(ev); }
+                            }
+                            None
+                        } => {
                             bot_game = None;
                             last_snap = None;
                             if let Some(ref flag) = self.dom_watch_flag {
@@ -2220,6 +2246,7 @@ impl AgentHarness {
                     let elapsed = begin.elapsed().as_millis() as u64;
                     match result {
                         Ok((fresh, end)) => {
+                            self.live_status.write().game_progress = Some(Instant::now());
                             last_action_report = format!("Recorded {label}. Latest moves: {}",
                                 game.moves[game.moves.len().saturating_sub(6)..].join(" "));
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
@@ -2612,6 +2639,9 @@ impl AgentHarness {
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
             }
+            if cfg.realtime_mode || cfg.reasoning_effort == glide_core::ReasoningEffort::None {
+                turn_prompt.push_str("\nReturn JSON steps immediately. Skip precautionary waits and inspections when the current screen is sufficient.\n");
+            }
             let task_block = task_record.to_prompt_block();
             if !task_block.is_empty() {
                 turn_prompt.push_str(&task_block);
@@ -2992,50 +3022,13 @@ impl AgentHarness {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
-            // Smart Adaptive Effort in Ultra-Fast mode:
-            // Keep instant zero-think `Off` ONLY for short, single-step, unambiguous DOM turns
-            // (0 prior actions in THIS task, <=8 words, no images/dictation/drawing/highlight/games).
-            // Automatically use `Low` on multi-step, visual, dictation, correction, highlight,
-            // drawing, game, or recovery turns so intelligence stays razor-sharp!
-            let needs_smart_reasoning = {
-                let low = input.text.trim().to_ascii_lowercase();
-                let wc = low.split_whitespace().count();
-                wc > 8
-                    || !pending_images.is_empty()
-                    || crate::plan_guard::goal_is_highlight_only(&input.text)
-                    || drawing_request(&input.text)
-                    || drawing_follow_up(&input.text)
-                    || [
-                        "write ", "type ", "say ", "reply ", "send ", "message ", "color ",
-                        "colour ", "chess", "play ", "not ", "no,", "wrong", "instead",
-                        "highlight", "annotate", "screenshot", "snippet", " and ", " then ",
-                    ]
-                    .iter()
-                    .any(|kw| low.contains(kw))
-            };
-            let adaptive_effort_bump = cfg.ultra_fast_mode
+            // Respect Off until there is an actual recovery to plan.
+            let turn_effort = if cfg.ultra_fast_mode
                 && cfg.reasoning_effort == glide_core::ReasoningEffort::None
-                && (!recovery_note.is_empty()
-                    || repeat_count > 0
-                    || parse_failures > 0
-                    || task_actions_taken >= 1
-                    || needs_smart_reasoning);
-            let turn_effort = if adaptive_effort_bump {
-                self.traces.push_event(
-                    &run_id,
-                    TraceEvent::new(
-                        step,
-                        TraceEventKind::LocalDecision,
-                        "Adaptive effort → Low",
-                        format!(
-                            "Ultra-Fast stepped up Off → Low (task_actions={}, smart={}, recovery={}, repeats={}) to preserve accuracy.",
-                            task_actions_taken,
-                            needs_smart_reasoning,
-                            !recovery_note.is_empty(),
-                            repeat_count
-                        ),
-                    ),
-                );
+                && (!recovery_note.is_empty() || repeat_count > 0 || parse_failures > 0)
+            {
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                    "Adaptive effort → Low (recovery)", "Retrying a failed or repeated step"));
                 glide_core::ReasoningEffort::Low
             } else {
                 cfg.reasoning_effort
@@ -3840,15 +3833,15 @@ impl AgentHarness {
                     ) {
                         providers.invalidate_readiness(&cfg.provider);
                     }
-                    // Only restart an untouched first turn. Re-enter planning to drain
+                    // Retry only when this turn dispatched nothing. Re-enter planning to drain
                     // new speech and rebuild the request, never replay a committed tool.
-                    if cfg.network_health_monitoring && retry_initial_turn(
-                        &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
+                    if retry_network_turn(
+                        &diag, retry_attempts, local_actions_count + streamed_actions_count != actions_before_turn,
                     ) {
-                        offline_attempts += 1;
+                        retry_attempts += 1;
                         providers.invalidate_readiness(&cfg.provider);
                         model_ready = false;
-                        self.retry_offline(offline_attempts, &run_id, step).await;
+                        self.retry_network(retry_attempts, &run_id, step).await;
                         if pinned_hwnd.is_none() { last_snap = None; }
                         round -= 1;
                         continue 'planning;
@@ -3949,6 +3942,14 @@ impl AgentHarness {
             if !early.agrees(&decision) {
                 last_action_report = streamed_batch_reports.join("\n");
                 recovery_note = "An early step failed or the completed plan changed. Verify the current screen before continuing. Do not repeat completed actions.".into();
+                continue 'planning;
+            }
+
+            if !reminded_desktop && !self.executor.reply_only && streamed_batch_reports.is_empty()
+                && matches!(&decision, AgentDecision::Done { summary, .. } if missing_desktop_tools(summary))
+            {
+                reminded_desktop = true;
+                recovery_note = "GLIDE runs the desktop steps in your JSON. Inspect the screen and use supported actions. Respect permissions, report blockers and do not repeat completed steps.".into();
                 continue 'planning;
             }
 
@@ -7203,6 +7204,16 @@ fn has_prefix(word: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| word.starts_with(p))
 }
 
+fn missing_desktop_tools(summary: &str) -> bool {
+    let text = summary.to_ascii_lowercase().replace('’', "'");
+    !["permission", "denied", "restricted", "blocked", "disabled", "policy", "unauthorized"]
+        .iter().any(|s| text.contains(s))
+        && ["can't control your computer", "cannot control your computer", "can't access your desktop",
+            "cannot access your desktop", "don't have access to your computer", "no computer use tools",
+            "no computer-use tools", "can't interact with your screen", "cannot interact with your screen",
+            "can't see your screen", "cannot see your screen"].iter().any(|s| text.contains(s))
+}
+
 fn missing_draw_tool(summary: &str) -> bool {
     let s = summary.to_ascii_lowercase().replace('’', "'");
     ["can't draw", "cannot draw", "unable to draw", "no drawing tool", "can't access the canvas"]
@@ -8109,8 +8120,9 @@ fn should_visually_verify_missing_claim(summary: &str) -> bool {
     .any(|p| low.contains(p))
 }
 
-fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispatched: usize) -> bool {
-    matches!(diag, FailureDiagnosis::Offline) && attempts < 3 && round == 1 && dispatched == 0
+fn retry_network_turn(diag: &FailureDiagnosis, attempts: u8, dispatched: bool) -> bool {
+    use FailureDiagnosis::*;
+    attempts < 3 && !dispatched && matches!(diag, Offline | WeakInternet | TransportError | ProviderTimeout)
 }
 
 #[test]
@@ -8203,16 +8215,17 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
 }
 
 #[test]
-fn offline_retries_are_bounded_and_never_replay_actions() {
+fn network_retries_are_bounded_and_never_replay_actions() {
     use FailureDiagnosis::*;
-    for n in 0..3 {
-        assert!(retry_initial_turn(&Offline, n, 1, 0));
+    for reason in [Offline, WeakInternet, TransportError, ProviderTimeout] {
+        for attempt in 0..3 {
+            assert!(retry_network_turn(&reason, attempt, false));
+            assert!(!retry_network_turn(&reason, attempt, true));
+        }
+        assert!(!retry_network_turn(&reason, 3, false));
     }
-    assert!(!retry_initial_turn(&Offline, 3, 1, 0));
-    assert!(!retry_initial_turn(&Offline, 0, 1, 1));
-    assert!(!retry_initial_turn(&Offline, 0, 2, 0));
     for reason in [InvalidModel, AuthRequired, QuotaExceeded] {
-        assert!(!retry_initial_turn(&reason, 0, 1, 0));
+        assert!(!retry_network_turn(&reason, 0, false));
     }
 }
 

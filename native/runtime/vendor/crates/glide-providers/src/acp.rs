@@ -13,6 +13,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
+pub const FREE_LIMIT: &str =
+    "OpenCode free-tier model reached its temporary limit. Switch models or try again later.";
+
+pub(crate) fn free_limit(message: &str) -> bool {
+    let low = message.to_ascii_lowercase();
+    ["provider.free-limit", "free usage limit", "temporary free limit", "free tier limit",
+        "free-tier limit", "free request limit"].iter().any(|marker| low.contains(marker))
+        || message.contains(FREE_LIMIT)
+}
+
 #[derive(Debug, Clone)]
 struct StandbySession {
     system_prompt: String,
@@ -83,6 +93,7 @@ impl WarmAcpClient {
         let stdin_bg = Arc::clone(&stdin);
         let inflight_bg = Arc::clone(&inflight_prompt_id);
         let notify_bg = Arc::clone(&prompt_done_notify);
+        let opencode = matches!(kind, ProviderKind::OpenCode);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -130,6 +141,10 @@ impl WarmAcpClient {
                     }
                     if let Some(tx) = pending_bg.lock().await.remove(&id) {
                         if let Some(err) = msg.get("error") {
+                            if opencode && free_limit(&err.to_string()) {
+                                let _ = tx.send(Err(anyhow!(FREE_LIMIT)));
+                                continue;
+                            }
                             let emsg = err
                                 .get("message")
                                 .and_then(|m| m.as_str())
@@ -168,10 +183,13 @@ impl WarmAcpClient {
                             .or_else(|| upd.get("type"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let text = upd
+                        let reported_limit = opencode && (upd.get("error").is_some()
+                            || matches!(kind, "error" | "session_error" | "retry"))
+                            && free_limit(trimmed);
+                        let text = if reported_limit { FREE_LIMIT } else { upd
                             .pointer("/content/text")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                            .unwrap_or("") };
                         if !text.is_empty() {
                             let target_sid = match msg_sid {
                                 Some(s) => Some(s),
@@ -181,7 +199,7 @@ impl WarmAcpClient {
                                 if let Some(tx) = streams_bg.lock().await.get(&sid) {
                                     if kind == "agent_thought_chunk" {
                                         let _ = tx.send(TurnDelta::Thought(text.to_string()));
-                                    } else if kind == "agent_message_chunk" {
+                                    } else if reported_limit || kind == "agent_message_chunk" {
                                         let _ = tx.send(TurnDelta::Text(text.to_string()));
                                     }
                                 }
@@ -596,13 +614,22 @@ impl WarmAcpClient {
                 .insert(session_id.clone(), local_tx);
             let delta_fwd = delta_tx.clone();
 
+            let opencode = matches!(self.kind, ProviderKind::OpenCode);
+            let (limit_tx, limit_rx) = oneshot::channel();
             let collector = tokio::spawn(async move {
                 let mut text = String::new();
                 let mut thoughts = String::new();
                 while let Some(d) = local_rx.recv().await {
                     match &d {
                         TurnDelta::Thought(t) => thoughts.push_str(t),
-                        TurnDelta::Text(t) => text.push_str(t),
+                        TurnDelta::Text(t) => {
+                            text.push_str(t);
+                            if opencode && text.len() <= 4096 && !text.trim_start().starts_with('{')
+                                && free_limit(&text) {
+                                let _ = limit_tx.send(());
+                                break;
+                            }
+                        }
                     }
                     if let Some(ref ext) = delta_fwd {
                         let _ = ext.send(d);
@@ -612,7 +639,7 @@ impl WarmAcpClient {
             });
 
             glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Request(warm));
-            let turn_res = self
+            let prompt = self
                 .request(
                     "session/prompt",
                     json!({
@@ -626,8 +653,17 @@ impl WarmAcpClient {
                     } else {
                         Duration::from_secs(45)
                     },
-                )
-                .await;
+                );
+            let turn_res = tokio::select! {
+                biased;
+                Ok(()) = limit_rx => {
+                    let id = self.inflight_prompt_id.load(Ordering::SeqCst);
+                    self.pending.lock().await.remove(&id);
+                    self.cancel_active_turn().await;
+                    Err(anyhow!(FREE_LIMIT))
+                }
+                result = prompt => result,
+            };
 
             // Close local stream for this session so collector finishes cleanly
             self.session_streams.lock().await.remove(&session_id);
@@ -639,6 +675,9 @@ impl WarmAcpClient {
                         if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
                             text = fallback.to_string();
                         }
+                    }
+                    if opencode && !text.trim_start().starts_with('{') && free_limit(&text) {
+                        return Err(anyhow!(FREE_LIMIT));
                     }
                     return Ok(TurnResponse {
                         raw_text: text,
@@ -667,16 +706,8 @@ impl WarmAcpClient {
                 }
                 Err(err) => {
                     if matches!(self.kind, ProviderKind::OpenCode) {
-                        let low = format!("{err:#}").to_ascii_lowercase();
-                        if low.contains("provider.free-limit") || low.contains("free usage limit") {
-                            let chosen = if req.model.trim().is_empty() {
-                                "opencode/big-pickle"
-                            } else {
-                                req.model.trim()
-                            };
-                            return Err(anyhow!(
-                                "OpenCode free-tier model '{chosen}' hit its temporary free limit. Select one of your connected OpenCode models (e.g. opencode-go/* or your configured provider) in Settings → Model."
-                            ));
+                        if free_limit(&format!("{err:#}")) {
+                            return Err(anyhow!(FREE_LIMIT));
                         }
                     }
                     return Err(err);

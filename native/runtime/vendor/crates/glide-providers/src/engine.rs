@@ -536,6 +536,9 @@ impl ProviderEngine {
                 Ok(client) => match client.send_turn(req, delta_tx.clone()).await {
                     Ok(resp) => return Ok(resp),
                     Err(first_err) => {
+                        if matches!(kind, ProviderKind::OpenCode) && crate::acp::free_limit(&first_err.to_string()) {
+                            return Err(first_err);
+                        }
                         if !client.is_alive().await {
                             self.warm_acp
                                 .lock()
@@ -556,6 +559,9 @@ impl ProviderEngine {
                     }
                 },
                 Err(acp_err) if matches!(kind, ProviderKind::OpenCode) => {
+                    if crate::acp::free_limit(&format!("{acp_err:#}")) {
+                        return Err(anyhow::anyhow!(crate::acp::FREE_LIMIT));
+                    }
                     tracing::warn!(
                         "Warm opencode acp unavailable ({acp_err:#}); falling back to opencode run"
                     );
@@ -593,7 +599,7 @@ impl ProviderEngine {
                     self.opencode_sessions.lock().await.insert(self.account, sid);
                 }
                 return Ok(resp);
-            } else if existing.is_some() {
+            } else if existing.is_some() && !res.as_ref().is_err_and(|e| crate::acp::free_limit(&e.to_string())) {
                 self.opencode_sessions.lock().await.remove(&self.account);
                 let retry_captured = Arc::new(parking_lot::Mutex::new(None));
                 let retry = run_cli_turn_with_opts(

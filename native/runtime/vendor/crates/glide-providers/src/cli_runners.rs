@@ -292,8 +292,14 @@ pub async fn run_cli_turn_with_opts(
                                 glide_core::trace::voice_stage(glide_core::trace::VoiceStage::Delta);
                             }
                             raw_text.push_str(txt);
+                            if !raw_text.trim_start().starts_with('{') && crate::acp::free_limit(&raw_text) {
+                                return Err(anyhow!(crate::acp::FREE_LIMIT));
+                            }
                         }
                     } else if etype == "error" {
+                        if crate::acp::free_limit(&line) {
+                            return Err(anyhow!(crate::acp::FREE_LIMIT));
+                        }
                         let emsg = evt
                             .pointer("/error/data/message")
                             .or_else(|| evt.pointer("/error/message"))
@@ -302,6 +308,8 @@ pub async fn run_cli_turn_with_opts(
                             .unwrap_or("OpenCode CLI error");
                         return Err(anyhow!("{emsg}"));
                     }
+                } else if crate::acp::free_limit(&line) {
+                    return Err(anyhow!(crate::acp::FREE_LIMIT));
                 }
             } else {
                 raw_text.push_str(&line);

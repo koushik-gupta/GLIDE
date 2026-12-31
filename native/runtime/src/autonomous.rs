@@ -45,11 +45,13 @@ impl Drop for Deadline {
     }
 }
 
-fn watch_turn(hub: SteeringHub, log: Option<Arc<crate::conversation::Conversation>>, seconds: u64)
+fn watch_turn(hub: SteeringHub, log: Option<Arc<crate::conversation::Conversation>>, seconds: u64,
+    status: Arc<parking_lot::RwLock<glide_agent::LiveStatus>>)
     -> std::io::Result<Deadline>
 {
     use std::sync::mpsc::{channel, RecvTimeoutError};
-    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    let budget = Duration::from_secs(seconds);
+    let mut deadline = std::time::Instant::now() + budget;
     let (guard, done) = channel();
     let worker = std::thread::Builder::new().name("turn-deadline".into()).spawn(move || loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -67,6 +69,10 @@ fn watch_turn(hub: SteeringHub, log: Option<Arc<crate::conversation::Conversatio
         }
         if hub.is_cancelled() {
             restart(&hub, log.as_deref(), "Stopped");
+        }
+        // Only a verified board transition can renew the watchdog.
+        if let Some(at) = status.try_read().and_then(|s| s.game_progress) {
+            deadline = deadline.max(at + budget);
         }
         if std::time::Instant::now() >= deadline {
             restart(&hub, log.as_deref(), "Task timed out");
@@ -162,6 +168,7 @@ fn settings(
         "gemini" => {
             ensure!(!key.trim().is_empty(), "Missing provider credential");
             cfg.byok.gemini_api_key = key;
+            cfg.byok.gemini_free_key = std::env::var("GLIDE_GEMINI_FREE_KEY").as_deref() == Ok("1");
             cfg.byok.fallback_model = fast.filter(|m| m.starts_with("gemini-") && *m != cfg.model);
             cfg.byok.endpoint_label = Some("Gemini");
             return Ok(cfg);
@@ -428,7 +435,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             let timing = crate::conversation::Turn::new(initial.stt_final_ms);
             // Record only the id until UIA clears the foreground privacy check.
             if let Some(log) = &log { log.checking(initial.utterance.unwrap_or_default()); }
-            let _deadline = watch_turn(hub.clone(), log.clone(), seconds)?;
+            let _deadline = watch_turn(hub.clone(), log.clone(), seconds, agent.live_status.clone())?;
             voice.speech_guard().cancel_on_barge_in();
             emit("interrupt", "");
             let window = match uia.foreground_window_info().await {
@@ -473,7 +480,11 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                         Ok(outcome) => Some(outcome),
                         Err(error) => {
                             let message = redact(&error.to_string());
-                            emit("error", &format!("Task failed: {message}"));
+                            if cfg.provider == ProviderKind::OpenCode && message.contains(glide_providers::acp::FREE_LIMIT) {
+                                speech_end = speak(glide_providers::acp::FREE_LIMIT);
+                            } else {
+                                emit("error", &format!("Task failed: {message}"));
+                            }
                             if let Some(log) = &log { log.reply("Task failed", false, &timing); }
                             None
                         }

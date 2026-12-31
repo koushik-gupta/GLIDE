@@ -142,7 +142,7 @@ def run(args, link=None):
                 "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATH", "PATHEXT", "COMSPEC",
                 "APPDATA", "GLIDE_PRIVATE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
                 "GLIDE_REFLEX_MODEL", "GLIDE_LOCAL_NGL", "GLIDE_VISION_MODEL", "GLIDE_VISION_MMPROJ",
-                "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS", "GLIDE_ALLOW_MOUSE"}}
+                "GLIDE_ONEJEV_MODEL", "GLIDE_ONEJEV_MMPROJ", "GLIDE_VISION_MAX_TOKENS", "GLIDE_ALLOW_MOUSE", "GLIDE_GEMINI_FREE_KEY"}}
             env.update(GLIDE_PROVIDER=config.provider, GLIDE_POINTER_MUTEX=pointer_name, GLIDE_FEEDBACK=feedback,
                        GLIDE_CONVERSATION_LOG="0" if getattr(args, "no_conversation_log", False) else "1",
                        GLIDE_MAX_AGENT_STEPS=str(config.steps), GLIDE_TIMEOUT=str(args.autonomous_timeout))

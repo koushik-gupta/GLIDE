@@ -103,9 +103,7 @@ pub struct ToolExecutor {
     pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
 }
 
-/// Linux only moves the overlay for an action with an actual screen target.
-/// A tool that hasn't specified a location can update the notch instead.
-#[cfg(target_os = "linux")]
+/// Only show the cursor for an action with a real screen target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolCue {
     Passive,
@@ -114,7 +112,6 @@ pub(crate) enum ToolCue {
     Spatial,
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn tool_cue(tool: &str) -> ToolCue {
     match tool {
         "hotkey" | "hold_key" | "escape" | "press" | "press_key" | "keypress" | "key"
@@ -128,9 +125,8 @@ pub(crate) fn tool_cue(tool: &str) -> ToolCue {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn linux_cursor_only_tracks_spatial_actions() {
+fn cursor_only_tracks_spatial_actions() {
     for tool in [
         "screenshot", "snippet", "inspect", "watch_dom", "wait", "read_file", "list_apps",
         "list_windows", "memory_search", "clipboard_read",
@@ -306,7 +302,6 @@ impl ToolExecutor {
         check_cancel()?;
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
-        #[cfg(target_os = "linux")]
         let cursor = {
             // End the previous animation before capture, even if a wait has
             // a pre-watch delay or cursor animation has just been disabled.
@@ -407,40 +402,14 @@ impl ToolExecutor {
         };
         let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
             if let Some(c) = cursor {
-                #[cfg(target_os = "linux")]
                 let Some((x, y)) = target else {
                     c.hide();
                     return Ok(());
                 };
-                #[cfg(not(target_os = "linux"))]
-                let (x, y) = target.unwrap_or_else(|| action_anchor(last_snap));
                 anyhow::ensure!(c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple), "Cancelled by user");
             }
             Ok(())
         };
-        let focus = || last_snap.and_then(|s| s.nodes.iter()
-            .find(|n| n.has_focus && !n.rect.is_empty()).map(UiNode::center));
-        // Cues for non-spatial tools also run on the zero-model-turn path.
-        // Skip cursor glide on `wait` / `watch_dom` so passive waits add 0ms latency and never
-        // stall between `cv_baseline` capture and visual-change polling!
-        #[cfg(not(target_os = "linux"))]
-        if cursor.is_some() {
-            match tool {
-                "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
-                | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
-                | "inspect" | "clear_annotations" | "app_control" => {
-                    cue(None, &action_caption(tool, args), false)?;
-                }
-                "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
-                    cue(focus(), &action_caption(tool, args), false)?;
-                }
-                // Capture before showing a new cue, including full-screen and region snippets.
-                "screenshot" | "snippet" => {
-                    if let Some(c) = cursor { c.hide(); }
-                }
-                _ => {}
-            }
-        }
         // Record exact monotonic offset right before the native tool operation runs (D4.0).
         #[cfg(target_os = "linux")]
         check_cancel()?;
@@ -556,6 +525,21 @@ impl ToolExecutor {
                     .try_activate_existing_tab(raw_target, fallback_url)
                     .await
                 {
+                    if args["existing_only"] == true {
+                        let deadline = Instant::now() + Duration::from_millis(900);
+                        loop {
+                            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()), "Cancelled by user");
+                            if let Ok(front) = self.uia.foreground_window_info().await {
+                                if front.hwnd == win.hwnd && (front.title == tab.title
+                                    || self.uia.list_browser_tabs(win.hwnd).await.is_ok_and(|tabs|
+                                        tabs.iter().any(|t| t.is_selected && t.title == tab.title))) {
+                                    break;
+                                }
+                            }
+                            anyhow::ensure!(Instant::now() < deadline, "Couldn't verify the requested tab is active.");
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                    }
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
                         "Switched to existing browser tab \"{}\" in {}",
@@ -564,6 +548,9 @@ impl ToolExecutor {
                     need_dom_refresh = true;
                     settle_ms = 65;
                 } else {
+                    if args["existing_only"] == true {
+                        return Err(anyhow!("Couldn't find or activate that open tab."));
+                    }
                     // 2. Check open non-self desktop windows (e.g. Paint, Blender, File Explorer, T3 Code)
                     let wins = self.uia.list_windows().await.unwrap_or_default();
                     let matched_win = wins.iter().find(|w| {
@@ -656,20 +643,26 @@ impl ToolExecutor {
                         "GLIDE is already running as the overlay agent — never launch or focus GLIDE's own window; target the user's app or browser instead"
                     ));
                 }
-                let reuse_existing = extra_args.is_none() && is_reuse_window_app(&app_low);
+                let matches_app = |w: &WindowInfo| !glide_uia::is_self_window(w)
+                    && !cfg.is_app_excluded(&w.process_name, &w.title)
+                    && !w.title.is_empty() && window_matches_query(w, &app_low);
+                let reuse_existing = extra_args.is_none() && (is_reuse_window_app(&app_low)
+                    || app_low.split_whitespace().any(is_reuse_window_app));
                 let existing_win = if reuse_existing {
                     self.uia.list_windows().await.ok().and_then(|wins| {
-                        wins.into_iter().find(|w| {
-                            !w.title.is_empty()
-                                && (w.title.to_ascii_lowercase().contains(&app_low)
-                                    || w.process_name.to_ascii_lowercase().contains(&app_low))
-                        })
+                        wins.into_iter().find(&matches_app)
                     })
                 } else {
                     None
                 };
                 if let Some(existing) = existing_win {
-                    let _ = manage_window_hwnd(existing.hwnd, WindowAction::Focus);
+                    manage_window_hwnd(existing.hwnd, WindowAction::Focus)?;
+                    let deadline = Instant::now() + Duration::from_millis(900);
+                    while foreground_window_rect().map(|w| w.0) != Some(existing.hwnd) {
+                        anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()), "Cancelled by user");
+                        anyhow::ensure!(Instant::now() < deadline, "Could not activate the existing window.");
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
                     summary = format!("Focused {}", short_label(&existing.title, 22));
                     output = format!(
                         "Focused already-open '{}' ({})",
@@ -688,11 +681,7 @@ impl ToolExecutor {
                             }
                             tokio::time::sleep(Duration::from_millis(180)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
-                                if let Some(launched) = wins.into_iter().find(|w| {
-                                    !w.title.is_empty()
-                                        && (w.title.to_ascii_lowercase().contains(&app_low)
-                                            || w.process_name.to_ascii_lowercase().contains(&app_low))
-                                }) {
+                                if let Some(launched) = wins.into_iter().find(&matches_app) {
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
                                     break;
@@ -912,8 +901,6 @@ impl ToolExecutor {
                             }
                         }
                     }
-                    cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
-                        action_label(tool), false)?;
                     manage_window_hwnd(target.hwnd, action)?;
                     if is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
                         let deadline = Instant::now() + Duration::from_millis(200);
@@ -1261,7 +1248,7 @@ impl ToolExecutor {
                     }
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
-                        if let Some(animator) = cursor.filter(|_| !cfg!(target_os = "linux") || !node.rect.is_empty()) {
+                        if let Some(animator) = cursor.filter(|_| !node.rect.is_empty()) {
                             let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, "Typing", false);
                             if !ok {
                                 aborted_by_user = true;
@@ -1277,7 +1264,9 @@ impl ToolExecutor {
                         if clear && node.role == "edit" && !press_enter && !is_browser_editor {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                         }
-                        if !value_set {
+                        let keep_caret = !clear && node.has_focus
+                            && (window == 0 || foreground_window_rect().is_some_and(|w| w.0 == window));
+                        if !value_set && !keep_caret {
                             if window != 0 {
                                 let _ = focus_window_by_hwnd(window);
                             }
@@ -1289,7 +1278,10 @@ impl ToolExecutor {
                             } else {
                                 let _ = mouse_click(window, cx, cy, false, false);
                             }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            if !clear && node.value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                                send_hotkey("ctrl+end")?;
+                            }
                         }
                     }
                 } else if id.is_some() || name.is_some() {
@@ -1298,7 +1290,6 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    cue(focus(), "Typing", false)?;
                 }
 
                 if aborted_by_user {
@@ -1344,7 +1335,7 @@ impl ToolExecutor {
                 }
                 summary = format!("Toggling \"{}\"", short_label(&node.name, 20));
                 if !already_set && cfg.animate_cursor {
-                    if let Some(animator) = cursor.filter(|_| !cfg!(target_os = "linux") || !node.rect.is_empty()) {
+                    if let Some(animator) = cursor.filter(|_| !node.rect.is_empty()) {
                         let (cx, cy) = node.center();
                         if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
                             aborted_by_user = true;
@@ -1379,7 +1370,7 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
-                cue((!cfg!(target_os = "linux") || !node.rect.is_empty()).then(|| node.center()), &summary, true)?;
+                cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -1401,7 +1392,7 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
-                cue((!cfg!(target_os = "linux") || !node.rect.is_empty()).then(|| node.center()), &summary, true)?;
+                cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -1436,7 +1427,6 @@ impl ToolExecutor {
                     last_snap.and_then(|snap| viewport_hover_point(snap))
                 });
                 summary = format!("Pressing {}", keys);
-                cue(hover_xy.or_else(focus), &summary, false)?;
                 #[cfg(target_os = "linux")]
                 if frame_follows_keys {
                     // Never steal focus to continue a rapid sequence after a
@@ -1506,7 +1496,7 @@ impl ToolExecutor {
                     )?;
                     scroll_panel_rect = Some(panel_rect);
                     scroll_point = Some(point);
-                    cue(Some(point), &summary, false)?;
+                    cue((explicit_xy.is_some() || id.is_some() || name.is_some()).then_some(point), &summary, false)?;
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
@@ -1556,7 +1546,7 @@ impl ToolExecutor {
                     let (fg_hwnd, l, t, r, b) = foreground_window_rect()
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
                     let center = explicit_xy.unwrap_or(((l + r) / 2, (t + b) / 2));
-                    cue(Some(center), &summary, false)?;
+                    cue(explicit_xy, &summary, false)?;
                     ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
                     output = format!("Sent scroll {} x{} at ({},{})", dir, amount, center.0, center.1);
@@ -2091,9 +2081,6 @@ impl ToolExecutor {
                     shot.img_height.max(1),
                     extra.join(" ")
                 );
-                #[cfg(not(target_os = "linux"))]
-                cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
-                    shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 if attach {
                     let b64_len = shot.base64_data.len() as u64;
                     image_meta = Some(ExecutedImageMeta {
@@ -2628,9 +2615,6 @@ impl ToolExecutor {
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
                     som_note
                 );
-                #[cfg(not(target_os = "linux"))]
-                cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
-                    shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let b64_len = shot.base64_data.len() as u64;
                 image_meta = Some(ExecutedImageMeta {
@@ -2768,9 +2752,11 @@ impl ToolExecutor {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
                     "open_url" | "open_app" | "open_path" => (750, 380, 24),
                     "window_control" | "focus_window" => (180, 140, 20),
+                    "drag" | "draw_strokes" if cfg.realtime_mode => (45, 75, 16),
                     "drag" | "draw_strokes" => (60, 100, 18),
                     "wait" if wait_until_change => (refresh_budget, 240, 50),
-                    "wait" => (refresh_budget.clamp(220, 1000), refresh_budget, 36),
+                    "wait" => (refresh_budget.clamp(60, 600), refresh_budget.min(220), 24),
+                    _ if cfg.realtime_mode => (45, 85, 14),
                     _ => (75, 135, 18),
                 };
                 let hub_for_cv = cancel_hub.clone();
@@ -2861,7 +2847,7 @@ impl ToolExecutor {
                 "open_url" | "open_path" if cv_already_settled => 350,
                 "open_url" | "open_path" => 1100,
                 "click" | "select" if is_yt_sort_tab => 700,
-                "wait" if wait_until_change || cv_already_settled => 0,
+                "wait" if wait_until_change || cv_already_settled || refresh_budget <= 300 => 0,
                 "wait" => refresh_budget.min(600),
                 _ => 0,
             };
@@ -3789,17 +3775,6 @@ pub(crate) fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)
         ));
     }
     Ok(strokes)
-}
-
-// Non-spatial actions appear near the upper-left of the active window, away from the notch.
-#[cfg(not(target_os = "linux"))]
-fn action_anchor(snap: Option<&UiSnapshot>) -> (i32, i32) {
-    let bounds = snap.map(|s| &s.window).filter(|w| !w.is_minimized && !w.rect.is_empty())
-        .map(|w| (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
-        .or_else(|| foreground_window_rect().map(|(_, l, t, r, b)| (l, t, r, b)));
-    bounds.map_or((96, 144), |(l, t, r, b)| {
-        (l + ((r - l) / 4).min(96), t + ((b - t) / 3).min(154))
-    })
 }
 
 /// Computes a clean, chrome-free content/canvas crop region for Paint, Blender 3D Viewport,
@@ -5339,7 +5314,7 @@ async fn ground_visual_foveated(
         hint_rect?
     };
     let (coarse_pt, ms1) = tokio::time::timeout(
-        Duration::from_millis(1600),
+        Duration::from_millis(4000),
         glide_providers::shared_onejev().locate_visual_point(
             desc,
             &shot.base64_data,
@@ -5350,10 +5325,10 @@ async fn ground_visual_foveated(
     .ok()?
     .ok()??;
 
-    // Stage 2: 1:1 native pixel crop refinement when the window is larger than our crop tile.
+    // Only recheck large windows where downscaling loses fine detail.
     let win_w = effective_rect.2 - effective_rect.0;
     let win_h = effective_rect.3 - effective_rect.1;
-    if win_w > 560 || win_h > 560 {
+    if win_w > 1600 || win_h > 1050 {
         let crop_rect = compute_foveated_crop(coarse_pt, effective_rect, 448);
         let scope = ScreenshotScope::Region {
             left: crop_rect.0,
@@ -5367,7 +5342,7 @@ async fn ground_visual_foveated(
         .await
         {
             if let Ok(Ok(Some((fine_pt, ms2)))) = tokio::time::timeout(
-                Duration::from_millis(1400),
+                Duration::from_millis(2000),
                 glide_providers::shared_onejev().locate_visual_point(
                     desc,
                     &zoom_shot.base64_data,

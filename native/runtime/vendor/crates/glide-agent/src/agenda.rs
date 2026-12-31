@@ -230,9 +230,14 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         return true;
     }
     let text = clean(s);
+    let text = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if matches!(text.split_whitespace().last(), Some("uh" | "um" | "erm" | "er")) {
+        return true;
+    }
     ["draw a", "draw an", "draw the", "draw me a", "draw me an", "draw me the",
         "sketch me a", "paint me a", "make me a", "create me a", "paint a", "sketch a", "open the",
-     "find the", "search for", "show me where", "make a", "create a", "like a"]
+     "find the", "search for", "show me where", "make a", "create a", "like a",
+     "architecture of", "diagram of", "picture of", "drawing of", "video of", "summary of"]
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
