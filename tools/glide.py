@@ -18,7 +18,6 @@ import numpy as np
 from head_desktop import ROOT, close_session, stop_engine
 from glide_assistant import AssistantError
 from voice import languages
-from desktop_audio import Speaker
 from input_client import InputClient
 from island.state import View
 from tracker import FrameStatus, HybridTracker, TrackerFrame
@@ -109,20 +108,19 @@ def run(args, link=None):
         if (info["bridge_active"] and not args.hands_free) or not info.get("voice_controls"):
             raise RuntimeError("Invalid native session. Rebuild the Windows engine.")
         stop = Event()
-        runtime = speaker = None
-        detail = activity = pending_speech = ""
+        runtime = None
+        speaking = False
+        detail = activity = caption = ""
+        paused_tasks = ()
         if args.assistant:
             feedback = "silent" if args.no_speech else args.feedback
-            if feedback != "silent":
-                speaker = Speaker(feedback=feedback)
-                stack.callback(speaker.close)
 
             def read_output(stream, messages):
                 with stream:
                     for line in stream:
                         marker, _, record = line.partition("\t")
                         kind, _, payload = record.partition("\t")
-                        if marker == "GLIDE" and kind in ("model", "reply", "error", "interrupt", "stop"):
+                        if marker == "GLIDE" and kind in ("model", "speech", "tasks", "reply", "error", "interrupt", "stop"):
                             try:
                                 messages.put((kind, json.loads(payload)))
                             except ValueError:
@@ -227,18 +225,17 @@ def run(args, link=None):
                     last_recovery = now
                     if runtime.returncode != 75:
                         args.rust_vulkan = False
-                    if speaker:
-                        speaker.cancel.set()
-                    pending_speech = ""
+                    speaking = False
                     detail = "Native task interrupted. Restarting voice control."
                     session.close()
                     runtime = None
                 if runtime and (not enabled or env["GLIDE_ALLOW_MOUSE"] != mouse or key in (88, 120)):
-                    if speaker:
-                        speaker.cancel.set()
-                    detail = pending_speech = ""
+                    detail = ""
+                    speaking = False
                     session.close()
                     runtime = None
+                if runtime is None:
+                    paused_tasks, caption = (), ""
                 if enabled and runtime is None:
                     env["GLIDE_ALLOW_MOUSE"] = mouse
                     runtime = subprocess.Popen([str(EXE), "resident", args.rust_model,
@@ -257,26 +254,36 @@ def run(args, link=None):
                     if kind == "model":
                         model = text
                         continue
-                    if speaker:
-                        speaker.cancel.set()
-                    pending_speech = text if kind == "reply" else ""
+                    if kind == "tasks":
+                        caption, tasks = text
+                        paused_tasks = tuple((i, label) for i, label in tasks)
+                        continue
+                    if kind == "speech":
+                        speaking = text
+                        continue
                     detail = text
                     if text:
                         print(text)
                     event += 1
-                if pending_speech and speaker and not speaker.busy.is_set():
-                    speaker.say(pending_speech)
-                    pending_speech = ""
                 activity = f"{config.provider} · Allow mouse {'On' if mouse == '1' else 'Off'}"
                 if model:
                     activity += " · " + model
-                if link and typed:
+                if caption:
+                    activity += " · " + caption
+                if link and key == -2:
+                    if ready and any(i == typed for i, _ in paused_tasks):
+                        try:
+                            runtime.stdin.buffer.write(bytes.fromhex(typed))
+                            runtime.stdin.buffer.flush()
+                        except BrokenPipeError:
+                            pass  # The runtime exit is handled on the next tick.
+                elif link and typed:
                     control.message = "Use the microphone for native commands."
             status = control.pointer.status if control.armed else "paused"
             if link:
-                phase = "speaking" if speaker and speaker.busy.is_set() and detail else "reply" if detail else "idle"
+                phase = "speaking" if speaking and detail else "reply" if detail else "idle"
                 link.view = View(phase, detail, control.mode, status, control.message,
-                                 ready, False, level, event=event, activity=activity, ambient=ready,
+                                 ready, False, level, event=event, activity=activity, ambient=ready, paused_tasks=paused_tasks,
                                  hands_free=args.hands_free, mic_state="ready" if ready else "muted")
                 continue
             lines = [f"{control.mode.upper()} / {status.upper()} / {control.message}",

@@ -185,6 +185,12 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return SteerDecision::None;
         }
+        // A queued request must not interrupt the current task as a partial.
+        if ["after that ", "after that, ", "queue this ", "queue this: ", "when you're done, "]
+            .iter().any(|prefix| trimmed.to_ascii_lowercase().starts_with(prefix))
+        {
+            return SteerDecision::None;
+        }
         // "Don't do the ..." or "Okay okay scratch this ..." can refer to a paused task.
         // Strip leading conversational filler before checking control phrases so a partial
         // never spawns a zombie discard fragment onto the task stack.
@@ -428,7 +434,9 @@ fn has_actionable_starter(words: &[String]) -> bool {
     if meaningful.len() == 1
         && (glide_core::russian::is_bare_verb(&meaningful[0])
             || glide_core::arabic::is_bare_verb(&meaningful[0])
-            || glide_core::romanian::is_bare_verb(&meaningful[0]))
+            || glide_core::romanian::is_bare_verb(&meaningful[0])
+            || glide_core::french::is_bare_verb(&meaningful[0])
+            || glide_core::chinese::is_bare_verb(&meaningful[0]))
     {
         return false;
     }
@@ -484,7 +492,7 @@ fn has_actionable_starter(words: &[String]) -> bool {
 
 pub fn has_actionable_text(raw: &str) -> bool {
     let words: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
-    has_actionable_content(&words)
+    has_actionable_content(&words) || glide_core::steer::pointing_question(raw)
 }
 
 /// Classifies an utterance or partial transcript into its Dive 2 steering signal.
@@ -557,6 +565,8 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         && !glide_core::russian::may_continue(raw)
         && !glide_core::arabic::may_continue(raw)
         && !glide_core::romanian::may_continue(raw)
+        && !glide_core::french::may_continue(raw)
+        && !glide_core::chinese::may_continue(raw)
     {
         return SteerSignal::DirectLocal;
     }
@@ -616,6 +626,8 @@ fn is_filler_word(clean: &str) -> bool {
     glide_core::russian::is_filler(clean)
         || glide_core::arabic::is_filler(clean)
         || glide_core::romanian::is_filler(clean)
+        || glide_core::french::is_filler(clean)
+        || glide_core::chinese::is_filler(clean)
         || matches!(
         clean,
         "uh" | "um"
@@ -713,7 +725,7 @@ fn is_filler_word(clean: &str) -> bool {
 }
 
 /// DIVE3 §3.4: Grammar-guarded dormant wake-word classifier (inspired by Benson).
-/// Distinguishes direct address (`"Dive, open YouTube"`, `"Hey Dive pause"`) from
+/// Distinguishes direct address (`"Dive, open YouTube"`, `"Hey Glide pause"`) from
 /// third-person side-talk (`"the Dive repo"`, `"this is Dive"`, `"about Dive"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DormantWakeDecision {
@@ -721,7 +733,7 @@ pub enum DormantWakeDecision {
     None,
     /// Clear direct address with command payload ready to dispatch.
     Direct { command: String },
-    /// Bare wake word alone (`"Dive"`, `"Hey Dive"`) — prompt/listen briefly without acting.
+    /// Bare wake word alone (`"Dive"`, `"Hey Glide"`) — prompt/listen briefly without acting.
     AmbiguousBare,
 }
 
@@ -754,7 +766,7 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
         return DormantWakeDecision::None;
     }
 
-    // Bare wake word ("Dive", "Hey Dive.") -> AmbiguousBare
+    // Bare wake word ("Dive", "Hey Glide.") -> AmbiguousBare
     if start_idx + 1 >= tokens.len() {
         return DormantWakeDecision::AmbiguousBare;
     }
@@ -781,6 +793,28 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
         DormantWakeDecision::AmbiguousBare
     } else {
         DormantWakeDecision::Direct { command: cmd }
+    }
+}
+
+/// Standby requires an explicit greeting. Never wake on a bare product name.
+pub(crate) fn hey_glide(transcript: &str) -> Option<String> {
+    let first = transcript.split_whitespace().next()?.trim_matches([',', '.', '!', '?']);
+    if !first.eq_ignore_ascii_case("hey") {
+        return None;
+    }
+    match classify_dormant_wake(transcript, "glide") {
+        DormantWakeDecision::None => None,
+        DormantWakeDecision::AmbiguousBare => Some(String::new()),
+        DormantWakeDecision::Direct { command } => Some(command),
+    }
+}
+
+#[test]
+fn standby_requires_address_and_preserves_the_request() {
+    assert_eq!(hey_glide("Hey, Glide!"), Some(String::new()));
+    assert_eq!(hey_glide("Hey Glide, explain GitHub."), Some("explain GitHub.".into()));
+    for aside in ["Glide", "Hey glider!", "say Hey Glide", "Hey Glide is open", "Cancel"] {
+        assert_eq!(hey_glide(aside), None);
     }
 }
 
@@ -1009,6 +1043,63 @@ mod tests {
     }
 
     #[test]
+    fn french_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("Arrête.", SteerSignal::Stop),
+            ("Arrête-toi !", SteerSignal::Stop),
+            ("Attends un peu", SteerSignal::Hold),
+            ("Attends, pas ça", SteerSignal::Hold),
+            ("Et ensuite ouvre WhatsApp", SteerSignal::AppendDependency),
+            ("Pendant que ça charge, ouvre Spotify", SteerSignal::ParallelPrep),
+            ("Alors, tu peux", SteerSignal::PrepareSession),
+            ("Ouvre", SteerSignal::PrepareSession),
+            ("Ouvre la calculatrice.", SteerSignal::DirectLocal),
+            ("Fais défiler vers le bas.", SteerSignal::DirectLocal),
+            // "... du navigateur" and "... le son" may follow.
+            ("Ouvre les paramètres.", SteerSignal::Speech),
+            ("Monte", SteerSignal::Speech),
+            ("Dessine une maison", SteerSignal::Speech),
+            ("Arrête la musique", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        // The model still gets the original words.
+        assert!(matches!(s.on_partial("Dessine une maison avec un toit ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Dessine une maison"));
+    }
+
+    #[test]
+    fn chinese_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("停止。", SteerSignal::Stop),
+            ("停下来！", SteerSignal::Stop),
+            ("等一下", SteerSignal::Hold),
+            ("等一下，不是这个", SteerSignal::Hold),
+            ("然后打开微信", SteerSignal::AppendDependency),
+            ("等它加载的时候打开终端", SteerSignal::ParallelPrep),
+            ("嗯", SteerSignal::PrepareSession),
+            ("打开", SteerSignal::PrepareSession),
+            ("打开计算器。", SteerSignal::DirectLocal),
+            ("往下滑。", SteerSignal::DirectLocal),
+            // "... 里的隐私" may follow.
+            ("打开设置。", SteerSignal::Speech),
+            ("画一个红屋顶的房子", SteerSignal::Speech),
+            ("停止播放音乐", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_queue_waits_for_the_final_phrase() {
+        let mut s = IncrementalWordSteerer::new(3);
+        let phrase = "After that, open Maps ";
+        assert_eq!(s.on_partial_adaptive(phrase, true).0, SteerDecision::None);
+        assert!(matches!(s.on_final(phrase), SteerDecision::Finalize { .. }));
+    }
+
+    #[test]
     fn typing_mode_waits_for_word_boundary() {
         let mut s = IncrementalWordSteerer::new(3);
         // "open youtube an" has only 2 complete words until space is pressed
@@ -1078,13 +1169,13 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_dormant_wake("Hey Dive pause the video", "dive"),
+            classify_dormant_wake("Hey Glide pause the video", "glide"),
             DormantWakeDecision::Direct {
                 command: "pause the video".into()
             }
         );
         assert_eq!(
-            classify_dormant_wake("Hey Dive.", "dive"),
+            classify_dormant_wake("Hey Glide.", "glide"),
             DormantWakeDecision::AmbiguousBare
         );
         // Side talk & third-person references stay dormant!

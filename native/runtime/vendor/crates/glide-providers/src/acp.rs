@@ -864,7 +864,7 @@ impl WarmAcpClient {
         let target_effort_val = if inferred_effort == ReasoningEffort::None {
             effort_values
                 .iter()
-                .find(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off"))
+                .find(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off" | "minimal"))
                 .map(|s| s.as_str())
                 .unwrap_or("low")
         } else {

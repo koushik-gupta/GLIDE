@@ -1,4 +1,4 @@
-//! Spoken or typed commands that control GLIDE itself, in English, Indonesian and Romanian.
+//! Spoken or typed commands that control GLIDE itself, in English, Indonesian, Romanian and French.
 //!
 //! Only an utterance made up entirely of known commands and polite filler matches, so "stop
 //! listening to music" and "hide the notch and open YouTube" still go to the model.
@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppCommand {
     StopListening,
+    HideOutput,
+    StopSpeaking,
     HideNotch,
     ShowNotch,
     OpenWindow,
@@ -79,9 +81,9 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     add(ShowNotch, &["buka"], &exact, "");
 
     add(OpenWindow, &["open", "show", "show me"],
-        &["glide", "glide", "your window", "your settings", "the app window", "glide settings"], "");
+        &["glide", "your window", "your settings", "the app window", "glide settings"], "");
     add(OpenWindow, &["buka", "tampilkan"],
-        &["glide", "glide", "aplikasi glide", "jendela glide", "jendela aplikasi", "pengaturan glide"], "");
+        &["glide", "aplikasi glide", "jendela glide", "jendela aplikasi", "pengaturan glide"], "");
 
     // Romanian, without diacritics. "notch-ul" arrives here as "notch ul".
     let notch_ro: Vec<String> = ["notch", "noch", "nutch"].iter()
@@ -93,7 +95,30 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     add(HideNotch, &["ascunde", "inchide"], &notch_ro, "");
     add(ShowNotch, &["arata", "arata mi", "afiseaza"], &notch_ro, "");
     add(OpenWindow, &["deschide", "arata"],
-        &["glide", "glide", "aplicatia glide", "fereastra glide", "setarile glide"], "");
+        &["glide", "aplicatia glide", "fereastra glide", "setarile glide"], "");
+    // French, without accents or apostrophes: "arrête d'écouter" arrives here as "arrete decouter".
+    // "Coupe le micro" often means the one in a call, so that verb needs "ton".
+    let notch_fr: Vec<String> = ["notch", "noch", "encoche"].iter()
+        .flat_map(|n| ["", "le ", "la ", "l", "ton ", "cette "].map(|the| format!("{the}{n}"))).collect();
+    let notch_fr: Vec<&str> = notch_fr.iter().map(String::as_str).collect();
+    add(StopListening, &["arrete", "arreter", "arretes", "arretez"], &["decouter", "de mecouter", "lecoute"], "");
+    add(StopListening, &["necoute", "ne mecoute"], &["plus", "pas"], "");
+    add(StopListening, &["coupe", "couper", "coupes", "desactive", "desactiver", "eteins", "eteindre", "ferme"],
+        &["ton micro", "ton microphone"], "");
+    add(StopListening, &["desactive", "desactiver", "eteins", "eteindre"], &["le micro", "le microphone", "le mode vocal"], "");
+    add(HideNotch, &["cache", "cacher", "masque", "masquer", "enleve", "enlever", "ferme", "fermer"], &notch_fr, "");
+    add(ShowNotch, &["montre", "montrer", "affiche", "afficher", "remets", "remettre"], &notch_fr, "");
+    add(OpenWindow, &["ouvre", "ouvrir", "montre", "affiche", "afficher"],
+        &["glide", "ta fenetre", "tes parametres", "tes reglages", "la fenetre de glide"], "");
+    add(HideOutput, &["hide", "dismiss", "close"], &[
+        "output", "the output", "the notch output", "notch output", "the reply", "reply", "the answer",
+    ], "");
+    for phrase in ["done reading", "im done reading", "finished reading"] {
+        out.push((phrase.into(), HideOutput));
+    }
+    for phrase in ["shush", "quiet", "be quiet", "stop speaking", "stop reading aloud"] {
+        out.push((phrase.into(), StopSpeaking));
+    }
     out
 });
 
@@ -101,11 +126,13 @@ const LEADING: &[&str] = &[
     "hey", "ok", "okay", "oh", "alright", "so", "now", "please", "just", "also", "and", "then",
     "can you", "could you", "would you", "will you", "you can", "you could", "go ahead and",
     "i want you to", "i need you to", "id like you to", "i would like you to", "i want the app to",
-    "ask the app to", "tell the app to", "have the app", "make the app", "glide", "glide",
+    "ask the app to", "tell the app to", "have the app", "make the app", "glide",
     "oke", "eh", "tolong", "ayo", "coba", "dan", "lalu", "terus", "kemudian", "sekalian", "sekarang",
     "bisa", "bisakah", "kamu", "bisa kamu", "bisakah kamu", "kamu bisa", "saya mau kamu", "aku mau kamu",
     "minta aplikasinya", "suruh aplikasinya", "minta aplikasi", "suruh aplikasi",
     "te rog", "va rog", "poti sa", "hai", "si", "apoi", "acum",
+    "tu peux", "peux tu", "est ce que tu peux", "sil te plait", "stp", "svp", "et", "puis", "ensuite", "maintenant", "bon", "alors",
+    "faut", "il faut", "essaie de",
 ];
 const TRAILING: &[&str] = &[
     "please", "now", "right now", "for now", "for me", "for a while", "for a bit", "anymore",
@@ -113,6 +140,7 @@ const TRAILING: &[&str] = &[
     "dong", "deh", "ya", "dulu", "sekarang", "lagi", "sebentar", "saja", "aja", "juga", "tolong",
     "makasih", "terima kasih",
     "te rog", "va rog", "acum", "un pic", "putin", "din nou", "mersi", "multumesc",
+    "sil te plait", "sil vous plait", "stp", "svp", "maintenant", "un peu", "pour linstant", "encore", "merci",
 ];
 
 struct Scan {
@@ -132,7 +160,7 @@ fn longest<'a>(text: &str, entries: impl Iterator<Item = &'a str>) -> Option<usi
 }
 
 fn scan(raw: &str) -> Scan {
-    let text = crate::romanian::fold(raw).replace(['\'', '’'], "");
+    let text = crate::french::fold(&crate::romanian::fold(raw)).replace(['\'', '’'], "");
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut rest = words.join(" ");
     let mut commands = Vec::new();
@@ -165,6 +193,9 @@ fn scan(raw: &str) -> Scan {
 
 /// The app commands in a complete utterance, in order, or `None` if it asks for anything else.
 pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
+    if let Some(cmds) = crate::chinese::app_commands(raw) {
+        return Some(cmds);
+    }
     let scan = scan(raw);
     (scan.rest.is_empty() && !scan.dangling && !scan.commands.is_empty()).then_some(scan.commands)
 }
@@ -172,6 +203,9 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
 /// Whether unfinished speech could still turn out to be only app commands. Until that is settled
 /// it must not start a task, and "stop listening" must not act before "... to music" is heard.
 pub fn may_become(raw: &str) -> bool {
+    if crate::chinese::may_become_app_command(raw) {
+        return true;
+    }
     let scan = scan(raw);
     if scan.rest.is_empty() {
         return raw.chars().any(char::is_alphanumeric);
@@ -189,6 +223,10 @@ mod tests {
     #[test]
     fn natural_variations_map_to_app_commands() {
         for (text, want) in [
+            ("Hide the output, please.", vec![HideOutput]),
+            ("Done reading.", vec![HideOutput]),
+            ("Quiet!", vec![StopSpeaking]),
+            ("Shush and hide the reply.", vec![StopSpeaking, HideOutput]),
             ("Stop listening.", vec![StopListening]),
             ("You can stop listening now.", vec![StopListening]),
             ("Don't listen any more.", vec![StopListening]),
@@ -219,6 +257,17 @@ mod tests {
             ("Nu mai asculta și ascunde notch-ul", vec![StopListening, HideNotch]),
             ("Arată notch-ul din nou", vec![ShowNotch]),
             ("Deschide GLIDE", vec![OpenWindow]),
+            ("Arrête d'écouter.", vec![StopListening]),
+            ("Arrête de m’écouter, s'il te plaît", vec![StopListening]),
+            ("N'écoute plus", vec![StopListening]),
+            ("Tu peux couper ton micro ?", vec![StopListening]),
+            ("Cache le notch", vec![HideNotch]),
+            ("Affiche l'encoche", vec![ShowNotch]),
+            ("Ouvre tes paramètres", vec![OpenWindow]),
+            ("停止监听。", vec![StopListening]),
+            ("请隐藏灵动岛", vec![HideNotch]),
+            ("停止监听并隐藏灵动岛", vec![StopListening, HideNotch]),
+            ("显示灵动岛", vec![ShowNotch]),
         ] {
             assert_eq!(parse(text), Some(want), "{text}");
             assert!(may_become(text), "{text}");
@@ -249,6 +298,12 @@ mod tests {
             "Oprește",
             "Ascunde bara de activități",
             "Ascunde notch-ul și deschide YouTube",
+            "Arrête d'écouter la musique",
+            "Coupe le micro",
+            "Écoute",
+            "Cache la barre des tâches",
+            "Cache le notch et ouvre YouTube",
+            "Ouvre les paramètres",
             "Open settings",
             "Hide the notch and open YouTube",
             "Stop listening and",

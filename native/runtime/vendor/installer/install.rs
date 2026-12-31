@@ -846,3 +846,7 @@ fn library_name(name: &str) -> Option<&str> {
     }
     (name == TRANSCRIBE_LIB || name.starts_with("libggml") && name.ends_with(".so")).then_some(name)
 }
+
+#[cfg(windows)]
+#[path = "piper.rs"]
+pub mod piper;

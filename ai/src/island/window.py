@@ -5,7 +5,7 @@ from time import monotonic
 
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QTimer, QRectF, QPointF, QVariantAnimation, QAbstractAnimation
 from PySide6.QtGui import QPainter, QColor, QPen, QCursor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QWidget, QAbstractButton, QLineEdit, QTextEdit, QGraphicsOpacityEffect, QApplication
+from PySide6.QtWidgets import QMenu, QWidget, QAbstractButton, QLineEdit, QTextEdit, QGraphicsOpacityEffect, QApplication
 from .art import (LIVE, INK, MUTED, font, rgba, waveform, listening_cue, shell, flight, draw_trail,
                   outline, draw_shell, glass_path, glider, LOGO_W, LOGO_H, WINGSPAN)
 from . import platform_ui
@@ -439,6 +439,20 @@ class Island(QWidget):
         item.update()
 
     def toggle_history(self):
+        if self.view.paused_tasks:
+            menu = QMenu(self)
+            history = menu.addAction("Recent activity")
+            menu.addSeparator()
+            for task_id, goal in self.view.paused_tasks:
+                action = menu.addAction("Cancel paused task · " + goal.replace("&", "&&"))
+                action.setData(task_id)
+            selected = menu.exec(self.items[0].mapToGlobal(self.items[0].rect().bottomLeft()))
+            menu.deleteLater()
+            if selected is None:
+                return
+            if selected != history:
+                self.post(-2, selected.data())
+                return
         self.page = "" if self.page == "activity" else "activity"
         self.sync()
         self.update()
@@ -603,6 +617,10 @@ class Island(QWidget):
         v = self.link.view
         old = self.view
         self.view = v
+        if old.paused_tasks != v.paused_tasks:
+            title = f"Recent activity · {len(v.paused_tasks)} paused" if v.paused_tasks else "Recent activity"
+            self.items[0].setText(title)
+            self.items[0].setAccessibleName(title)
         if v.phase == "confirmation" and old.identity != v.identity:
             self.page = ""
             if self.collapsed:

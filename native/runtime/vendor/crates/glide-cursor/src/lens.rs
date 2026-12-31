@@ -19,6 +19,12 @@ mod platform;
 
 use platform::{resolve_root_hwnd_at, window_rect_of};
 
+/// Read the physical user's pointer, never the animated agent overlay.
+pub fn user_pointer() -> Option<(i32, i32, isize)> {
+    let (x, y) = crate::cursor_pos()?;
+    Some((x, y, resolve_root_hwnd_at(x, y)?))
+}
+
 static NEXT_LENS_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

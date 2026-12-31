@@ -266,6 +266,8 @@ pub struct VoiceConfig {
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
     pub always_listening: bool,
+    #[serde(default)]
+    pub wake_on_hey_glide: bool,
     /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
@@ -366,6 +368,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: true,
             always_listening: false,
+            wake_on_hey_glide: false,
             input_device: None,
             raw_microphone: false,
             transcribe_dll_path,
@@ -714,6 +717,8 @@ pub struct AppConfig {
     /// Strict pointer-independent mode: never move the physical OS cursor; explain when foreground pointer is required
     #[serde(default = "default_pointer_protection")]
     pub pointer_independent_mode: bool,
+    #[serde(default = "default_true")]
+    pub pointer_context: bool,
     /// Log local decision controller choices alongside the planner without double-dispatching
     #[serde(default = "default_false")]
     pub controller_observation_mode: bool,
@@ -792,6 +797,7 @@ impl Default for AppConfig {
             human_override_enabled: false,
             streaming_execution: true,
             pointer_independent_mode: default_pointer_protection(),
+            pointer_context: true,
             controller_observation_mode: false,
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,

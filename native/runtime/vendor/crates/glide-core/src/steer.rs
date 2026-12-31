@@ -52,6 +52,9 @@ fn default_true_bool() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerEvent {
     pub source: SteerSource,
+    /// Physical user pointer and window when this request arrived. Never serialize to traces.
+    #[serde(skip)]
+    pub pointer: Option<(i32, i32, isize)>,
     #[serde(default)]
     pub session: Option<u64>,
     /// A mic session can contain several independent utterances.
@@ -108,6 +111,7 @@ impl SteerEvent {
         let text = full.into();
         let provisional_tail = text.clone();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision: 1,
@@ -136,6 +140,7 @@ impl SteerEvent {
         let text = full.into();
         let stable_prefix = text.clone();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision: 1,
@@ -167,6 +172,7 @@ impl SteerEvent {
         let text = full.into();
         let stable_prefix = text.clone();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision,
@@ -195,6 +201,7 @@ impl SteerEvent {
         let text = full.into();
         let provisional_tail = text.clone();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision: 1,
@@ -223,6 +230,7 @@ impl SteerEvent {
         let text = full.into();
         let stable_prefix = text.clone();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision: 1,
@@ -251,6 +259,7 @@ impl SteerEvent {
         let text = diff.into();
         let word_count = text.split_whitespace().count();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision: 0,
@@ -279,6 +288,7 @@ impl SteerEvent {
         let raw_s = raw.into();
         let wc = raw_s.split_whitespace().count();
         Self {
+            pointer: None,
             session: None,
             utterance: None,
             revision: 0,
@@ -425,9 +435,64 @@ impl SteerEvent {
     }
 }
 
+/// A complete pointing question can consist entirely of words the recognizer
+/// normally ignores individually ("what", "does", "this", "mean").
+pub fn pointing_question(request: &str) -> bool {
+    let normalized = request
+        .to_ascii_lowercase()
+        .replace('’', "'")
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Dictating a question into another app must not turn the dictation
+    // into a request to inspect whatever the user happens to be pointing at.
+    let mut words = normalized.as_str();
+    while let Some(rest) = ["yo ", "hey dive ", "hey ", "dive ", "ok ", "okay ", "so ",
+        "can you ", "could you ", "please ", "tell me ", "show me ", "actually "]
+        .iter().find_map(|prefix| words.strip_prefix(prefix))
+    {
+        words = rest;
+    }
+    [
+        "what does this",
+        "what is this",
+        "what this is",
+        "what this means",
+        "what's this",
+        "whats this",
+        "what does that",
+        "what is that",
+        "what's that",
+        "explain this",
+        "explain that",
+        "what am i pointing",
+        "what i'm pointing",
+        "what i am pointing",
+        "what am i hovering",
+        "what's under my",
+        "what is under my",
+        "what does the item under my",
+        "explain what i'm pointing",
+        "explain what's under my",
+        "what are these",
+        "what does the control under my",
+        "where i'm pointing",
+        "where i am pointing",
+        "what does it mean here",
+        "about this",
+        "read this",
+    ]
+    .iter()
+    .any(|phrase| words.strip_prefix(phrase).is_some_and(|tail| tail.is_empty() || tail.starts_with(' ')))
+}
+
+type PointReader = dyn Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync;
+
 /// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
 #[derive(Clone)]
 pub struct SteeringHub {
+    point_reader: Option<Arc<PointReader>>,
     tx: broadcast::Sender<SteerEvent>,
     app_tx: broadcast::Sender<AppCommand>,
     cancel_flag: Arc<AtomicBool>,
@@ -454,6 +519,7 @@ impl SteeringHub {
         let (tx, _) = broadcast::channel(256);
         let (app_tx, _) = broadcast::channel(16);
         Self {
+            point_reader: None,
             tx,
             app_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -474,7 +540,15 @@ impl SteeringHub {
         self.tx.subscribe()
     }
 
-    pub fn send(&self, event: SteerEvent) {
+    pub fn with_point_reader(mut self, reader: impl Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync + 'static) -> Self {
+        self.point_reader = Some(Arc::new(reader));
+        self
+    }
+
+    pub fn send(&self, mut event: SteerEvent) {
+        if event.is_user_intent() && event.text_changed && event.pointer.is_none() {
+            event.pointer = self.point_reader.as_ref().and_then(|read| read(&event.text));
+        }
         let event = {
             let mut event = event;
             event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
@@ -683,4 +757,40 @@ fn stop_invalidates_queued_commands_even_after_reset() {
     assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
     hub.send(SteerEvent::text_final("new command", 2));
     assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+}
+
+#[test]
+fn pointer_is_bound_to_the_request_not_background_events_or_serialized_history() {
+    let hub = SteeringHub::new().with_point_reader(|_| Some((-300, 58, 7)));
+    let mut rx = hub.subscribe();
+    hub.send(SteerEvent::dom_change("unrelated"));
+    hub.send(SteerEvent::voice_final("what is this?", 3));
+    assert!(rx.try_recv().unwrap().pointer.is_none());
+    let question = rx.try_recv().unwrap();
+    assert_eq!(question.pointer, Some((-300, 58, 7)));
+    assert!(serde_json::to_value(question).unwrap().get("pointer").is_none());
+}
+
+#[test]
+fn casual_pointing_and_unrelated_requests() {
+    for text in [
+        "Yo what does this mean?",
+        "Hey, what's this?",
+        "What am I pointing at?",
+        "Explain this warning",
+        "Could you please tell me what this is?",
+        "Hey Dive, what am I hovering over?",
+    ] {
+        assert!(pointing_question(text), "{text}");
+    }
+    for text in [
+        "open settings",
+        "what's the weather",
+        "what is thistle",
+        "move the cursor",
+        "type what does this mean into Notepad",
+        "search for how to read this file",
+    ] {
+        assert!(!pointing_question(text), "{text}");
+    }
 }

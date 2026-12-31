@@ -1,4 +1,7 @@
 // The installer and Rust dependencies are part of the checked-in GLIDE tree.
+#[cfg(windows)]
+#[path = "../vendor/app/tts.rs"]
+mod tts;
 mod autonomous;
 mod conversation;
 #[path = "../vendor/app/confirm.rs"]
@@ -60,7 +63,7 @@ fn main() -> Result<()> {
         std::env::remove_var("GROQ_API_KEY");
         std::env::remove_var("GEMINI_API_KEY");
     }
-    tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(start(key, vision_key))
@@ -96,6 +99,10 @@ async fn start(key: String, vision_key: String) -> Result<()> {
     if args.get(1).is_some_and(|x| x == "mcp") {
         ensure!(args.len() == 2, "Only local MCP stdio is supported");
         return mcp::run_stdio_server(autonomous::config()).await;
+    }
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|x| x == "install-tts") {
+        return install::piper::install(install::piper::directory()?, |p| eprintln!("Speech output {p}%")).await;
     }
     if args.get(1).is_some_and(|x| x == "install-vision") {
         return install::download_ultra_fast_packs(|p| eprintln!("Local pack {p}%")).await;
@@ -134,7 +141,10 @@ async fn start(key: String, vision_key: String) -> Result<()> {
                     eprintln!("Voice pack {p}%")
                 }
             })
-            .await
+            .await?;
+            #[cfg(windows)]
+            install::piper::install(install::piper::directory()?, |p| eprintln!("Speech output {p}%")).await?;
+            Ok(())
         }
         "resident" => autonomous::run(model, args.get(3).is_some_and(|x| x == "vulkan"), key, vision_key).await,
         "check-voice" => {

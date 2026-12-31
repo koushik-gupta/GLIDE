@@ -133,6 +133,8 @@ pub fn should_attempt_local_reflex(
     // Possessive / semantic concepts that require reasoning or multi-step navigation -> Cloud LLM.
     const SEMANTIC_CONCEPTS: &[&str] = &[
         "youtube studio",
+        "creator studio",
+        "split screen",
         "my profile",
         "my browser",
         "my github",
@@ -145,6 +147,12 @@ pub fn should_attempt_local_reflex(
         "my chat",
         "my messages",
         "my screen",
+        "my monitor",
+        "my laptop",
+        "my t3",
+        "my t three",
+        "screenshot crop",
+        "screenshots crop",
         "show me",
         "find me",
         "look at",

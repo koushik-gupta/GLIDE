@@ -23,6 +23,7 @@ pub mod fixture;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;
+mod point;
 pub mod model_profile;
 pub mod numbers;
 pub mod observer;
@@ -39,6 +40,7 @@ pub mod verify;
 
 pub use arena::{run_dive_arena, ArenaReport, ArenaScenarioOutcome};
 pub use executor::{ExecutedAction, ToolExecutor};
+pub use agenda::PausedTaskStatus;
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};
 pub use prompt::system_prompt;
 pub use sandbox::{

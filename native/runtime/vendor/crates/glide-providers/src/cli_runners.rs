@@ -364,11 +364,7 @@ pub async fn run_byok_turn(
             if byok.openai_api_key.trim().is_empty() {
                 return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
             }
-            let base = if byok.openai_base_url.trim().is_empty() {
-                "https://api.openai.com/v1"
-            } else {
-                byok.openai_base_url.trim_end_matches('/')
-            };
+            let base = crate::byok::openai_base(&byok.openai_base_url);
             let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
             for img in &req.images {
                 user_parts.push(json!({
@@ -523,11 +519,7 @@ pub async fn test_byok_connection(
             if key.is_empty() {
                 return Err(anyhow!("Enter an OpenAI API key first"));
             }
-            let base = if byok.openai_base_url.trim().is_empty() {
-                "https://api.openai.com/v1"
-            } else {
-                byok.openai_base_url.trim_end_matches('/')
-            };
+            let base = crate::byok::openai_base(&byok.openai_base_url);
             let resp = http
                 .get(format!("{}/models", base))
                 .bearer_auth(key)

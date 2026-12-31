@@ -13,6 +13,10 @@ pub mod speaker;
 pub mod speech_out;
 pub mod steerer;
 pub mod vad;
+#[cfg(windows)]
+mod playback;
+#[cfg(windows)]
+pub use playback::play_speech;
 
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};

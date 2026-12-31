@@ -260,7 +260,11 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             "Missing voice pack file: {path}"
         );
     }
-    let hub = SteeringHub::new();
+    let pointer_context = cfg.pointer_context;
+    let hub = SteeringHub::new().with_point_reader(move |text| {
+        if !pointer_context || !glide_core::steer::pointing_question(text) { return None; }
+        glide_cursor::lens::user_pointer()
+    });
     let _cleanup = Cleanup(hub.clone());
     #[cfg(windows)]
     if !cfg.pointer_independent_mode {
@@ -312,13 +316,18 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
         }
     };
     emit("model", &cfg.model);
+    #[cfg(windows)]
+    let speaker = crate::tts::Speaker::start(&tokio::runtime::Handle::current(), voice.clone());
+    #[cfg(windows)]
+    if cfg.voice.feedback_mode != glide_core::VoiceFeedbackMode::Silent
+        && !crate::install::piper::ready(&crate::install::piper::directory()?) {
+        emit("error", "Speech output pack missing. Run glide-native.exe install-tts.");
+    }
     let speak = |text: &str| {
-        let duration = (text.chars().count() as u64 * 75 + 500).min(40_000);
-        let _ = voice.speech_guard().begin_utterance(text, duration);
         emit("reply", text);
-        std::time::Instant::now() + Duration::from_millis(duration)
+        #[cfg(windows)]
+        speaker.read(&redact(text));
     };
-    let mut speech_end = std::time::Instant::now();
     let corrector = voice.corrector().clone();
     corrector.set_installed_apps(apps.search(None, 200).into_iter().map(|a| a.name).collect());
     let executor =
@@ -373,12 +382,17 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
         });
     }
 
-    // The tracking host holds the write end open. No commands, keys or audio traverse it.
+    // Only fixed-size paused-task IDs cross this pipe. EOF still stops the worker.
     let (closed, mut shutdown) = tokio::sync::oneshot::channel();
     let owner = hub.clone();
+    let tasks = agent.clone();
     std::thread::spawn(move || {
         use std::io::Read;
-        let _ = std::io::stdin().read(&mut [0]);
+        let mut id = [0u8; 16];
+        let mut host = std::io::stdin().lock();
+        while host.read_exact(&mut id).is_ok() {
+            tasks.cancel_paused_task(glide_core::Uuid::from_bytes(id));
+        }
         stop(&owner);
         let _ = closed.send(());
     });
@@ -395,14 +409,17 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 biased;
                 _ = &mut shutdown => break,
                 _ = health.tick() => {
-                    if voice.speech_guard().is_speaking() && std::time::Instant::now() >= speech_end {
-                        voice.speech_guard().finish_utterance();
-                    }
                     if let Some(error) = voice.ui_state().last_error { anyhow::bail!("{error}"); }
                     continue;
                 }
                 cmd = commands.recv() => {
-                    if matches!(cmd?, glide_core::AppCommand::StopListening) {voice.stop_listening();}
+                    match cmd? {
+                        glide_core::AppCommand::StopListening => voice.finish_listening(),
+                        #[cfg(windows)]
+                        glide_core::AppCommand::StopSpeaking => speaker.stop(),
+                        glide_core::AppCommand::HideOutput => emit("interrupt", ""),
+                        _ => {}
+                    }
                     continue;
                 }
                 event = async {
@@ -417,7 +434,8 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 emergency_release_all_inputs();
                 if let Some(task) = preparation.take() { task.abort(); }
                 dispatched_partial = None;
-                voice.speech_guard().cancel_on_barge_in();
+                #[cfg(windows)]
+                speaker.stop();
                 emit("stop", "Stopped");
                 last_completed = None;
                 active_session = None;
@@ -453,9 +471,10 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             if !initial.is_final {
                 use glide_agent::controller::{decide, ControllerDecision};
                 if bare || reply_only || cfg.saves_model_requests()
-                    || initial.signal != SteerSignal::DirectLocal
-                    || !matches!(decide(&initial, None, Some(&agent.executor.apps)),
-                        ControllerDecision::ExecuteLocal { .. })
+                    || matches!(decide(&initial, None, Some(&agent.executor.apps)),
+                        ControllerDecision::Stop | ControllerDecision::Hold { .. }
+                        | ControllerDecision::WaitForSpeech { .. }
+                        | ControllerDecision::RequireAuthorization { .. })
                 {
                     continue;
                 }
@@ -468,7 +487,8 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
             // Record only the id until UIA clears the foreground privacy check.
             if let Some(log) = &log { log.checking(initial.utterance.unwrap_or_default()); }
             let _deadline = watch_turn(hub.clone(), log.clone(), seconds, agent.live_status.clone())?;
-            voice.speech_guard().cancel_on_barge_in();
+            #[cfg(windows)]
+            speaker.stop();
             emit("interrupt", "");
             let window = match glide_core::trace::VOICE_STAGE.scope(
                 timing.observer(), uia.foreground_window_info()).await {
@@ -496,15 +516,40 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 log.begin(initial.utterance.unwrap_or_default(), initial.raw_transcript.as_deref().unwrap_or(&initial.text), &initial.text);
             }
             if bare {
-                speech_end = speak("Hi! How can I help?");
+                speak("Hi! How can I help?");
                 if let Some(log) = &log { log.reply("Hi! How can I help?", true, &timing); }
                 last_completed = Some(std::time::Instant::now());
                 continue;
             }
             agent.executor.reply_only = reply_only;
             dispatched_partial = (!initial.is_final).then_some(utterance);
-            let result = glide_core::trace::VOICE_STAGE.scope(timing.observer(),
-                agent.run_with_events(initial, cfg.clone(), None, active_session.as_ref(), &mut events)).await;
+            let result = {
+                let run = glide_core::trace::VOICE_STAGE.scope(timing.observer(),
+                    agent.run_with_events(initial, cfg.clone(), None, active_session.as_ref(), &mut events));
+                tokio::pin!(run);
+                let mut updates = tokio::time::interval(Duration::from_millis(120));
+                let mut shown = (String::new(), Vec::new());
+                loop {
+                    tokio::select! {
+                        result = &mut run => break result,
+                        _ = updates.tick(), if feedback.is_some() => {
+                            let current = {
+                                let Some(live) = agent.live_status.try_read() else { continue };
+                                let caption = live.compact_tool().map_or("", |(_, text)| text);
+                                let tasks = live.paused_tasks.iter().map(|t| (
+                                    t.id.simple().to_string(), redact(&t.goal).chars().take(80).collect::<String>()
+                                )).collect::<Vec<_>>();
+                                (redact(caption), tasks)
+                            };
+                            if shown != current {
+                                println!("GLIDE\ttasks\t{}", serde_json::json!(current));
+                                shown = current;
+                            }
+                        }
+                    }
+                }
+            };
+            if feedback.is_some() { println!("GLIDE\ttasks\t[\"\",[]]"); }
             if hub.is_cancelled() {
                 emergency_release_all_inputs();
                 active_session = None;
@@ -518,7 +563,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 Err(error) => {
                     let message = redact(&error.to_string());
                     if cfg.provider == ProviderKind::OpenCode && message.contains(glide_providers::acp::FREE_LIMIT) {
-                        speech_end = speak(glide_providers::acp::FREE_LIMIT);
+                        speak(glide_providers::acp::FREE_LIMIT);
                     } else {
                         emit("error", &format!("Task failed: {message}"));
                     }
@@ -532,7 +577,7 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
                 let summary = redact(&outcome.summary).split_whitespace().collect::<Vec<_>>().join(" ");
                 let mut brief: String = summary.chars().take(500).collect();
                 if brief.len() < summary.len() { brief.push('…'); }
-                if next_request.is_none() { speech_end = speak(&brief); }
+                if next_request.is_none() { speak(&brief); }
                 if let Some(log) = &log { log.reply(&brief, outcome.success, &timing); }
             }
             last_completed = (!hub.is_cancelled()).then(std::time::Instant::now);
@@ -542,6 +587,8 @@ pub async fn run(model: glide_core::SpeechModel, vulkan: bool, key: String, visi
     }.await;
     stop(&hub);
     if let Some(task) = preparation { task.abort(); }
+    #[cfg(windows)]
+    speaker.stop();
     voice.shutdown();
     agent.shutdown_local_reflex().await;
     glide_providers::jev::shutdown_local().await;

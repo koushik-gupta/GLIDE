@@ -23,6 +23,7 @@ class View:
     hands_free: bool = False
     mic_state: str = ""
     voice_preview: str = ""
+    paused_tasks: tuple = ()
 
     @property
     def identity(self):

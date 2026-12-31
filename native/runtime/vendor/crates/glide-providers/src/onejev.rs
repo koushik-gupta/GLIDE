@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
@@ -245,11 +246,21 @@ struct RunningOneJevServer {
     media_marker: String,
 }
 
+struct ForegroundBusyGuard(Arc<AtomicUsize>);
+
+impl Drop for ForegroundBusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Persistent warm loopback `llama-server` driver for `OmniJev/OneJev-0.8B`.
 #[derive(Clone)]
 pub struct OneJevClient {
     server: Arc<Mutex<Option<RunningOneJevServer>>>,
     http: reqwest::Client,
+    foreground_busy: Arc<AtomicUsize>,
+    background_busy: Arc<AtomicUsize>,
 }
 
 impl Default for OneJevClient {
@@ -273,7 +284,33 @@ impl OneJevClient {
         Self {
             server: Arc::new(Mutex::new(None)),
             http,
+            foreground_busy: Arc::new(AtomicUsize::new(0)),
+            background_busy: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// True while a latency-critical foreground call (`infer_dom_ril`, `infer_vision_ril`,
+    /// `infer_stream_ril`, or `decide`) is using the single-slot local `llama-server`.
+    /// Background `[LIVE EYES]` polling checks this so it never starves foreground turns!
+    pub fn is_foreground_busy(&self) -> bool {
+        self.foreground_busy.load(Ordering::Acquire) > 0
+    }
+
+    /// True while a background `[LIVE EYES]` call is actively occupying the single-slot
+    /// local `llama-server` — foreground `Local Reflex` checks this to bypass in 0 ms
+    /// instead of queuing behind a 3s vision read and timing out!
+    pub fn is_background_busy(&self) -> bool {
+        self.background_busy.load(Ordering::Acquire) > 0
+    }
+
+    fn acquire_foreground(&self) -> ForegroundBusyGuard {
+        self.foreground_busy.fetch_add(1, Ordering::AcqRel);
+        ForegroundBusyGuard(Arc::clone(&self.foreground_busy))
+    }
+
+    fn acquire_background(&self) -> ForegroundBusyGuard {
+        self.background_busy.fetch_add(1, Ordering::AcqRel);
+        ForegroundBusyGuard(Arc::clone(&self.background_busy))
     }
 
     async fn ensure_running(&self) -> Result<(u16, bool, String)> {
@@ -379,6 +416,7 @@ impl OneJevClient {
     /// using OneJev-0.8B's exact `qev-labels-v2` prompt + cached prefix + single-token logprobs.
     /// Returns the exact same `{"answers": {...}}` JSON structure expected by `jev.rs`.
     pub async fn decide(&self, request: &Value, png_base64: Option<&str>) -> Result<Value> {
+        let _fg = self.acquire_foreground();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if png_base64.is_some() && !has_vision {
             return Err(anyhow!("OneJev-0.8B vision projector (mmproj) not installed"));
@@ -512,6 +550,7 @@ impl OneJevClient {
         hist: &[String],
         compact_dom: &str,
     ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
         let (port, _, _) = self.ensure_running().await?;
         let started = Instant::now();
         let wc = speech.split_whitespace().count();
@@ -554,6 +593,7 @@ impl OneJevClient {
         img_base64: &str,
         target_rect: (i32, i32, i32, i32),
     ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -597,6 +637,7 @@ impl OneJevClient {
         curr_img_base64: &str,
         target_rect: (i32, i32, i32, i32),
     ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -636,6 +677,10 @@ impl OneJevClient {
         goal_hint: &str,
         img_base64: &str,
     ) -> Result<LiveVisualEyeSummary> {
+        if self.is_foreground_busy() {
+            return Err(anyhow!("background live eyes yielded to active foreground reflex"));
+        }
+        let _bg = self.acquire_background();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -647,7 +692,7 @@ impl OneJevClient {
                 "prompt_string": prompt_str,
                 "multimodal_data": [img_base64]
             },
-            "n_predict": 52,
+            "n_predict": 64,
             "temperature": 0.0,
             "top_k": 1,
             "cache_prompt": true,
